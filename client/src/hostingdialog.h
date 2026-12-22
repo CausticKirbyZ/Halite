@@ -6,6 +6,7 @@
 
 class QCheckBox;
 class QComboBox;
+class QLabel;
 class QLineEdit;
 class QSpinBox;
 
@@ -33,6 +34,11 @@ private:
     // Rebuilds the read-only example URL from the current fields.
     void updateUrlPreview();
 
+    // Shows *message* in the inline field-validation label (created by
+    // makeDialogErrorLabel) — the presentation the policy in uicommon.h
+    // requires for field-level problems.
+    void showError(const QString &message);
+
     // The host the preview URL uses: a concrete bind address is
     // reachable as-is; a wildcard (0.0.0.0 / ::) or empty falls back
     // to the host this client connected to.
@@ -44,5 +50,6 @@ private:
     QLineEdit *m_pathEdit = nullptr;
     QLineEdit *m_tokenEdit = nullptr;
     QLineEdit *m_urlPreview = nullptr;
+    QLabel *m_errorLabel = nullptr;
     QString m_previewHost;
 };

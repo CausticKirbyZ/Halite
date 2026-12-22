@@ -1,4 +1,5 @@
 #include "uicommon.h"
+#include "palette.h"
 
 #include <QDialog>
 #include <QDialogButtonBox>
@@ -70,4 +71,18 @@ QDialogButtonBox *makeOkCancelBox(QDialog *dialog, const QString &okText)
     // wiring is deliberately left to the caller — see the header.
     QObject::connect(box, &QDialogButtonBox::rejected, dialog, &QDialog::reject);
     return box;
+}
+
+QLabel *makeDialogErrorLabel(QWidget *parent)
+{
+    auto *label = new QLabel(parent);
+    label->setObjectName(QStringLiteral("dialogError"));
+    label->setWordWrap(true);
+    label->setVisible(false);
+    // The red rides the shared palette — the same constant the theme
+    // interpolates into QLabel#loginError — so an inline dialog error
+    // matches the login dialog's styling from one source without a
+    // second QSS rule.
+    label->setStyleSheet(QStringLiteral("color: %1;").arg(palette::kRed.name()));
+    return label;
 }

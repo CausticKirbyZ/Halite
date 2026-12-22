@@ -1,14 +1,13 @@
 #include "payloadgenerator.h"
+#include "uicommon.h"
 #include "windowframe.h"
 
 #include <QCheckBox>
 #include <QComboBox>
+#include <QDialogButtonBox>
 #include <QFormLayout>
-#include <QHBoxLayout>
 #include <QLabel>
 #include <QLineEdit>
-#include <QMessageBox>
-#include <QPushButton>
 #include <QRegularExpression>
 #include <QVariant>
 #include <QVBoxLayout>
@@ -144,25 +143,27 @@ PayloadGeneratorDialog::PayloadGeneratorDialog(const QJsonArray &listeners,
     hint->setWordWrap(true);
     form->addRow(hint);
 
-    auto *buttons = new QHBoxLayout;
-    buttons->addStretch(1);
-    auto *generateButton = new QPushButton(QStringLiteral("Generate"));
-    generateButton->setDefault(true);
-    buttons->addWidget(generateButton);
-    auto *cancelButton = new QPushButton(QStringLiteral("Cancel"));
-    buttons->addWidget(cancelButton);
+    // Field-level validation errors render inline between the form and
+    // the buttons (policy in uicommon.h), never in a modal box.
+    m_errorLabel = makeDialogErrorLabel(this);
+
+    // "Generate" is the dialog's primary verb, so the OK button carries
+    // it (and is the default action).
+    auto *box = makeOkCancelBox(this, QStringLiteral("Generate"));
 
     auto *root = new QVBoxLayout(this);
     root->addLayout(form);
-    root->addLayout(buttons);
+    root->addWidget(m_errorLabel);
+    root->addWidget(box);
 
     connect(m_listenerCombo, QOverload<int>::of(&QComboBox::currentIndexChanged),
             this, &PayloadGeneratorDialog::onListenerChanged);
     connect(m_artifactCombo, QOverload<int>::of(&QComboBox::currentIndexChanged),
             this, &PayloadGeneratorDialog::onArtifactChanged);
-    connect(generateButton, &QPushButton::clicked, this,
+    // The factory leaves accepted() wiring to the dialog: Generate
+    // validates the fields and accepts only once they check out.
+    connect(box, &QDialogButtonBox::accepted, this,
             &PayloadGeneratorDialog::onGenerateClicked);
-    connect(cancelButton, &QPushButton::clicked, this, &QDialog::reject);
 
     if (!preselectListenerId.isEmpty()) {
         for (int i = 0; i < m_listenerCombo->count(); i++) {
@@ -232,8 +233,7 @@ void PayloadGeneratorDialog::onGenerateClicked()
 {
     const QJsonObject listener = m_listenerCombo->currentData().toJsonObject();
     if (listener.isEmpty() || !listener.value(QStringLiteral("enabled")).toBool()) {
-        QMessageBox::warning(this, QStringLiteral("Generate payload"),
-                             QStringLiteral("Select an enabled listener."));
+        showError(QStringLiteral("Select an enabled listener."));
         return;
     }
 
@@ -246,14 +246,11 @@ void PayloadGeneratorDialog::onGenerateClicked()
         bool ok = false;
         const int sleep = sleepText.toInt(&ok);
         if (!ok) {
-            QMessageBox::warning(this, QStringLiteral("Generate payload"),
-                                 QStringLiteral("Sleep must be a whole number."));
+            showError(QStringLiteral("Sleep must be a whole number."));
             return;
         }
         if (sleep < 1 || sleep > 86400) {
-            QMessageBox::warning(this, QStringLiteral("Generate payload"),
-                                 QStringLiteral(
-                                     "Sleep must be between 1 and 86400 seconds."));
+            showError(QStringLiteral("Sleep must be between 1 and 86400 seconds."));
             return;
         }
     }
@@ -263,13 +260,11 @@ void PayloadGeneratorDialog::onGenerateClicked()
         bool ok = false;
         const int jitter = jitterText.toInt(&ok);
         if (!ok) {
-            QMessageBox::warning(this, QStringLiteral("Generate payload"),
-                                 QStringLiteral("Jitter must be a whole number."));
+            showError(QStringLiteral("Jitter must be a whole number."));
             return;
         }
         if (jitter < 0 || jitter > 100) {
-            QMessageBox::warning(this, QStringLiteral("Generate payload"),
-                                 QStringLiteral("Jitter must be 0-100."));
+            showError(QStringLiteral("Jitter must be 0-100."));
             return;
         }
     }
@@ -281,19 +276,25 @@ void PayloadGeneratorDialog::onGenerateClicked()
         static const QRegularExpression isoDate(
             QStringLiteral("^\\d{4}-\\d{2}-\\d{2}$"));
         if (!isoDate.match(killDate).hasMatch()) {
-            QMessageBox::warning(this, QStringLiteral("Generate payload"),
-                                 QStringLiteral("Kill date must be an ISO date (YYYY-MM-DD)."));
+            showError(QStringLiteral("Kill date must be an ISO date (YYYY-MM-DD)."));
             return;
         }
         const int year = killDate.left(4).toInt();
         if (year < 2000 || year > 2100) {
-            QMessageBox::warning(this, QStringLiteral("Generate payload"),
-                                 QStringLiteral("Kill date year must be between 2000 and 2100."));
+            showError(QStringLiteral("Kill date year must be between 2000 and 2100."));
             return;
         }
     }
 
     accept();
+}
+
+void PayloadGeneratorDialog::showError(const QString &message)
+{
+    // Inline, not modal: field-level problems belong in the form (the
+    // policy in uicommon.h).
+    m_errorLabel->setText(message);
+    m_errorLabel->setVisible(true);
 }
 
 QString PayloadGeneratorDialog::selectedListenerId() const

@@ -184,3 +184,18 @@ QLabel *showCenteredEmptyState(QWidget *widget, const QString &text,
 // and the ad-hoc QDialogButtonBox wiring in MainWindow's inline
 // dialogs (quickActionSleep, quickActionInject, onFilesUpload).
 QDialogButtonBox *makeOkCancelBox(QDialog *dialog, const QString &okText = QString());
+
+// The inline field-validation label for a dialog: hidden until the
+// caller shows a message, word-wrapped, error red from the shared
+// palette (the same constant the theme interpolates into the
+// QLabel#loginError rule, so one definition drives both). Policy
+// item 4: field-level problems get inline presentation — a modal
+// QMessageBox is for fatal/server failures, never routine validation.
+// The caller keeps the label and shows it (setText + setVisible)
+// from its validating OK handler. LoginDialog's own label predates
+// the helper and keeps its "loginError" object name — the demo
+// harness in main.cpp looks it up by name.
+// Call sites: ListenerDialog, HostingDialog and PayloadGeneratorDialog,
+// which replace modal QMessageBox::warning field validation with
+// inline errors.
+QLabel *makeDialogErrorLabel(QWidget *parent);

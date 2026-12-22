@@ -1,14 +1,14 @@
 #include "listenerdialog.h"
+#include "uicommon.h"
 #include "windowframe.h"
 
 #include <QCheckBox>
 #include <QComboBox>
+#include <QDialogButtonBox>
 #include <QFormLayout>
-#include <QHBoxLayout>
+#include <QLabel>
 #include <QLineEdit>
-#include <QMessageBox>
 #include <QPlainTextEdit>
-#include <QPushButton>
 #include <QRegularExpression>
 #include <QSpinBox>
 #include <QVBoxLayout>
@@ -86,20 +86,20 @@ ListenerDialog::ListenerDialog(QWidget *parent)
     m_notesEdit->setMaximumHeight(70);
     form->addRow(QStringLiteral("Notes"), m_notesEdit);
 
-    auto *buttons = new QHBoxLayout;
-    buttons->addStretch(1);
-    auto *okButton = new QPushButton(QStringLiteral("OK"));
-    okButton->setDefault(true);
-    buttons->addWidget(okButton);
-    auto *cancelButton = new QPushButton(QStringLiteral("Cancel"));
-    buttons->addWidget(cancelButton);
+    // Field-level validation errors render inline between the form and
+    // the buttons (policy in uicommon.h), never in a modal box.
+    m_errorLabel = makeDialogErrorLabel(this);
+
+    auto *box = makeOkCancelBox(this);
 
     auto *root = new QVBoxLayout(this);
     root->addLayout(form);
-    root->addLayout(buttons);
+    root->addWidget(m_errorLabel);
+    root->addWidget(box);
 
-    connect(okButton, &QPushButton::clicked, this, &ListenerDialog::onOkClicked);
-    connect(cancelButton, &QPushButton::clicked, this, &QDialog::reject);
+    // The factory leaves accepted() wiring to the dialog: OK validates
+    // the fields and accepts only once they check out.
+    connect(box, &QDialogButtonBox::accepted, this, &ListenerDialog::onOkClicked);
 }
 
 void ListenerDialog::setListener(const QJsonObject &listener)
@@ -121,18 +121,15 @@ void ListenerDialog::setListener(const QJsonObject &listener)
 void ListenerDialog::onOkClicked()
 {
     if (m_nameEdit->text().trimmed().isEmpty()) {
-        QMessageBox::warning(this, QStringLiteral("Listener"),
-                             QStringLiteral("Name is required."));
+        showError(QStringLiteral("Name is required."));
         return;
     }
     const QString host = m_hostEdit->text().trimmed();
     if (!QRegularExpression(QStringLiteral("^[A-Za-z0-9._-]+$"))
              .match(host)
              .hasMatch()) {
-        QMessageBox::warning(
-            this, QStringLiteral("Listener"),
-            QStringLiteral("Host may only contain letters, digits, dot, dash, "
-                           "underscore."));
+        showError(QStringLiteral("Host may only contain letters, digits, dot, "
+                                 "dash, underscore."));
         return;
     }
     if (m_kindCombo->currentData().toString() == QStringLiteral("dns")) {
@@ -141,14 +138,25 @@ void ListenerDialog::onOkClicked()
             !QRegularExpression(QStringLiteral("^[A-Za-z0-9.-]+$"))
                  .match(domain)
                  .hasMatch()) {
-            QMessageBox::warning(
-                this, QStringLiteral("Listener"),
-                QStringLiteral("DNS listeners require a domain (letters, digits, "
-                               "dot and dash, up to 127 characters)."));
+            showError(QStringLiteral("DNS listeners require a domain (letters, "
+                                     "digits, dot and dash, up to 127 "
+                                     "characters)."));
             return;
         }
     }
     accept();
+}
+
+void ListenerDialog::showError(const QString &message)
+{
+    // Inline, not modal: field-level problems belong in the form (the
+    // policy in uicommon.h). That also fixes the edit-mode drift the
+    // old modal boxes had — a QMessageBox titled "Listener" kept that
+    // hard-coded title even when the dialog itself read "Edit
+    // listener"; an inline label sits inside whichever title the
+    // dialog already carries.
+    m_errorLabel->setText(message);
+    m_errorLabel->setVisible(true);
 }
 
 QJsonObject ListenerDialog::fields() const

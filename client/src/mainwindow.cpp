@@ -3254,16 +3254,16 @@ void MainWindow::quickActionSleep()
     form->addRow(QStringLiteral("Check-in interval"), secondsSpin);
     form->addRow(QStringLiteral("Jitter"), jitterSpin);
 
-    auto *buttons =
-        new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel);
+    // Standard box: OK is the default action, Cancel rejects. The
+    // object names stay put — the demo harness in main.cpp clicks them
+    // by name. The factory leaves accepted() wiring to the caller.
+    auto *buttons = makeOkCancelBox(&dialog);
     buttons->button(QDialogButtonBox::Ok)->setObjectName(
         QStringLiteral("sleepOkButton"));
-    buttons->button(QDialogButtonBox::Ok)->setDefault(true);
     buttons->button(QDialogButtonBox::Cancel)->setObjectName(
         QStringLiteral("sleepCancelButton"));
     connect(buttons, &QDialogButtonBox::accepted, &dialog,
             &QDialog::accept);
-    connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
 
     auto *root = new QVBoxLayout(&dialog);
     root->addLayout(form);
@@ -3355,11 +3355,11 @@ void MainWindow::quickActionInject(const QString &method, qint64 prefillPid)
     hint->setWordWrap(true);
     hint->setStyleSheet(QStringLiteral("color: palette(midtext);"));
 
-    auto *buttons =
-        new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel);
+    // Standard box: OK is the default action, Cancel rejects. The
+    // object names stay put — the demo harness clicks buttons by name.
+    auto *buttons = makeOkCancelBox(&dialog);
     buttons->button(QDialogButtonBox::Ok)->setObjectName(
         QStringLiteral("injectOkButton"));
-    buttons->button(QDialogButtonBox::Ok)->setDefault(true);
     // The placeholder item carries no payload id: without a real payload
     // there is nothing to dispatch, so OK stays disabled.
     buttons->button(QDialogButtonBox::Ok)->setEnabled(!m_payloads.isEmpty());
@@ -3367,7 +3367,6 @@ void MainWindow::quickActionInject(const QString &method, qint64 prefillPid)
         QStringLiteral("injectCancelButton"));
     connect(buttons, &QDialogButtonBox::accepted, &dialog,
             &QDialog::accept);
-    connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
 
     auto *root = new QVBoxLayout(&dialog);
     root->addLayout(form);
@@ -3478,12 +3477,13 @@ void MainWindow::onFilesUpload(const QString &remoteDir)
             pathEdit->setText(picked);
         }
     });
-    auto *buttons = new QDialogButtonBox(
-        QDialogButtonBox::Ok | QDialogButtonBox::Cancel);
+    // Standard box: OK is the default action (the hand-rolled box left
+    // it without one, so Enter did not accept), Cancel rejects. The
+    // object name stays put — the demo harness clicks it by name.
+    auto *buttons = makeOkCancelBox(&dialog);
     buttons->button(QDialogButtonBox::Ok)->setObjectName(
         QStringLiteral("filesUploadOkButton"));
     connect(buttons, &QDialogButtonBox::accepted, &dialog, &QDialog::accept);
-    connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
 
     layout->addLayout(pathRow);
     layout->addWidget(targetLabel);
