@@ -1,5 +1,7 @@
 #include "screenshotsviewer.h"
 #include "savefilehelper.h"
+#include "uicommon.h"
+#include "uifmt.h"
 #include "windowframe.h"
 
 #include <QByteArray>
@@ -25,27 +27,6 @@ constexpr int kCellMargin = 12;
 // Horizontal gap between grid cells.
 constexpr int kCellSpacing = 10;
 
-// RFC3339 ("2026-12-11T16:29:33Z") -> "2026-12-11 16:29" for the caption.
-// Anything shorter or oddly shaped is shown as-is.
-QString shortTimestamp(const QString &rfc3339)
-{
-    if (rfc3339.size() < 16) {
-        return rfc3339;
-    }
-    QString out = rfc3339.left(16);
-    out.replace(QLatin1Char('T'), QLatin1Char(' '));
-    return out;
-}
-
-// The implant handle for labels and empty states: the display name when
-// it has one, otherwise the id — an unnamed implant still needs a
-// recognizable handle, never the "no agent selected" label. Kept
-// identical to the Downloads viewer's copy until Phase 2 shares one.
-QString agentNameOrId(const QString &agentId, const QString &displayName)
-{
-    return displayName.isEmpty() ? agentId : displayName;
-}
-
 } // namespace
 
 ScreenshotsViewer::ScreenshotsViewer(QWidget *parent) : QWidget(parent)
@@ -60,7 +41,7 @@ ScreenshotsViewer::ScreenshotsViewer(QWidget *parent) : QWidget(parent)
     m_refreshButton->setToolTip(QStringLiteral(
         "Re-fetch every screenshot the selected implant has taken"));
     m_refreshButton->setEnabled(false);
-    m_agentLabel = new QLabel(QStringLiteral("no agent selected"));
+    m_agentLabel = new QLabel(noAgentSelectedText());
     m_agentLabel->setObjectName(QStringLiteral("screenshotsAgentLabel"));
     toolbar->addWidget(m_refreshButton);
     toolbar->addStretch(1);
@@ -99,8 +80,8 @@ void ScreenshotsViewer::setAgent(const QString &agentId,
     // into the new one's hint.
     m_agentName = displayName;
     m_agentLabel->setText(agentId.isEmpty()
-                              ? QStringLiteral("no agent selected")
-                              : agentNameOrId(agentId, displayName));
+                              ? noAgentSelectedText()
+                              : agentDisplayText(agentId, displayName));
     m_refreshButton->setEnabled(!agentId.isEmpty());
     // Rebuild when the selected implant changed (the grid itself, or its
     // empty state), and while the empty state is showing because its text
@@ -193,20 +174,16 @@ void ScreenshotsViewer::rebuild()
     m_columns = columns;
 
     if (m_shots.isEmpty()) {
-        // No-selection keys off the id alone: an implant without a display
-        // name still gets its id in the hint, never "no agent selected".
-        auto *empty = new QLabel(
-            m_agentId.isEmpty()
-                ? QStringLiteral("no agent selected")
-                : QStringLiteral("no screenshots for %1 yet — "
-                                 "run the screenshot task on it")
-                      .arg(agentNameOrId(m_agentId, m_agentName)));
-        empty->setAlignment(Qt::AlignCenter);
-        empty->setObjectName(QStringLiteral("screenshotsEmptyLabel"));
-        auto *layout = new QVBoxLayout(m_canvas);
-        layout->addStretch(1);
-        layout->addWidget(empty, 0, Qt::AlignCenter);
-        layout->addStretch(1);
+        // The shared hint: no-selection keys off the id alone, and an
+        // implant without a display name still gets its id in the hint,
+        // never "no agent selected".
+        showCenteredEmptyState(
+            m_canvas,
+            agentEmptyStateText(m_agentId, m_agentName,
+                                QStringLiteral("screenshots"),
+                                QStringLiteral("run the screenshot task on "
+                                               "it")),
+            QStringLiteral("screenshotsEmptyLabel"));
         return;
     }
 
