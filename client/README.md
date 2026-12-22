@@ -1,0 +1,213 @@
+# new_c2 operator client
+
+Qt6 Widgets desktop client for the new_c2 server. Talks REST for all
+operations and subscribes to the server's WebSocket event hub for live
+updates (agent check-ins, task dispatch/completion, listener changes).
+
+## Build
+
+Requires Qt 6 with Widgets, Network, and WebSockets (tested with 6.12):
+
+```sh
+cmake -B build -DCMAKE_BUILD_TYPE=Release
+cmake --build build -j
+./build/new_c2_client
+```
+
+## Usage
+
+1. Log in: the startup dialog takes the server **URL**, a **username**
+   and the **password** — the server exchanges them for an operator API
+   key and the client connects (REST + event hub) right away. The last
+   URL and username are remembered via QSettings.
+2. The status bar carries the connection string (**user - server:port**)
+   on the same line as the transient "N agent(s)" messages (permanent
+   side, so a message never hides it): **green** while the event hub is
+   connected, **red** once it drops (the WebSocket reconnects on its own
+   with exponential backoff). File ▸ **Connect** re-runs the connection
+   with the login credentials.
+3. **Agents** tab (the first tab) — the implant list. Everything about an
+   agent lives in its row: ID, name, status, hostname, user, IP, last
+   seen, sleep, pending tasks. Select a row and the command bar pops up
+   below the console: type commands (Cobalt Strike style — `help` lists
+   them, up/down recalls history). Any tab can be dragged off the tab bar
+   (or right-clicked → **Detach**) into its own window; closing that
+   window re-docks the tab. Every tab also carries a **×** close button:
+   closing it hides the tab (the pane stays alive), and the menu bar's
+   **View** menu re-opens any closed tab — its checkable entries mirror
+   what is docked (a closed or floating tab is unchecked). The bar also
+   has **File** (Connect, Exit) and **Edit**
+   (Clear log). The border between the tab board and the
+   console is draggable — pull it to give the log more (or less) room.
+4. **Event log** tab (right beside Agents) — the server's own log, kept
+   apart from the per-implant console: beacon check-ins and first
+   connections ("beacon connected"), the task lifecycle, listener and
+   payload changes, operator logins (and failed attempts, in red), and
+   the client's connection state. The **Show** dropdown filters by
+   category (Beacons / Tasks / Listeners / Payloads / Auth / System);
+   **Clear** drops the buffer. On Connect the tab is seeded with the
+   server's persisted audit history (logins, task completions); from
+   there everything streams live over the WebSocket.
+5. The bottom pane is a tab group — **Console**, **Files**, **Processes**,
+   **Screenshots**, **Downloads**.
+   The Console tab has a log-level dropdown beside it: **Info** (default)
+   shows what you do and what came back — typed commands with timestamps,
+   task results, server confirmations, errors; **Debug** additionally
+   shows implant telemetry (check-ins, task lifecycle pings).
+   The Screenshots tab is a gallery of every capture the selected implant
+   has taken: one thumbnail per completed `screenshot` task, newest
+   first, captioned with the task id and completion time. It refreshes
+   when you select the agent and live whenever a new capture completes
+   (**Refresh** re-fetches on demand). Click a thumbnail to view the
+   full-size image (with **Save…**).
+   The Downloads tab lists every file the selected implant has pulled
+   with the `download` task — one row per download, newest first, with
+   the remote path, filename, size and SHA-256. The server records
+   downloads in its `downloads` table (the raw bytes never ride the
+   list); double-clicking a row (or **Save…**) fetches the stored bytes
+   and writes them to the chosen local path, the dialog prefilled with
+   the remote filename. It refreshes when you select the agent, on
+   **Refresh**, and live whenever a download completes.
+    The server keeps a persistent session record per implant (console
+    transcript, process snapshots, directory listings, working directory —
+    `docs/protocol.md` "Session state"): the first time an implant is
+    selected in a run, its record is fetched and replayed (oldest first,
+    newest data winning), so a client restart restores the console log,
+    process tree, browsed file structure and prompt working directory
+    instead of starting blank.
+6. Right-clicking an agent row offers four quick actions:
+   - **View process tree** — runs `ps` and renders the reply as an
+     expandable tree in the Processes tab (name, PID, PPID, session,
+     user, integrity, AppContainer sandbox, PPL protection; processes
+     nest under their parent, orphans stay top-level).
+   - **Capture screenshot** — runs `screenshot` on the implant; when the
+     capture completes it appears in the Screenshots tab (which the
+     action switches to).
+   - **Browse files** — opens the Files tab and lists the implant's
+     session cwd. The tab has two panes: a **directory browser** on the
+     left — a dropdown tree of the file structure like the Processes
+     tab: the top level is the drive root (`C:\`), expanding it lists
+     its folders (`C:\Windows`, `C:\Program Files`, …) as sibling rows
+     beneath, including the chain down to the current location; folders
+     whose listing has not arrived yet are greyed out — nothing is known
+     about them — and a **file list** on the right
+     (name, size, modified, attrs — sortable by header) for the folder
+     selected in the browser — files AND subfolders — with the search box
+     directly above it. Double-clicking a folder row navigates into it
+     (the same as selecting it in the tree); right-clicking a file offers
+     **Download**, **Upload…**, **Delete** and **Cat** (print the file's
+     content into the implant's console), right-clicking a folder offers
+     **Open**.
+     Browsing is lazy: expanding a folder (the dropdown) only reveals
+     rows the client already knows — it never queues a task on its own.
+     Clicking a folder's row (or navigating to it) issues exactly one
+     `enum_dir` task for that folder: one folder per request, never the
+     whole tree at once, and navigating — or the cwd probe — reveals the
+     chain down to the target as greyed rows but lists only the target
+     (one `enum_dir` per command, never one per level along the path).
+     The path box builds the chain down to any typed/picked path
+     (relative paths resolve against the session cwd) without clearing
+     what is already on screen, **Refresh** re-lists the selected
+     folder, and the search box filters the file list by name.
+     Right-clicking a file offers **Download** (reads the file and sends
+     it back — it lands in the Downloads tab and is saved from there),
+     **Upload…** (a dialog
+     picks the local file, with a *Make hidden* option), **Delete**
+     (a `del` task; the row leaves the list when the implant confirms)
+     and **Cat** (a `type` task; the content renders in the console like
+     any other command's output).
+   - **Adjust sleep** — sleep/jitter dialog prefilled from the agent's
+     current values; dispatches `sleep`.
+7. **Jobs** tab — the task history for the selected implant: every command
+   becomes a task with a lifecycle (queued → dispatched → done/failed);
+   click a row to see the structured result.
+8. **Listeners** tab — **Add listener...** defines a callback endpoint
+   (name, host/port, default sleep/jitter). The **Socket** column shows its
+   live status; **Disable** is a kill switch (no new payloads, check-ins
+   fall back to the main port).
+9. **Payloads** tab — **Generate payload...** picks a listener and queues a
+   server-side build. The binary carries no agent identity: the Agent column
+   stays `-` until an implant first checks in with the payload, at which
+   point the agent row appears in the Agents tab (named after the implant's
+   hostname). Status changes arrive live over the WebSocket and the row
+   flips to `ready`, then **Download** saves the artifact. A `ps1` artifact
+   is a self-contained PowerShell dropper with the implant base64-embedded —
+   run it on the target and it decodes and starts the implant. A `bin`
+   artifact (x64 only) is the raw position-independent blob for
+   manual-map/reflective loaders — see `implant/README.md` ("PIC blob").
+
+10. **BOFs** tab — stored COFF object files (BOFs) for in-memory
+    execution in an implant. **Upload...** picks a local `.obj`/`.o` and
+    stores it server-side (unique name, 1 MiB cap); **Run on implant...**
+    dispatches the selected object to the selected agent — or type
+    `bof <name-or-id> [args...]` in the command bar, with the object's
+    argv as trailing tokens. Args are string fields by default; a token
+    may carry a `i:`/`s:`/`Z:`/`b:`/`z:` prefix to pack it as an
+    int32/short/wide/raw-blob datap field instead (the bof_pack schema
+    for BOFs with typed arguments — nanodump's, e.g., is
+    `bof nanodump i:<pid> "<dump path>" ...`; `--` escapes a value that
+    starts with a prefix). The object's output renders in the agent's
+    console like any other command's stdout. See `docs/protocol.md`
+    ("BOFs" / "Typed arguments") for the authoring ABI and
+    `implant/README.md` for the authoring/tooling quick start.
+
+11. **Dotnet** tab — stored .NET executables. **Upload...** picks a local
+    file (unique name, no size cap — the transport is the limit); the
+    mode combo beside **Run on implant...** picks the explicit execution
+    mode (`inline` hosts .NET Framework 4.x assemblies in the implant
+    process via mscoree; `subproc` spawns the executable as a normal
+    process — any launchable exe). The command bar equivalent is
+    `dotnet inline|subproc <name-or-id> [args...]` (Tab completes modes
+    and stored names; a bare `dotnet <name>` shows usage — the mode is
+    never guessed). Output renders in the agent's console. See
+    `docs/protocol.md` ("Dotnet") and `implant/README.md` ("Dotnet") for
+    the hosting mechanics.
+
+12. **Graph** tab — the session visualization graph (Cobalt Strike pivot
+    graph style): one node per implant (cyan border = active, red dashed =
+    killed, gold shield badge = High/System token integrity — privileged,
+    labelled with the hostname and connection IP), hexagonal nodes
+    for the C2 listeners (name + kind:port), grey edges agent→listener and
+    pink edges parent→child for beacon→beacon pivot chains. Layered
+    right-to-left layout: the listener column sits at the far right, root
+    agents beside it, chained agents fan outward by depth; the layout only
+    moves when the structure changes, check-in ticks just repaint.
+    Nodes are draggable — drag one to rearrange it (edges follow; the next
+    structural change re-lays the graph out). Drag the canvas = pan,
+    wheel or Ctrl+±/0 = zoom, **Reset view** fits the graph.
+    Click a node to select that implant (the Agents table, command bar and
+    bottom panels follow), double-click to open its console, right-click
+    for the quick actions plus *Open console* / *Copy id*.
+
+Agents can't be created manually — they appear on their first check-in.
+
+## Theme
+
+The UI uses a dark "neon grid" stylesheet (`src/theme.cpp`, applied over the
+Fusion style in `main.cpp`) — pink/cyan accents on near-black panels. Tweak
+the QSS there; text/selection colors are chosen for high contrast. A headless
+screenshot is available for quick checks:
+
+```sh
+NEWC2_SHOT=/tmp/shot.png QT_QPA_PLATFORM=offscreen ./build/new_c2_client
+```
+
+## Layout
+
+```
+src/main.cpp           application entry
+src/mainwindow.*       operator UI: menu bar (File/Edit/View with per-tab toggles), Agents/Event log/Jobs/Listeners/Payloads/BOFs/Dotnet/Graph tabs, bottom tab pane (Console/Files/Processes/Screenshots/Downloads), command bar, agent quick actions, status-bar connection indicator (green/red)
+src/filesbrowser.*     Files tab: lazy enum_dir directory browser (greyed unknown folders) + sortable file list + path box
+src/processtree.*      Processes tab: ps output parsed into a nested process tree
+src/screenshotsviewer.* Bottom-pane Screenshots tab: thumbnail gallery of an agent's screenshot captures + full-size view
+src/downloadsviewer.*  Bottom-pane Downloads tab: per-agent list of pulled files (path, filename, size, SHA-256) + save-to-disk
+src/graphview.*        Graph tab: agents/listeners/pivot-chain topology graph (layered layout, pan/zoom, node interactions)
+src/listenerdialog.*   create/edit dialog for listener callback endpoints
+src/payloadgenerator.* listener-first build-options dialog for implant payload builds
+src/theme.*            neon-grid QSS stylesheet
+src/apiclient.*        async REST wrapper (QNetworkAccessManager + Bearer auth)
+src/wsclient.*         event-hub WebSocket with automatic reconnect
+```
+
+The WebSocket authenticates via the `?token=` query parameter (documented
+fallback in `../docs/protocol.md`), with exponential-backoff reconnect.

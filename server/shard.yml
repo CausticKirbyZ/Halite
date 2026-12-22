@@ -1,0 +1,30 @@
+name: new_c2
+version: 0.1.0
+
+authors:
+  - CausticKirbyZ
+
+targets:
+  new_c2:
+    main: src/new_c2.cr
+
+crystal: '>= 1.22.3'
+
+license: MIT
+
+dependencies:
+  kemal:
+    github: kemalcr/kemal
+  kemal-session:
+    github: kemalcr/kemal-session
+    version: ~> 1.6.0
+  db:
+    github: crystal-lang/crystal-db
+  sqlite3:
+    github: crystal-lang/crystal-sqlite3
+  dns:
+    gitlab: jgillich/crystal-dns
+    version: ~> 0.1.1
+  crystal-argon2:
+    github: sushichain/crystal-argon2
+    

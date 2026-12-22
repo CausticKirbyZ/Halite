@@ -1,0 +1,217 @@
+/*
+ * api_names.def - the ONE list of Windows exports the implant resolves and
+ * the runtime strings it needs outside that table. X-macro include file:
+ * both src/pic_api.c (the import table) and tools/mkhash.c (the build-time
+ * hash/string encoder) include it, so the two can never drift.
+ *
+ * The includer defines:
+ *   NEWC2_API(slot)                    kernel32 export; the slot field name
+ *                                      IS the export name
+ *   NEWC2_API_MOD(slot, mod)           export in module *mod* (bare token,
+ *                                      ".dll" is appended by the includers)
+ *   NEWC2_API_ALIAS(slot, export, mod) slot field name != export name
+ *   NEWC2_OPTMOD("name.dll")           runtime string AND a module the PIC
+ *                                      loader pulls in when the host process
+ *                                      never loaded it
+ *   NEWC2_STR("string")                runtime-only string (emitted as
+ *                                      XOR-encoded chunks; materialized on
+ *                                      the stack by pic_xor_decode at the
+ *                                      point of use, so the blob carries no
+ *                                      plaintext for them)
+ *
+ * Module tokens stay bare identifiers so the preprocessor can build both
+ * the exe-build string ("advapi32" ".dll") and the generated constant name
+ * (PIC_MOD_advapi32) from them.
+ */
+
+/* ---- kernel32.dll ---- */
+NEWC2_API(Sleep)
+NEWC2_API(GetTickCount64)
+NEWC2_API(GetSystemTime)
+NEWC2_API(GetLastError)
+NEWC2_API(OutputDebugStringA)
+NEWC2_API(CreateThread)
+NEWC2_API(CreateRemoteThread)
+NEWC2_API(OpenThread)
+NEWC2_API(SuspendThread)
+NEWC2_API(ResumeThread)
+NEWC2_API(QueueUserAPC)
+NEWC2_API(GetThreadContext)
+NEWC2_API(SetThreadContext)
+NEWC2_API(CreatePipe)
+NEWC2_API(PeekNamedPipe)
+NEWC2_API(WaitForSingleObject)
+NEWC2_API(WaitForMultipleObjects)
+NEWC2_API(CreateEventA)
+NEWC2_API(SetEvent)
+NEWC2_API(ResetEvent)
+NEWC2_API(CloseHandle)
+NEWC2_API(CreateProcessA)
+NEWC2_API(OpenProcess)
+NEWC2_API(TerminateProcess)
+NEWC2_API(GetExitCodeProcess)
+NEWC2_API(GetCurrentProcessId)
+NEWC2_API(GetCurrentProcess)
+NEWC2_API(SetHandleInformation)
+NEWC2_API(CreateToolhelp32Snapshot)
+NEWC2_API(Process32First)
+NEWC2_API(Process32Next)
+NEWC2_API(Thread32First)
+NEWC2_API(Thread32Next)
+NEWC2_API(Module32First)
+NEWC2_API(Module32Next)
+NEWC2_API(ProcessIdToSessionId)
+NEWC2_API(GetStdHandle)
+NEWC2_API(SetStdHandle)
+NEWC2_API(GetTempPathA)
+NEWC2_API(GetTempFileNameA)
+NEWC2_API(GetCurrentDirectoryA)
+NEWC2_API(GetCurrentDirectoryW)
+NEWC2_API(SetCurrentDirectoryA)
+NEWC2_API(GetModuleFileNameA)
+NEWC2_API(QueryFullProcessImageNameA)
+NEWC2_API(GetModuleHandleA)
+NEWC2_API(LoadLibraryA)
+NEWC2_API(FreeLibrary)
+NEWC2_API(GetProcAddress)
+NEWC2_API(GetComputerNameA)
+/* advapi32, not kernel32: the SDK links GetUserNameA from advapi32.lib and
+ * recent kernel32 builds no longer export it (observed on a 2025-build Win11
+ * host: GetUserNameA/W absent from kernel32, present in advapi32 - the exe
+ * NULL-crashed in sysinfo until this moved). Position is load-bearing:
+ * implant_api in pic_api.h mirrors this list field-for-field. */
+NEWC2_API_MOD(GetUserNameA, advapi32)
+NEWC2_API(GetNativeSystemInfo)
+NEWC2_API(VirtualAlloc)
+NEWC2_API(VirtualFree)
+NEWC2_API(VirtualAllocEx)
+NEWC2_API(WriteProcessMemory)
+NEWC2_API(MultiByteToWideChar)
+NEWC2_API(WideCharToMultiByte)
+NEWC2_API(CreateFileA)
+NEWC2_API(ReadFile)
+NEWC2_API(WriteFile)
+NEWC2_API(GetFileSizeEx)
+NEWC2_API(DeleteFileA)
+NEWC2_API(GetFileAttributesA)
+NEWC2_API(SetFileAttributesA)
+NEWC2_API(RemoveDirectoryA)
+NEWC2_API(FindFirstFileA)
+NEWC2_API(FindNextFileA)
+NEWC2_API(FindFirstFileW)
+NEWC2_API(FindNextFileW)
+NEWC2_API(FindClose)
+NEWC2_API(FileTimeToLocalFileTime)
+NEWC2_API(FileTimeToSystemTime)
+NEWC2_API(IsWow64Process)
+
+/* ---- advapi32.dll ---- */
+NEWC2_API_MOD(OpenProcessToken, advapi32)
+NEWC2_API_MOD(GetTokenInformation, advapi32)
+NEWC2_API_MOD(SetThreadToken, advapi32)
+NEWC2_API_MOD(DuplicateTokenEx, advapi32)
+NEWC2_API_MOD(CreateProcessAsUserA, advapi32)
+NEWC2_API_MOD(LookupPrivilegeNameA, advapi32)
+NEWC2_API_MOD(LookupAccountSidA, advapi32)
+NEWC2_API_MOD(GetSidSubAuthority, advapi32)
+NEWC2_API_MOD(GetSidSubAuthorityCount, advapi32)
+NEWC2_API_MOD(RtlGenSystemSleep, advapi32)
+
+/* ---- ntdll.dll ---- */
+NEWC2_API_MOD(NtDelayExecution, ntdll)
+NEWC2_API_MOD(NtUnmapViewOfSection, ntdll)
+NEWC2_API_MOD(NtQueryInformationProcess, ntdll)
+
+/* ---- gdi32.dll / user32.dll (screenshots) ---- */
+NEWC2_API_MOD(CreateCompatibleDC, gdi32)
+NEWC2_API_MOD(CreateCompatibleBitmap, gdi32)
+NEWC2_API_MOD(SelectObject, gdi32)
+NEWC2_API_MOD(BitBlt, gdi32)
+NEWC2_API_MOD(DeleteDC, gdi32)
+NEWC2_API_MOD(DeleteObject, gdi32)
+NEWC2_API_MOD(GetSystemMetrics, user32)
+NEWC2_API_MOD(GetDC, user32)
+NEWC2_API_MOD(ReleaseDC, user32)
+/* keylog.c: WH_KEYBOARD_LL hook + GetAsyncKeyState polling fallback +
+ * foreground-window context. Position is load-bearing: implant_api in
+ * pic_api.h mirrors this list field-for-field. */
+NEWC2_API_MOD(SetWindowsHookExW, user32)
+NEWC2_API_MOD(CallNextHookEx, user32)
+NEWC2_API_MOD(UnhookWindowsHookEx, user32)
+NEWC2_API_MOD(PeekMessageW, user32)
+NEWC2_API_MOD(GetAsyncKeyState, user32)
+NEWC2_API_MOD(GetKeyState, user32)
+NEWC2_API_MOD(GetForegroundWindow, user32)
+NEWC2_API_MOD(GetWindowTextW, user32)
+
+/* ---- iphlpapi.dll (sysinfo; may be absent on stripped hosts) ---- */
+NEWC2_API_MOD(GetAdaptersInfo, iphlpapi)
+
+/* ---- msvcrt.dll (slot name differs from the export name) ---- */
+NEWC2_API_ALIAS(stricmp, "_stricmp", msvcrt)
+
+/* ---- ws2_32.dll ---- */
+NEWC2_API_MOD(WSAStartup, ws2_32)
+NEWC2_API_MOD(WSAGetLastError, ws2_32)
+NEWC2_API_MOD(socket, ws2_32)
+NEWC2_API_MOD(connect, ws2_32)
+NEWC2_API_MOD(send, ws2_32)
+NEWC2_API_MOD(recv, ws2_32)
+NEWC2_API_MOD(sendto, ws2_32)
+NEWC2_API_MOD(recvfrom, ws2_32)
+NEWC2_API_MOD(setsockopt, ws2_32)
+NEWC2_API_MOD(closesocket, ws2_32)
+NEWC2_API_MOD(inet_pton, ws2_32)
+NEWC2_API_MOD(htons, ws2_32)
+/* pivot.c: the TCP listener side of the beacon->beacon relay. Position is
+ * load-bearing: implant_api in pic_api.h mirrors this list field-for-field. */
+NEWC2_API_MOD(bind, ws2_32)
+NEWC2_API_MOD(listen, ws2_32)
+NEWC2_API_MOD(accept, ws2_32)
+
+/* ---- runtime strings outside the api table ---- */
+
+/* Modules the PIC loader LoadLibrary()s when the host process never did (a
+ * manual-mapped blob may run in a process that never touched them). */
+NEWC2_OPTMOD("kernel32.dll")
+NEWC2_OPTMOD("ntdll.dll")
+NEWC2_OPTMOD("advapi32.dll")
+NEWC2_OPTMOD("msvcrt.dll")
+NEWC2_OPTMOD("gdi32.dll")
+NEWC2_OPTMOD("user32.dll")
+NEWC2_OPTMOD("ws2_32.dll")
+NEWC2_OPTMOD("iphlpapi.dll")
+
+/* util.c: console output through msvcrt's printf */
+NEWC2_STR("msvcrt.dll")
+NEWC2_STR("printf")
+
+/* tasks.c: GDI+ screenshots (loaded on demand, not part of the api table) */
+NEWC2_STR("gdiplus.dll")
+NEWC2_STR("GdiplusStartup")
+NEWC2_STR("GdiplusShutdown")
+NEWC2_STR("GdipCreateBitmapFromHBITMAP")
+NEWC2_STR("GdipSaveImageToFile")
+NEWC2_STR("GdipDisposeImage")
+
+/* dotnet.c: inline .NET Framework hosting (loaded on demand, same as
+ * gdiplus - the implant links no import libs) */
+NEWC2_STR("ole32.dll")
+NEWC2_STR("CoInitializeEx")
+NEWC2_STR("mscoree.dll")
+NEWC2_STR("CorBindToRuntimeEx")
+/* dotnet.c: the typed-COM chain needs VARIANT/SAFEARRAY/BSTR plumbing -
+ * oleaut32, resolved on demand like everything else */
+NEWC2_STR("oleaut32.dll")
+NEWC2_STR("SysAllocString")
+NEWC2_STR("SysFreeString")
+NEWC2_STR("SafeArrayCreateVector")
+NEWC2_STR("SafeArrayAccessData")
+NEWC2_STR("SafeArrayUnaccessData")
+NEWC2_STR("SafeArrayDestroy")
+/* dotnet.c: per-task AppDomain friendly-name prefix ("NewC2.%lu") */
+NEWC2_STR("NewC2.")
+
+/* tasks.c: sysinfo OS version */
+NEWC2_STR("ntdll.dll")
+NEWC2_STR("RtlGetVersion")

@@ -1,0 +1,24 @@
+# Crystal (server)
+/server/bin/
+/server/lib/
+/server/.shards/
+*.dwarf
+
+# Implant (mingw-w64 cross build)
+/implant/build/
+
+# Qt client (CMake)
+/client/build/
+
+# Local state
+*.db
+*.db-journal
+*.db-wal
+*.db-shm
+/payloads/
+*.exe
+*.o
+pic_sources.md
+*.png
+screenshots/
+docs/*.md

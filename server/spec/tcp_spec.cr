@@ -1,0 +1,105 @@
+require "./spec_helper"
+require "./wire_frames"
+
+# Raw-tcp listener specs: the listener's socket speaks bare NC2 frames —
+# no HTTP parsing — so a check-in is one plain TCP connection carrying the
+# whole frame, header and all (the agent key rides in-frame as CI_KEY, like
+# the DNS path). Cross-checks RawTcpHandler (server/src/listener_manager.cr)
+# against the implant's tcp transport (implant/src/tcp.c).
+
+# One exchange on a raw-tcp listener: send *frame*, read the whole reply
+# frame back (header first — the declared body length says how much
+# follows). Returns the complete reply frame.
+def tcp_exchange(port : Int, frame : Bytes) : Bytes
+  tcp = TCPSocket.new("127.0.0.1", port)
+  tcp.read_timeout = 2.seconds
+  begin
+    tcp.write frame
+    tcp.flush
+    header = Bytes.new(NewC2::Wire::HEADER_LEN)
+    tcp.read_fully(header)
+    decl = IO::ByteFormat::LittleEndian.decode(UInt32, header[5, 4])
+    body = Bytes.new(decl)
+    tcp.read_fully(body) if decl > 0
+    full = IO::Memory.new
+    full.write header
+    full.write body
+    full.to_slice
+  ensure
+    tcp.close
+  end
+end
+
+# Parses an exchange reply: frame kind + the whole frame + ResponseInfo
+# (parse_checkin_reply takes the complete frame; the info's task slices
+# point into it, which the caller keeps alive).
+def tcp_exchange_parsed(port : Int, frame : Bytes) : Tuple(UInt8, Bytes, NewC2::Wire::ResponseInfo)
+  full = tcp_exchange(port, frame)
+  kind, _ = NewC2::Wire.parse_frame(full)
+  {kind, full, NewC2::Wire.parse_checkin_reply(full)}
+end
+
+describe "NewC2 raw tcp listener" do
+  it "answers raw-frame check-ins, dispatches tasks and gates foreign agents" do
+    client = api_client
+    headers = auth_headers
+    port = NewC2::TEST_TCP_PORT
+
+    # Creating the listener over the API binds its raw accept loop; the
+    # record (kind, no domain) rides the response.
+    response = client.post("/api/v1/listeners", headers,
+      %({"name":"spec-tcp-raw","host":"127.0.0.1","port":#{port},"sleep":30,"jitter":10,"kind":"tcp"}))
+    response.status_code.should eq 201
+    listener = JSON.parse(response.body)["listener"]
+    listener_id = listener["id"].as_s
+    listener["kind"].as_s.should eq "tcp"
+    listener["domain"].raw.should be_nil
+    listener["listening"].as_bool.should be_true
+
+    # An agent attributed to this listener checks in over the raw socket —
+    # no headers, the key rides CI_KEY in the frame. The queued shell task
+    # is dispatched by that very check-in.
+    agent = NewC2.provision_agent("tcp-raw", listener_id)
+    response = client.post("/api/v1/agents/#{agent.id}/tasks", headers,
+      %({"type":"shell","args":{"command":"whoami"}}))
+    response.status_code.should eq 201
+    task_id = JSON.parse(response.body)["task"]["id"].as_i64
+
+    body = implant_checkin_body(agent_id: agent.id, key: agent.key,
+      os_info: JSON::Any.new({"hostname" => JSON::Any.new("tcp-host")}))
+    kind, _, info = tcp_exchange_parsed(port, body)
+    kind.should eq NewC2::Wire::KIND_RESPONSE
+    info.error.should be_nil
+    info.sleep.should eq agent.sleep # the agent's row, not the listener's
+    info.jitter.should eq agent.jitter
+    info.tasks.size.should eq 1
+    dispatched = parse_task_record(info.tasks[0])
+    dispatched.id.should eq task_id
+    dispatched.type.should eq "shell"
+    dispatched.path.should eq "whoami" # the shell command rides TK_PATH
+
+    # Attribution: an agent belonging to ANOTHER listener is rejected with
+    # an error frame on this socket (the raw transport has no HTTP status
+    # to carry it, so the frame is the only channel).
+    other = NewC2.store.create_listener("spec-tcp-other", "127.0.0.1", 39_334)
+    foreign = NewC2.provision_agent("tcp-foreign", other.id)
+    body = implant_checkin_body(agent_id: foreign.id, key: foreign.key)
+    _, _, info = tcp_exchange_parsed(port, body)
+    info.error.should eq "wrong listener"
+
+    # A malformed frame earns the standard invalid-frame error.
+    _, _, info = tcp_exchange_parsed(port, Bytes.new(16))
+    info.error.should eq "invalid wire frame"
+
+    client.delete("/api/v1/listeners/#{listener_id}", headers).status_code.should eq 200
+    client.delete("/api/v1/listeners/#{other.id}", headers).status_code.should eq 200
+  end
+end
+
+def api_client
+  HTTP::Client.new("127.0.0.1", port: NewC2::TEST_PORT, tls: false)
+end
+
+def auth_headers
+  HTTP::Headers{"Authorization" => "Bearer #{NewC2::TEST_TOKEN}", "Content-Type" => "application/json"}
+end

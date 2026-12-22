@@ -1,0 +1,22 @@
+<!-- Privileged-beacon badge: the standard monitor plus a hot-pink
+     lightning bolt slashing across the screen (the theme's pink accent,
+     same hue as the elevated rows' muted wash). The bolt is deliberately
+     fat and full-height so it stays readable at the table's 16px icon
+     size. The dark halo passes underneath melt into dark rows but keep
+     the badge legible on the cyan row selection. -->
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24">
+  <g fill="none" stroke="#08121f" stroke-width="3.4" stroke-linecap="round">
+    <rect x="2.5" y="3" width="19" height="13" rx="1.5"/>
+    <path d="M12 16v3.5"/>
+    <path d="M7.5 20h9"/>
+  </g>
+  <g fill="none" stroke="#7df9ff" stroke-width="2" stroke-linecap="round">
+    <rect x="2.5" y="3" width="19" height="13" rx="1.5"/>
+    <path d="M12 16v3.5"/>
+    <path d="M7.5 20h9"/>
+  </g>
+  <path d="M11.8 1.8 L14.2 1.8 L14.2 7.6 L18.4 7.6 L10.6 17.4 L10.6 11.4 L6.4 11.4 Z"
+        fill="#08121f" stroke="#08121f" stroke-width="2.4" stroke-linejoin="round"/>
+  <path d="M11.8 1.8 L14.2 1.8 L14.2 7.6 L18.4 7.6 L10.6 17.4 L10.6 11.4 L6.4 11.4 Z"
+        fill="#ff71ce"/>
+</svg>

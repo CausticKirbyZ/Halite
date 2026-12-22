@@ -1,0 +1,17 @@
+<!-- Standard-beacon badge: a small line-art monitor, drawn in the theme's
+     light cyan (the table-header text colour). Sits in the agents table's
+     ID cell; the privileged variant adds the pink lightning bolt. The dark
+     halo pass underneath melts into dark rows but keeps the badge legible
+     on the cyan row selection. -->
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24">
+  <g fill="none" stroke="#08121f" stroke-width="3.4" stroke-linecap="round">
+    <rect x="2.5" y="3" width="19" height="13" rx="1.5"/>
+    <path d="M12 16v3.5"/>
+    <path d="M7.5 20h9"/>
+  </g>
+  <g fill="none" stroke="#7df9ff" stroke-width="2" stroke-linecap="round">
+    <rect x="2.5" y="3" width="19" height="13" rx="1.5"/>
+    <path d="M12 16v3.5"/>
+    <path d="M7.5 20h9"/>
+  </g>
+</svg>

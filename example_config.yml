@@ -1,0 +1,49 @@
+---
+bind: 0.0.0.0
+port: 3000
+implant_dir: ./implant
+users:
+- username: admin
+  password: password
+- username: ops
+  password: another-change-me
+  api_key: fixed-api-key-here
+listeners:
+- name: http-main
+  host: 192.168.1.111
+  port: 4444
+  sleep: 5
+  jitter: 20
+  enabled: true
+  notes: ""
+  kind: http
+- name: tcp-main
+  host: 192.168.1.111
+  port: 4445
+  sleep: 5
+  jitter: 20
+  enabled: true
+  notes: ""
+  kind: tcp
+- name: dns-example
+  host: 192.168.1.111
+  port: 5350
+  sleep: 5
+  jitter: 15
+  enabled: true
+  notes: ""
+  kind: dns
+  domain: example.local
+
+# Webhooks (Discord-style event POSTs): upserted by name on every startup,
+# the file is authoritative. Omitted events = every event kind; omitted
+# template = the Discord-compatible default {"content": "<newc2> ..."}.
+# Valid events: agent_registered, agent_checkin, task_complete, task_failed,
+# listener_bind_error, user_login, user_login_failed.
+
+# webhooks:
+# - name: discord-ops
+#   url: https://discord.com/api/webhooks/000000/xxxxxxxxxxxxxxxx
+#   events: agent_registered,task_complete
+#   # template: '{"content": "<newc2> {event}: {summary}"}'
+#   enabled: false 

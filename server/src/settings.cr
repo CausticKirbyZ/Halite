@@ -1,0 +1,185 @@
+require "crypto/bcrypt/password"
+require "json"
+
+module NewC2
+  # Server settings, persisted in the `settings` table as JSON documents
+  # under dotted keys. The first section is `users`: operator accounts,
+  # each holding a username, a bcrypt password hash and an API key. The
+  # API key is what the client presents (as a Bearer token) after logging
+  # in through POST /api/v1/auth/login.
+  class Settings
+    BCRYPT_COST = 10
+
+    # An operator account. The password is only ever seen as a bcrypt hash;
+    # the wire format (User#to_json) never exposes it.
+    struct User
+      getter username : String
+      getter password_hash : String
+      getter api_key : String
+      getter created_at : String
+
+      def initialize(@username, @password_hash, @api_key, @created_at = "")
+      end
+
+      def authenticate(password : String) : Bool
+        Crypto::Bcrypt::Password.new(password_hash).verify(password)
+      rescue ArgumentError
+        false
+      end
+
+      # Wire form — username, api key, timestamp. No hash.
+      def to_json(b : JSON::Builder)
+        b.object do
+          b.field "username", username
+          b.field "api_key", api_key
+          b.field "created_at", created_at
+        end
+      end
+    end
+
+    getter db : DB::Database
+
+    def initialize(@db)
+    end
+
+    # --------------------------------------------------------- users section
+
+    def users : Array(User)
+      raw = get("users")
+      return [] of User unless raw
+      JSON.parse(raw).as_a.map do |entry|
+        User.new(
+          username: entry["username"].as_s,
+          password_hash: entry["password_hash"].as_s,
+          api_key: entry["api_key"].as_s,
+          created_at: entry["created_at"]?.try(&.as_s) || "",
+        )
+      end
+    rescue JSON::ParseException
+      [] of User
+    end
+
+    def find_user(username : String) : User?
+      users.find { |u| u.username == username }
+    end
+
+    # Creates an account and rewrites the section. *api_key* is generated
+    # when not given. Raises ArgumentError on a duplicate username.
+    def add_user(username : String, password : String, api_key : String? = nil) : User
+      raise ArgumentError.new("username must not be empty") if username.strip.empty?
+      raise ArgumentError.new("password must not be empty") if password.empty?
+      existing = users
+      raise ArgumentError.new("user already exists: #{username}") if existing.any? { |u| u.username == username }
+      user = User.new(
+        username: username,
+        password_hash: Crypto::Bcrypt::Password.create(password, cost: BCRYPT_COST).to_s,
+        api_key: api_key || Random::Secure.hex(16),
+        created_at: Time.utc.to_rfc3339,
+      )
+      existing << user
+      put_section(existing)
+      user
+    end
+
+    # Idempotent seed for config-file users: creates the account when the
+    # username is new (like #add_user), and re-applies the password
+    # (re-hashed) when it already exists. The API key is replaced only when
+    # *api_key* is given — an existing user otherwise keeps its key, so
+    # restarts don't invalidate logged-in clients.
+    def upsert_user(username : String, password : String, api_key : String? = nil) : User
+      raise ArgumentError.new("username must not be empty") if username.strip.empty?
+      raise ArgumentError.new("password must not be empty") if password.empty?
+      existing = users
+      unless existing.any? { |u| u.username == username }
+        return add_user(username, password, api_key)
+      end
+      updated = existing.map do |u|
+        next u unless u.username == username
+        User.new(
+          username: u.username,
+          password_hash: Crypto::Bcrypt::Password.create(password, cost: BCRYPT_COST).to_s,
+          api_key: api_key || u.api_key,
+          created_at: u.created_at,
+        )
+      end
+      put_section(updated)
+      updated.find { |u| u.username == username }.not_nil!
+    end
+
+    def remove_user(username : String) : Bool
+      remaining = users.reject { |u| u.username == username }
+      return false if remaining.size == users.size
+      put_section(remaining)
+      true
+    end
+
+    # Username/password check against the users section.
+    def authenticate(username : String, password : String) : User?
+      user = find_user(username)
+      return nil unless user && user.authenticate(password)
+      user
+    end
+
+    # True when *key* is the API key of any account.
+    def api_key_valid?(key : String?) : Bool
+      return false unless key
+      key = key.strip
+      return false if key.empty?
+      users.any? { |u| u.api_key == key }
+    end
+
+    # Ensures the section has at least one operator account. On an empty
+    # section, creates *username* with *api_key* as its key and *password*
+    # as its password — a random one is generated (and returned) when
+    # *password* is empty, so the bootstrap credential can always be
+    # surfaced at startup. Returns the user, whether it was created now,
+    # and the password in use.
+    def ensure_bootstrap(username : String, password : String, api_key : String) : {User, Bool, String}
+      existing = users
+      return {existing.first, false, password} unless existing.empty?
+      generated = password.empty?
+      password = Random::Secure.hex(12) if generated
+      user = add_user(username, password, api_key)
+      {user, true, password}
+    end
+
+    # ------------------------------------------------------------- internals
+
+    private def put_section(section : Array(User)) : Nil
+      value = String.build do |io|
+        JSON.build(io) do |b|
+          b.array do
+            section.each do |u|
+              b.object do
+                b.field "username", u.username
+                b.field "password_hash", u.password_hash
+                b.field "api_key", u.api_key
+                b.field "created_at", u.created_at
+              end
+            end
+          end
+        end
+      end
+      put("users", value)
+    end
+
+    private def get(key : String) : String?
+      row = nil
+      db.query("SELECT value FROM settings WHERE key = ? LIMIT 1", key) do |rs|
+        rs.each do
+          row = rs.read(String)
+          break
+        end
+      end
+      row
+    end
+
+    private def put(key : String, value : String) : Nil
+      db.exec(
+        "INSERT INTO settings (key, value, updated_at) VALUES (?, ?, ?) " \
+        "ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+        key, value, Time.utc.to_rfc3339,
+      )
+    end
+  end
+end

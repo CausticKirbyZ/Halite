@@ -1,0 +1,360 @@
+require "./spec_helper"
+
+# Env keys .from_env / .from_cli read; listed so tests can force them unset.
+C2_ENV_KEYS = ["NEW_C2_BIND", "NEW_C2_PORT", "NEW_C2_DB", "NEW_C2_API_TOKEN",
+               "NEW_C2_TASK_LIMIT", "NEW_C2_MAX_RESULT", "NEW_C2_IMPLANT_DIR",
+               "NEW_C2_BUILD_DIR", "NEW_C2_CC", "NEW_C2_CONFIG"]
+
+# Applies *vars* to the environment; a nil value means "make sure unset".
+def apply_env(vars : Hash(String, String?))
+  vars.each do |key, value|
+    if value
+      ENV[key] = value
+    else
+      ENV.delete(key)
+    end
+  end
+end
+
+# Runs the block with *vars* applied to the environment, then restores the
+# previous state.
+def with_env(vars : Hash(String, String?))
+  saved = {} of String => String?
+  vars.each_key { |key| saved[key] = ENV[key]? }
+  apply_env(vars)
+  begin
+    yield
+  ensure
+    apply_env(saved)
+  end
+end
+
+# Hash forcing every C2 env key unset, for tests that need a known baseline.
+def clean_c2_env : Hash(String, String?)
+  vars = {} of String => String?
+  C2_ENV_KEYS.each { |key| vars[key] = nil }
+  vars
+end
+
+# Writes *content* to a uniquely-named temp config file (the extension
+# decides the format) and yields the path; removed afterwards.
+def with_config(name, content)
+  path = File.tempname("new_c2_cfg_spec", File.extname(name))
+  File.write(path, content)
+  begin
+    yield path
+  ensure
+    File.delete(path) if File.exists?(path)
+  end
+end
+
+# A config file exercising every scalar setting, in both formats.
+CFG_SPEC_JSON = %({"bind": "10.5.5.5", "port": 39700, "db_path": "/tmp/cfgspec.db",
+                   "api_token": "file-token", "checkin_task_limit": 8,
+                   "max_result_bytes": 4096, "implant_dir": "/tmp/cfg-implant",
+                   "cc": "file-cc"})
+CFG_SPEC_YAML = <<-YAML
+  bind: 10.5.5.5
+  port: 39700
+  db_path: /tmp/cfgspec.db
+  api_token: file-token
+  checkin_task_limit: 8
+  max_result_bytes: 4096
+  implant_dir: /tmp/cfg-implant
+  cc: file-cc
+  YAML
+
+describe NewC2::Config do
+  describe "defaults" do
+    it "has safe built-in defaults" do
+      config = NewC2::Config.new
+      config.bind.should eq "127.0.0.1"
+      config.port.should eq 3000
+      config.db_path.should eq "new_c2.db"
+      config.checkin_task_limit.should eq 16
+      config.max_result_bytes.should eq 1_048_576
+      config.implant_dir.should eq ""
+      config.cc.should eq ""
+      # Payloads default to <dir of db>/payloads.
+      config.build_dir.should eq File.join(File.dirname(File.expand_path("new_c2.db")), "payloads")
+    end
+
+    it "generates a random token when none is given" do
+      NewC2::Config.new.api_token.should match /^[0-9a-f]{32}$/
+      NewC2::Config.new(api_token: "").api_token.should match /^[0-9a-f]{32}$/
+      NewC2::Config.new(api_token: "explicit").api_token.should eq "explicit"
+    end
+  end
+
+  describe ".from_cli" do
+    it "falls back to the environment, then to defaults, with no flags" do
+      with_env(clean_c2_env) do
+        config = NewC2::Config.from_cli([] of String)
+        config.bind.should eq "127.0.0.1"
+        config.port.should eq 3000
+        config.db_path.should eq "new_c2.db"
+        config.checkin_task_limit.should eq 16
+        config.max_result_bytes.should eq 1_048_576
+      end
+    end
+
+    it "reads values from the environment when no flags are given" do
+      with_env({
+        "NEW_C2_BIND"       => "10.0.0.5",
+        "NEW_C2_PORT"       => "39123",
+        "NEW_C2_DB"         => "/tmp/env-db.sqlite",
+        "NEW_C2_API_TOKEN"  => "env-token",
+        "NEW_C2_TASK_LIMIT" => "7",
+        "NEW_C2_MAX_RESULT" => "2048",
+      }) do
+        config = NewC2::Config.from_cli([] of String)
+        config.bind.should eq "10.0.0.5"
+        config.port.should eq 39123
+        config.db_path.should eq "/tmp/env-db.sqlite"
+        config.api_token.should eq "env-token"
+        config.checkin_task_limit.should eq 7
+        config.max_result_bytes.should eq 2048
+      end
+    end
+
+    it "lets flags override the environment" do
+      with_env({
+        "NEW_C2_BIND"       => "10.0.0.5",
+        "NEW_C2_PORT"       => "39123",
+        "NEW_C2_DB"         => "/tmp/env-db.sqlite",
+        "NEW_C2_API_TOKEN"  => "env-token",
+        "NEW_C2_TASK_LIMIT" => "7",
+        "NEW_C2_MAX_RESULT" => "2048",
+      }) do
+        config = NewC2::Config.from_cli([
+          "--bind", "0.0.0.0", "--port", "40000", "--db", "/tmp/cli.db",
+          "--token", "cli-token", "--task-limit", "3", "--max-result", "4096",
+        ])
+        config.bind.should eq "0.0.0.0"
+        config.port.should eq 40000
+        config.db_path.should eq "/tmp/cli.db"
+        config.api_token.should eq "cli-token"
+        config.checkin_task_limit.should eq 3
+        config.max_result_bytes.should eq 4096
+      end
+    end
+
+    it "accepts short flags and the --flag=value form" do
+      with_env(clean_c2_env) do
+        config = NewC2::Config.from_cli(["-b", "127.0.0.2", "-p", "41000", "-d", "/tmp/short.db", "-t", "short"])
+        config.bind.should eq "127.0.0.2"
+        config.port.should eq 41000
+        config.db_path.should eq "/tmp/short.db"
+        config.api_token.should eq "short"
+
+        config = NewC2::Config.from_cli(["--bind=127.0.0.3", "--port=41001"])
+        config.bind.should eq "127.0.0.3"
+        config.port.should eq 41001
+      end
+    end
+
+    it "generates a token when --token is empty" do
+      with_env(clean_c2_env) do
+        NewC2::Config.from_cli(["--token", ""]).api_token.should match /^[0-9a-f]{32}$/
+      end
+    end
+
+    it "validates values coming from the environment too" do
+      with_env({"NEW_C2_PORT" => "99999"}) do
+        expect_raises(ArgumentError, /out of range/) do
+          NewC2::Config.from_cli([] of String)
+        end
+      end
+    end
+
+    it "rejects non-integer and out-of-range numbers" do
+      expect_raises(ArgumentError, /invalid --port/) do
+        NewC2::Config.from_cli(["--port", "abc"])
+      end
+      expect_raises(ArgumentError, /out of range/) do
+        NewC2::Config.from_cli(["--port", "0"])
+      end
+      expect_raises(ArgumentError, /out of range/) do
+        NewC2::Config.from_cli(["--port", "65536"])
+      end
+      expect_raises(ArgumentError, /invalid --task-limit/) do
+        NewC2::Config.from_cli(["--task-limit", "12x"])
+      end
+      expect_raises(ArgumentError, /must be positive/) do
+        NewC2::Config.from_cli(["--task-limit", "0"])
+      end
+      expect_raises(ArgumentError, /must be positive/) do
+        NewC2::Config.from_cli(["--max-result", "0"])
+      end
+    end
+
+    it "reads payload build settings from the environment, with flag overrides" do
+      with_env({
+        "NEW_C2_IMPLANT_DIR" => "/tmp/implant",
+        "NEW_C2_BUILD_DIR"   => "/tmp/builds",
+        "NEW_C2_CC"          => "env-cc",
+      }) do
+        config = NewC2::Config.from_cli([] of String)
+        config.implant_dir.should eq "/tmp/implant"
+        config.build_dir.should eq "/tmp/builds"
+        config.cc.should eq "env-cc"
+
+        config = NewC2::Config.from_cli(["--implant-dir", "/tmp/other", "--cc", "flag-cc"])
+        config.implant_dir.should eq "/tmp/other"
+        config.build_dir.should eq "/tmp/builds"
+        config.cc.should eq "flag-cc"
+      end
+    end
+
+    it "rejects empty bind address and database path" do
+      expect_raises(ArgumentError, /bind address must not be empty/) do
+        NewC2::Config.from_cli(["--bind", ""])
+      end
+      expect_raises(ArgumentError, /database path must not be empty/) do
+        NewC2::Config.from_cli(["--db", ""])
+      end
+    end
+
+    it "reports unknown options and missing values" do
+      expect_raises(OptionParser::InvalidOption, /--nope/) do
+        NewC2::Config.from_cli(["--nope"])
+      end
+      expect_raises(OptionParser::MissingOption) do
+        NewC2::Config.from_cli(["--bind"])
+      end
+    end
+
+    it "prints help for -h/--help" do
+      ["-h", "--help"].each do |flag|
+        ex = expect_raises(NewC2::Config::InfoExit) { NewC2::Config.from_cli([flag]) }
+        ex.text.should contain "Usage: new_c2"
+        ex.text.should contain "--bind"
+        ex.text.should contain "--task-limit"
+      end
+    end
+
+    it "prints the version for -v/--version" do
+      ["-v", "--version"].each do |flag|
+        ex = expect_raises(NewC2::Config::InfoExit) { NewC2::Config.from_cli([flag]) }
+        ex.text.should eq "new_c2 #{NewC2::VERSION}"
+      end
+    end
+  end
+
+  describe "config file" do
+    it "loads scalar settings from a JSON config file" do
+      with_config("x.json", CFG_SPEC_JSON) do |path|
+        with_env(clean_c2_env) do
+          config = NewC2::Config.from_cli(["-c", path])
+          config.bind.should eq "10.5.5.5"
+          config.port.should eq 39700
+          config.db_path.should eq "/tmp/cfgspec.db"
+          config.api_token.should eq "file-token"
+          config.checkin_task_limit.should eq 8
+          config.max_result_bytes.should eq 4096
+          config.implant_dir.should eq "/tmp/cfg-implant"
+          config.cc.should eq "file-cc"
+          config.config_path.should eq path
+          file = config.config_file.not_nil!
+          file.users.should be_empty
+          file.listeners.should be_empty
+        end
+      end
+    end
+
+    it "loads scalar settings from a YAML config file (via --config=PATH too)" do
+      with_config("x.yaml", CFG_SPEC_YAML) do |path|
+        with_env(clean_c2_env) do
+          config = NewC2::Config.from_cli(["--config=#{path}"])
+          config.bind.should eq "10.5.5.5"
+          config.port.should eq 39700
+          config.checkin_task_limit.should eq 8
+        end
+      end
+    end
+
+    it "lets the environment override the file, and flags override both" do
+      with_config("x.json", CFG_SPEC_JSON) do |path|
+        with_env({"NEW_C2_CONFIG" => nil, "NEW_C2_BIND" => "10.6.6.6",
+                  "NEW_C2_PORT" => "39701"}) do
+          # Env wins over the file.
+          config = NewC2::Config.from_cli(["-c", path])
+          config.bind.should eq "10.6.6.6"
+          config.port.should eq 39701
+          # ...but settings the env doesn't mention still come from the file.
+          config.db_path.should eq "/tmp/cfgspec.db"
+          config.checkin_task_limit.should eq 8
+
+          # Flags win over everything.
+          config = NewC2::Config.from_cli(["-c", path, "--bind", "10.7.7.7", "--port", "39702"])
+          config.bind.should eq "10.7.7.7"
+          config.port.should eq 39702
+        end
+      end
+    end
+
+    it "reads the file path from NEW_C2_CONFIG when no flag is given" do
+      with_config("x.json", CFG_SPEC_JSON) do |path|
+        with_env({"NEW_C2_CONFIG" => path}) do
+          config = NewC2::Config.from_cli([] of String)
+          config.bind.should eq "10.5.5.5"
+          config.config_path.should eq path
+        end
+      end
+    end
+
+    it "carries users and listeners sections for the database seed" do
+      with_config("x.yaml", <<-YAML) do |path|
+        users:
+          - username: carol
+            password: carol-pw
+        listeners:
+          - name: cfg-spec-listener
+            host: 127.0.0.1
+            port: 39703
+        YAML
+        with_env(clean_c2_env) do
+          config = NewC2::Config.from_cli(["-c", path])
+          file = config.config_file.not_nil!
+          file.users.map(&.username).should eq ["carol"]
+          file.listeners.map(&.name).should eq ["cfg-spec-listener"]
+        end
+      end
+    end
+
+    it "validates the file and reports problems as ArgumentError" do
+      with_config("bad.json", %({"port": 99999})) do |path|
+        with_env(clean_c2_env) do
+          expect_raises(ArgumentError, /out of range/) do
+            NewC2::Config.from_cli(["-c", path])
+          end
+        end
+      end
+      with_config("bad.yaml", "users:\n  - username: dup\n    password: a\n  - username: dup\n    password: b\n") do |path|
+        with_env(clean_c2_env) do
+          expect_raises(ArgumentError, /duplicate username/) do
+            NewC2::Config.from_cli(["-c", path])
+          end
+        end
+      end
+      with_config("missing.json", "") do |path|
+        File.delete(path)
+        with_env(clean_c2_env) do
+          expect_raises(ArgumentError, /cannot read config file/) do
+            NewC2::Config.from_cli(["-c", path])
+          end
+        end
+      end
+    end
+
+    it "prints an example config for --example-config" do
+      ex = expect_raises(NewC2::Config::InfoExit) { NewC2::Config.from_cli(["--example-config"]) }
+      ex.text.should contain "users:"
+      ex.text.should contain "listeners:"
+
+      ex = expect_raises(NewC2::Config::InfoExit) { NewC2::Config.from_cli(["--example-config", "json"]) }
+      ex.text.should contain %("users")
+      NewC2::ServerConfigFile.from_json(ex.text).should_not be_nil
+    end
+  end
+end
