@@ -210,7 +210,7 @@ typedef struct {
 extern implant_api api;
 
 /* Fills *api*. Exe build: LoadLibraryA + GetProcAddress. PIC build
- * (NEWC2_PIC): PEB walk + export hashing. 0 on success. */
+ * (HALITE_PIC): PEB walk + export hashing. 0 on success. */
 int api_init(void);
 
 #endif /* IMPLANT_PIC_API_H */

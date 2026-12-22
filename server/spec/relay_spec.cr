@@ -17,7 +17,7 @@ def relay_exchange(port : Int, frame : Bytes) : Bytes
   begin
     tcp.write frame
     tcp.flush
-    header = Bytes.new(NewC2::Wire::HEADER_LEN)
+    header = Bytes.new(Halite::Wire::HEADER_LEN)
     tcp.read_fully(header)
     decl = IO::ByteFormat::LittleEndian.decode(UInt32, header[5, 4])
     body = Bytes.new(decl)
@@ -31,11 +31,11 @@ def relay_exchange(port : Int, frame : Bytes) : Bytes
   end
 end
 
-describe "NewC2 pivot relay" do
+describe "Halite pivot relay" do
   it "relays child check-ins, attributes them, gates them and keeps the parent session" do
     client = api_client
     headers = auth_headers
-    port = NewC2::TEST_TCP_PORT2
+    port = Halite::TEST_TCP_PORT2
 
     # A raw-tcp listener: the parent checks in on its socket, so the
     # nested child calls carry the SAME listener_id (gating applies to
@@ -45,8 +45,8 @@ describe "NewC2 pivot relay" do
     response.status_code.should eq 201
     listener_id = JSON.parse(response.body)["listener"]["id"].as_s
 
-    parent = NewC2.provision_agent("pivot-parent", listener_id)
-    child = NewC2.provision_agent("pivot-child", listener_id)
+    parent = Halite.provision_agent("pivot-parent", listener_id)
+    child = Halite.provision_agent("pivot-child", listener_id)
 
     # The parent's own result rides the SAME check-in as the relay
     # (mixed check-ins: parse_checkin skips CI_RELAY, the pre-pass picks
@@ -67,7 +67,7 @@ describe "NewC2 pivot relay" do
                               "exit_code":0,"stdout":"parent ok"}))],
       relays: [{42_i64, child_frame}])
     full = relay_exchange(port, body)
-    info = NewC2::Wire.parse_checkin_reply(full)
+    info = Halite::Wire.parse_checkin_reply(full)
 
     # The parent's own half: its result was ingested, its response is a
     # normal one ...
@@ -82,7 +82,7 @@ describe "NewC2 pivot relay" do
     info.relays.size.should eq 1
     info.relays[0].rel_id.should eq 42_i64
     relayed = info.relays[0].frame
-    nested = NewC2::Wire.parse_checkin_reply(relayed)
+    nested = Halite::Wire.parse_checkin_reply(relayed)
     nested.error.should be_nil
     nested.sleep.should eq child.sleep
     nested.tasks.should be_empty
@@ -104,25 +104,25 @@ describe "NewC2 pivot relay" do
     # Gating: a child attributed to ANOTHER listener is rejected inside
     # the nested call — but the error frame wraps into RS_RELAY and the
     # parent session carries on.
-    other = NewC2.store.create_listener("spec-pivot-other", "127.0.0.1", 39_335)
-    foreign = NewC2.provision_agent("pivot-foreign", other.id)
+    other = Halite.store.create_listener("spec-pivot-other", "127.0.0.1", 39_335)
+    foreign = Halite.provision_agent("pivot-foreign", other.id)
     body = implant_checkin_body(agent_id: parent.id, key: parent.key,
       relays: [{7_i64, implant_checkin_body(agent_id: foreign.id, key: foreign.key)}])
-    info = NewC2::Wire.parse_checkin_reply(relay_exchange(port, body))
+    info = Halite::Wire.parse_checkin_reply(relay_exchange(port, body))
     info.error.should be_nil # the parent itself is fine
     info.relays.size.should eq 1
     info.relays[0].rel_id.should eq 7_i64
-    NewC2::Wire.parse_checkin_reply(info.relays[0].frame).error.should eq "wrong listener"
+    Halite::Wire.parse_checkin_reply(info.relays[0].frame).error.should eq "wrong listener"
 
     # A garbage nested frame earns the standard invalid-frame error the
     # same way — and the parent's next check-in still works.
     body = implant_checkin_body(agent_id: parent.id, key: parent.key,
       relays: [{8_i64, Bytes.new(16)}])
-    info = NewC2::Wire.parse_checkin_reply(relay_exchange(port, body))
+    info = Halite::Wire.parse_checkin_reply(relay_exchange(port, body))
     info.error.should be_nil
-    NewC2::Wire.parse_checkin_reply(info.relays[0].frame).error.
+    Halite::Wire.parse_checkin_reply(info.relays[0].frame).error.
       should eq "invalid wire frame"
-    info = NewC2::Wire.parse_checkin_reply(
+    info = Halite::Wire.parse_checkin_reply(
       relay_exchange(port, implant_checkin_body(agent_id: parent.id, key: parent.key)))
     info.error.should be_nil
 
@@ -143,7 +143,7 @@ describe "NewC2 pivot relay" do
     headers = auth_headers
 
     response = client.post("/api/v1/listeners", headers,
-      %({"name":"spec-pivot-reg","host":"127.0.0.1","port":#{NewC2::TEST_LISTENER_PORT2},"sleep":60,"jitter":5}))
+      %({"name":"spec-pivot-reg","host":"127.0.0.1","port":#{Halite::TEST_LISTENER_PORT2},"sleep":60,"jitter":5}))
     response.status_code.should eq 201
     listener_id = JSON.parse(response.body)["listener"]["id"].as_s
 
@@ -153,7 +153,7 @@ describe "NewC2 pivot relay" do
     payload_id = JSON.parse(response.body)["payload"]["id"].as_i64
     wait_for_payload(client, headers, payload_id)
 
-    parent = NewC2.provision_agent("pivot-reg-parent")
+    parent = Halite.provision_agent("pivot-reg-parent")
     identity = %({"hostname":"RELAY-NEW"})
     body = implant_checkin_body(agent_id: parent.id, key: parent.key,
       relays: [{3_i64, implant_checkin_body(payload_id: payload_id,
@@ -187,7 +187,7 @@ describe "NewC2 pivot relay" do
     client = api_client
     headers = auth_headers
 
-    child = NewC2.provision_agent("pivot-upload")
+    child = Halite.provision_agent("pivot-upload")
     # The upload completes a real task on the child, so the reassembled
     # record ingests against a task that exists.
     response = client.post("/api/v1/agents/#{child.id}/tasks", headers,
@@ -202,7 +202,7 @@ describe "NewC2 pivot relay" do
     half = rec.bytesize // 2
     slice1, slice2 = rec[0, half], rec[half, rec.bytesize - half]
 
-    parent = NewC2.provision_agent("pivot-upload-parent")
+    parent = Halite.provision_agent("pivot-upload-parent")
     {0_i64 => slice1, half.to_i64 => slice2}.each do |offset, data|
       frame = implant_checkin_body(agent_id: child.id, key: child.key,
         upload: {task_id, offset, rec.bytesize.to_i64, data})

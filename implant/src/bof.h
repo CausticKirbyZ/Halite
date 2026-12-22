@@ -2,7 +2,7 @@
 #define IMPLANT_BOF_H
 
 /*
- * newc2 BOF authoring ABI - Cobalt Strike compatible (wire task 22 "bof";
+ * geode BOF authoring ABI - Cobalt Strike compatible (wire task 22 "bof";
  * see docs/protocol.md "BOFs").
  *
  * A BOF is a plain x64 COFF object (mingw: x86_64-w64-mingw32-gcc -c

@@ -1,8 +1,8 @@
 /*
- * newc2.ld - section layout for the implant PIC blob, linked with:
+ * geode.ld - section layout for the implant PIC blob, linked with:
  *
  *   ld -shared -e pic_main -nostdlib --gc-sections --no-insert-timestamp
- *      --script tools/newc2.ld
+ *      --script tools/geode.ld
  *
  * The default mingw PE link emits a pile of auxiliary sections the manual-map
  * loader never reads: .edata (empty export directory), .pdata/.xdata (SEH

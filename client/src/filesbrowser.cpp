@@ -157,7 +157,7 @@ void DirModel::startCwdFetch()
     if (!m_cwdPath.isEmpty() || m_cwdPending) {
         return; // already listed (or a probe is in flight)
     }
-    if (qEnvironmentVariableIsSet("NEWC2_TRACE_FETCH")) {
+    if (qEnvironmentVariableIsSet("HALITE_TRACE_FETCH")) {
         fprintf(stderr, "TRACE startCwdFetch agent=%s\n",
                 m_agentId.toUtf8().constData());
     }
@@ -381,7 +381,7 @@ void DirModel::startFetch(DirNode *node)
     if (!node || !node->isDir || node->fetched || node->loading) {
         return;
     }
-    if (qEnvironmentVariableIsSet("NEWC2_TRACE_FETCH")) {
+    if (qEnvironmentVariableIsSet("HALITE_TRACE_FETCH")) {
         fprintf(stderr, "TRACE startFetch path='%s' root=%d\n",
                 node->path.toUtf8().constData(), node == m_root ? 1 : 0);
     }
@@ -1042,7 +1042,7 @@ FilesBrowser::FilesBrowser(QWidget *parent) : QWidget(parent)
         connect(edit, &QLineEdit::returnPressed, this,
                 &FilesBrowser::onPathActivated);
     }
-    if (qEnvironmentVariableIsSet("NEWC2_TRACE_FETCH")) {
+    if (qEnvironmentVariableIsSet("HALITE_TRACE_FETCH")) {
         connect(m_tree, &QTreeView::expanded, this,
                 [this](const QModelIndex &index) {
                     fprintf(stderr, "TRACE tree expanded: '%s'\n",

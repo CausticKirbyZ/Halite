@@ -4,7 +4,7 @@ require "../src/server_config"
 # Writes *content* to a uniquely-named temp file with the given extension
 # and yields the path; the file is removed afterwards.
 def with_config_file(name : String, content : String)
-  path = File.tempname("new_c2_config", File.extname(name))
+  path = File.tempname("halite_config", File.extname(name))
   File.write(path, content)
   begin
     yield path
@@ -55,16 +55,16 @@ SAMPLE_YAML = <<-YAML
 def entry(name : String, port : Int32, host : String = "0.0.0.0",
           sleep : Int32 = 30, jitter : Int32 = 20, enabled : Bool = true,
           notes : String = "", kind : String = "http", domain : String? = nil)
-  NewC2::ServerConfigFile::ListenerEntry.new(
+  Halite::ServerConfigFile::ListenerEntry.new(
     name, port, host: host, sleep: sleep, jitter: jitter,
     enabled: enabled, notes: notes, kind: kind, domain: domain
   )
 end
 
-describe NewC2::ServerConfigFile do
+describe Halite::ServerConfigFile do
   it "parses a JSON config file" do
     with_config_file("x.json", SAMPLE_JSON) do |path|
-      file = NewC2::ServerConfigFile.parse(path)
+      file = Halite::ServerConfigFile.parse(path)
       file.bind.should eq "10.1.2.3"
       file.port.should eq 39610
       file.db_path.should eq "/tmp/cfg.db"
@@ -84,7 +84,7 @@ describe NewC2::ServerConfigFile do
 
   it "parses a YAML config file" do
     with_config_file("x.yaml", SAMPLE_YAML) do |path|
-      file = NewC2::ServerConfigFile.parse(path)
+      file = Halite::ServerConfigFile.parse(path)
       file.bind.should eq "10.1.2.3"
       file.port.should eq 39610
       file.users.map(&.username).should eq ["alice", "bob"]
@@ -95,10 +95,10 @@ describe NewC2::ServerConfigFile do
 
   it "falls back to YAML for extensionless files (and parses JSON content)" do
     with_config_file("noext-json", SAMPLE_JSON) do |path|
-      NewC2::ServerConfigFile.parse(path).bind.should eq "10.1.2.3"
+      Halite::ServerConfigFile.parse(path).bind.should eq "10.1.2.3"
     end
     with_config_file("noext-yaml", SAMPLE_YAML) do |path|
-      NewC2::ServerConfigFile.parse(path).bind.should eq "10.1.2.3"
+      Halite::ServerConfigFile.parse(path).bind.should eq "10.1.2.3"
     end
   end
 
@@ -125,7 +125,7 @@ describe NewC2::ServerConfigFile do
       end
     end
     with_config_file("hooks.json", content) do |path|
-      file = NewC2::ServerConfigFile.parse(path)
+      file = Halite::ServerConfigFile.parse(path)
       file.webhooks.size.should eq 2
 
       discord = file.webhooks[0]
@@ -152,7 +152,7 @@ describe NewC2::ServerConfigFile do
           enabled: false
       HOOKS
     with_config_file("hooks.yaml", yaml) do |path|
-      file = NewC2::ServerConfigFile.parse(path)
+      file = Halite::ServerConfigFile.parse(path)
       file.webhooks.size.should eq 1
       hook = file.webhooks[0]
       hook.name.should eq "discord"
@@ -166,32 +166,32 @@ describe NewC2::ServerConfigFile do
   it "rejects bad webhook fields at validate! time" do
     # bad url scheme
     expect_raises(ArgumentError, /url must be an http\(s\) URL/) do
-      NewC2::ServerConfigFile.new(
-        webhooks: [NewC2::ServerConfigFile::WebhookEntry.new("n", "ftp://example.com/x")],
+      Halite::ServerConfigFile.new(
+        webhooks: [Halite::ServerConfigFile::WebhookEntry.new("n", "ftp://example.com/x")],
       ).validate!
     end
     # empty url
     expect_raises(ArgumentError, /url is required/) do
-      NewC2::ServerConfigFile.new(
-        webhooks: [NewC2::ServerConfigFile::WebhookEntry.new("n", "")],
+      Halite::ServerConfigFile.new(
+        webhooks: [Halite::ServerConfigFile::WebhookEntry.new("n", "")],
       ).validate!
     end
     # unknown event kind
     expect_raises(ArgumentError, /unknown webhook event/) do
-      NewC2::ServerConfigFile.new(
-        webhooks: [NewC2::ServerConfigFile::WebhookEntry.new("n", "http://127.0.0.1:9/h", events: "agent_registered,bogus")],
+      Halite::ServerConfigFile.new(
+        webhooks: [Halite::ServerConfigFile::WebhookEntry.new("n", "http://127.0.0.1:9/h", events: "agent_registered,bogus")],
       ).validate!
     end
     # template that isn't a JSON object
     expect_raises(ArgumentError, /template must be a JSON object/) do
-      NewC2::ServerConfigFile.new(
-        webhooks: [NewC2::ServerConfigFile::WebhookEntry.new("n", "http://127.0.0.1:9/h", template: "[1,2]")],
+      Halite::ServerConfigFile.new(
+        webhooks: [Halite::ServerConfigFile::WebhookEntry.new("n", "http://127.0.0.1:9/h", template: "[1,2]")],
       ).validate!
     end
     # empty name
     expect_raises(ArgumentError, /name is required/) do
-      NewC2::ServerConfigFile.new(
-        webhooks: [NewC2::ServerConfigFile::WebhookEntry.new("  ", "http://127.0.0.1:9/h")],
+      Halite::ServerConfigFile.new(
+        webhooks: [Halite::ServerConfigFile::WebhookEntry.new("  ", "http://127.0.0.1:9/h")],
       ).validate!
     end
   end
@@ -200,7 +200,7 @@ describe NewC2::ServerConfigFile do
     with_config_file("minimal.json", %({"users": [], "listeners": [
       {"name": "only-name", "port": 1234}
     ]})) do |path|
-      file = NewC2::ServerConfigFile.parse(path)
+      file = Halite::ServerConfigFile.parse(path)
       file.bind.should be_nil
       file.port.should be_nil
       file.users.should be_empty
@@ -219,7 +219,7 @@ describe NewC2::ServerConfigFile do
   it "keeps unknown keys (unmapped) instead of failing" do
     with_config_file("unknown.json", %({"port": 1, "some_future_key": {"a": [1,2]},
       "listeners": [{"name": "n", "port": 2, "future_listener_key": true}]})) do |path|
-      file = NewC2::ServerConfigFile.parse(path)
+      file = Halite::ServerConfigFile.parse(path)
       file.port.should eq 1
       file.unmapped_json["some_future_key"].as_h["a"].as_a.size.should eq 2
       # Round trip preserves the unknown key next to the known ones.
@@ -228,7 +228,7 @@ describe NewC2::ServerConfigFile do
       rendered.should contain %("port":1)
     end
     with_config_file("unknown.yaml", "port: 1\nfuture_top_key: hi\n") do |path|
-      file = NewC2::ServerConfigFile.parse(path)
+      file = Halite::ServerConfigFile.parse(path)
       file.unmapped_yaml["future_top_key"].raw.should eq "hi"
       file.to_yaml.should contain "future_top_key"
     end
@@ -236,132 +236,132 @@ describe NewC2::ServerConfigFile do
 
   it "reports unreadable and malformed files as ArgumentError" do
     expect_raises(ArgumentError, /cannot read config file/) do
-      NewC2::ServerConfigFile.parse("/nonexistent/new_c2_config_xyz.yml")
+      Halite::ServerConfigFile.parse("/nonexistent/halite_config_xyz.yml")
     end
     with_config_file("broken.json", "{not json") do |path|
       expect_raises(ArgumentError, /invalid JSON in config file/) do
-        NewC2::ServerConfigFile.parse(path)
+        Halite::ServerConfigFile.parse(path)
       end
     end
     with_config_file("broken.yaml", "users: [unbalanced\n") do |path|
       expect_raises(ArgumentError, /invalid YAML in config file/) do
-        NewC2::ServerConfigFile.parse(path)
+        Halite::ServerConfigFile.parse(path)
       end
     end
     # Wrong scalar type is reported, not swallowed.
     with_config_file("badtype.json", %({"port": "not-a-number"})) do |path|
-      expect_raises(ArgumentError) { NewC2::ServerConfigFile.parse(path) }
+      expect_raises(ArgumentError) { Halite::ServerConfigFile.parse(path) }
     end
   end
 
   describe "#validate!" do
     it "rejects duplicate usernames and listener names" do
-      file = NewC2::ServerConfigFile.new(
+      file = Halite::ServerConfigFile.new(
         users: [
-          NewC2::ServerConfigFile::UserEntry.new("dup", "pw"),
-          NewC2::ServerConfigFile::UserEntry.new("dup", "pw"),
+          Halite::ServerConfigFile::UserEntry.new("dup", "pw"),
+          Halite::ServerConfigFile::UserEntry.new("dup", "pw"),
         ],
       )
       expect_raises(ArgumentError, /duplicate username/) { file.validate! }
 
-      file = NewC2::ServerConfigFile.new(
+      file = Halite::ServerConfigFile.new(
         listeners: [entry(name: "same", port: 1), entry(name: "same", port: 2)],
       )
       expect_raises(ArgumentError, /duplicate listener name/) { file.validate! }
     end
 
     it "rejects duplicate webhook names" do
-      file = NewC2::ServerConfigFile.new(
+      file = Halite::ServerConfigFile.new(
         webhooks: [
-          NewC2::ServerConfigFile::WebhookEntry.new("dup", "http://127.0.0.1:1/a"),
-          NewC2::ServerConfigFile::WebhookEntry.new("dup", "http://127.0.0.1:2/b"),
+          Halite::ServerConfigFile::WebhookEntry.new("dup", "http://127.0.0.1:1/a"),
+          Halite::ServerConfigFile::WebhookEntry.new("dup", "http://127.0.0.1:2/b"),
         ],
       )
       expect_raises(ArgumentError, /duplicate webhook name/) { file.validate! }
     end
 
     it "rejects empty usernames, passwords and listener names" do
-      file = NewC2::ServerConfigFile.new(
-        users: [NewC2::ServerConfigFile::UserEntry.new("  ", "pw")],
+      file = Halite::ServerConfigFile.new(
+        users: [Halite::ServerConfigFile::UserEntry.new("  ", "pw")],
       )
       expect_raises(ArgumentError, /username must not be empty/) { file.validate! }
 
-      file = NewC2::ServerConfigFile.new(
-        users: [NewC2::ServerConfigFile::UserEntry.new("u", "")],
+      file = Halite::ServerConfigFile.new(
+        users: [Halite::ServerConfigFile::UserEntry.new("u", "")],
       )
       expect_raises(ArgumentError, /password must not be empty/) { file.validate! }
 
-      file = NewC2::ServerConfigFile.new(listeners: [entry(name: "", port: 1)])
+      file = Halite::ServerConfigFile.new(listeners: [entry(name: "", port: 1)])
       expect_raises(ArgumentError, /name must not be empty/) { file.validate! }
     end
 
     it "rejects out-of-range ports, sleep and jitter" do
-      expect_raises(ArgumentError, /out of range/) { NewC2::ServerConfigFile.new(listeners: [entry(name: "n", port: 0)]).validate! }
-      expect_raises(ArgumentError, /out of range/) { NewC2::ServerConfigFile.new(listeners: [entry(name: "n", port: 70_000)]).validate! }
-      expect_raises(ArgumentError, /sleep must be positive/) { NewC2::ServerConfigFile.new(listeners: [entry(name: "n", port: 1, sleep: 0)]).validate! }
-      expect_raises(ArgumentError, /jitter must be 0-100/) { NewC2::ServerConfigFile.new(listeners: [entry(name: "n", port: 1, jitter: 101)]).validate! }
+      expect_raises(ArgumentError, /out of range/) { Halite::ServerConfigFile.new(listeners: [entry(name: "n", port: 0)]).validate! }
+      expect_raises(ArgumentError, /out of range/) { Halite::ServerConfigFile.new(listeners: [entry(name: "n", port: 70_000)]).validate! }
+      expect_raises(ArgumentError, /sleep must be positive/) { Halite::ServerConfigFile.new(listeners: [entry(name: "n", port: 1, sleep: 0)]).validate! }
+      expect_raises(ArgumentError, /jitter must be 0-100/) { Halite::ServerConfigFile.new(listeners: [entry(name: "n", port: 1, jitter: 101)]).validate! }
     end
 
     it "rejects bad hosts and kinds" do
-      expect_raises(ArgumentError, /host may only contain/) { NewC2::ServerConfigFile.new(listeners: [entry(name: "n", port: 1, host: "bad host")]).validate! }
-      expect_raises(ArgumentError, /kind must be http, tcp or dns/) { NewC2::ServerConfigFile.new(listeners: [entry(name: "n", port: 1, kind: "quic")]).validate! }
+      expect_raises(ArgumentError, /host may only contain/) { Halite::ServerConfigFile.new(listeners: [entry(name: "n", port: 1, host: "bad host")]).validate! }
+      expect_raises(ArgumentError, /kind must be http, tcp or dns/) { Halite::ServerConfigFile.new(listeners: [entry(name: "n", port: 1, kind: "quic")]).validate! }
     end
 
     it "requires a valid domain for dns listeners" do
       expect_raises(ArgumentError, /dns listeners require a domain/) do
-        NewC2::ServerConfigFile.new(listeners: [entry(name: "n", port: 1, kind: "dns")]).validate!
+        Halite::ServerConfigFile.new(listeners: [entry(name: "n", port: 1, kind: "dns")]).validate!
       end
       expect_raises(ArgumentError, /domain may only contain/) do
-        NewC2::ServerConfigFile.new(listeners: [entry(name: "n", port: 1, kind: "dns", domain: "bad domain")]).validate!
+        Halite::ServerConfigFile.new(listeners: [entry(name: "n", port: 1, kind: "dns", domain: "bad domain")]).validate!
       end
       expect_raises(ArgumentError, /domain too long/) do
-        NewC2::ServerConfigFile.new(listeners: [entry(name: "n", port: 1, kind: "dns", domain: "x" * 128)]).validate!
+        Halite::ServerConfigFile.new(listeners: [entry(name: "n", port: 1, kind: "dns", domain: "x" * 128)]).validate!
       end
     end
   end
 
   describe ".example / #render" do
     it "renders a sample file in both formats, both parseable" do
-      example = NewC2::ServerConfigFile.example
+      example = Halite::ServerConfigFile.example
 
       yaml = example.render("yaml")
       yaml.should contain "users:"
-      NewC2::ServerConfigFile.from_yaml(yaml).users.size.should eq 2
+      Halite::ServerConfigFile.from_yaml(yaml).users.size.should eq 2
       # The example carries a webhook entry too (round-trips in YAML).
-      yaml_hooks = NewC2::ServerConfigFile.from_yaml(yaml).webhooks
+      yaml_hooks = Halite::ServerConfigFile.from_yaml(yaml).webhooks
       yaml_hooks.size.should eq 1
       yaml_hooks[0].name.should eq "discord-ops"
 
       json = example.render("json")
       json.should contain %("users")
-      NewC2::ServerConfigFile.from_json(json).listeners.size.should eq 2
-      NewC2::ServerConfigFile.from_json(json).webhooks.size.should eq 1
+      Halite::ServerConfigFile.from_json(json).listeners.size.should eq 2
+      Halite::ServerConfigFile.from_json(json).webhooks.size.should eq 1
 
       expect_raises(ArgumentError, /unknown config format/) { example.render("toml") }
     end
   end
 end
 
-describe "NewC2.seed_config_file" do
+describe "Halite.seed_config_file" do
   it "seeds users and listeners into a fresh database, upserting on re-run" do
-    store = NewC2::Store.new(File.tempname("new_c2_seed"))
+    store = Halite::Store.new(File.tempname("halite_seed"))
     begin
-      settings = NewC2::Settings.new(store.db)
+      settings = Halite::Settings.new(store.db)
 
       # Nil file: no-op.
-      NewC2.seed_config_file(store, settings, nil)
+      Halite.seed_config_file(store, settings, nil)
       settings.users.should be_empty
 
-      file = NewC2::ServerConfigFile.new(
+      file = Halite::ServerConfigFile.new(
         users: [
-          NewC2::ServerConfigFile::UserEntry.new("alice", "pw-alice"),
-          NewC2::ServerConfigFile::UserEntry.new("bob", "pw-bob", "bob-key"),
+          Halite::ServerConfigFile::UserEntry.new("alice", "pw-alice"),
+          Halite::ServerConfigFile::UserEntry.new("bob", "pw-bob", "bob-key"),
         ],
         listeners: [
-          NewC2::ServerConfigFile::ListenerEntry.new(name: "cfg-http", port: 39611, host: "127.0.0.1", sleep: 15, jitter: 5),
+          Halite::ServerConfigFile::ListenerEntry.new(name: "cfg-http", port: 39611, host: "127.0.0.1", sleep: 15, jitter: 5),
         ],
       )
-      NewC2.seed_config_file(store, settings, file)
+      Halite.seed_config_file(store, settings, file)
 
       settings.users.map(&.username).should eq ["alice", "bob"]
       settings.authenticate("alice", "pw-alice").should_not be_nil
@@ -375,17 +375,17 @@ describe "NewC2.seed_config_file" do
       listener.enabled.should be_true
 
       # Re-run with changed values: the config file is authoritative.
-      file2 = NewC2::ServerConfigFile.new(
+      file2 = Halite::ServerConfigFile.new(
         users: [
-          NewC2::ServerConfigFile::UserEntry.new("alice", "new-pw-alice"),
-          NewC2::ServerConfigFile::UserEntry.new("bob", "pw-bob-bis"), # no api_key -> keep the old one
+          Halite::ServerConfigFile::UserEntry.new("alice", "new-pw-alice"),
+          Halite::ServerConfigFile::UserEntry.new("bob", "pw-bob-bis"), # no api_key -> keep the old one
         ],
         listeners: [
-          NewC2::ServerConfigFile::ListenerEntry.new(name: "cfg-http", port: 39620, host: "10.0.0.1", sleep: 60, jitter: 10, enabled: false),
-          NewC2::ServerConfigFile::ListenerEntry.new(name: "cfg-dns", port: 39621, host: "0.0.0.0", kind: "dns", domain: "seed.example"),
+          Halite::ServerConfigFile::ListenerEntry.new(name: "cfg-http", port: 39620, host: "10.0.0.1", sleep: 60, jitter: 10, enabled: false),
+          Halite::ServerConfigFile::ListenerEntry.new(name: "cfg-dns", port: 39621, host: "0.0.0.0", kind: "dns", domain: "seed.example"),
         ],
       )
-      NewC2.seed_config_file(store, settings, file2)
+      Halite.seed_config_file(store, settings, file2)
 
       settings.authenticate("alice", "new-pw-alice").should_not be_nil
       settings.authenticate("alice", "pw-alice").should be_nil
@@ -409,20 +409,20 @@ describe "NewC2.seed_config_file" do
   end
 
   it "upserts webhooks by name, re-applying the file exactly on re-run" do
-    store = NewC2::Store.new(File.tempname("new_c2_seed"))
+    store = Halite::Store.new(File.tempname("halite_seed"))
     begin
-      settings = NewC2::Settings.new(store.db)
+      settings = Halite::Settings.new(store.db)
 
-      file = NewC2::ServerConfigFile.new(
+      file = Halite::ServerConfigFile.new(
         webhooks: [
-          NewC2::ServerConfigFile::WebhookEntry.new(
+          Halite::ServerConfigFile::WebhookEntry.new(
             "cfg-hook", "http://127.0.0.1:39700/hook",
             events: "agent_registered,task_complete",
             template: %({"content": "v1 {event}"}),
           ),
         ],
       )
-      NewC2.seed_config_file(store, settings, file)
+      Halite.seed_config_file(store, settings, file)
 
       hook = store.webhook_by_name("cfg-hook").not_nil!
       hook.url.should eq "http://127.0.0.1:39700/hook"
@@ -435,14 +435,14 @@ describe "NewC2.seed_config_file" do
       # filter and template are cleared (file omits them), and the hook is
       # disabled. id + created_at survive; the row is re-applied, not
       # duplicated.
-      file2 = NewC2::ServerConfigFile.new(
+      file2 = Halite::ServerConfigFile.new(
         webhooks: [
-          NewC2::ServerConfigFile::WebhookEntry.new(
+          Halite::ServerConfigFile::WebhookEntry.new(
             "cfg-hook", "http://10.0.0.9:39701/hook", enabled: false,
           ),
         ],
       )
-      NewC2.seed_config_file(store, settings, file2)
+      Halite.seed_config_file(store, settings, file2)
 
       updated = store.webhook_by_name("cfg-hook").not_nil!
       updated.id.should eq hook.id
@@ -453,12 +453,12 @@ describe "NewC2.seed_config_file" do
       updated.enabled.should be_false
 
       # A second webhook is simply created alongside.
-      file3 = NewC2::ServerConfigFile.new(
+      file3 = Halite::ServerConfigFile.new(
         webhooks: [
-          NewC2::ServerConfigFile::WebhookEntry.new("other", "http://127.0.0.1:39702/hook"),
+          Halite::ServerConfigFile::WebhookEntry.new("other", "http://127.0.0.1:39702/hook"),
         ],
       )
-      NewC2.seed_config_file(store, settings, file3)
+      Halite.seed_config_file(store, settings, file3)
       store.webhook_by_name("other").not_nil!.url.should eq "http://127.0.0.1:39702/hook"
       store.list_webhooks.size.should eq 2
     ensure

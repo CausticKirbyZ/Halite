@@ -1,8 +1,8 @@
 require "./spec_helper"
 
-describe NewC2::Store do
+describe Halite::Store do
   it "creates and finds agents" do
-    store = NewC2::Store.new(File.tempname("new_c2_spec"))
+    store = Halite::Store.new(File.tempname("halite_spec"))
     agent = store.create_agent("lab-top", sleep_sec: 15, jitter_pct: 30, tags: "red")
     agent.id.size.should eq 16
     agent.key.size.should eq 32
@@ -25,7 +25,7 @@ describe NewC2::Store do
   end
 
   it "dispatches queued tasks oldest first" do
-    store = NewC2::Store.new(File.tempname("new_c2_spec"))
+    store = Halite::Store.new(File.tempname("halite_spec"))
     agent = store.create_agent("a1")
     empty_args = JSON::Any.new({} of String => JSON::Any)
     t1 = store.create_task(agent.id, "shell", JSON::Any.new({"command" => JSON::Any.new("whoami")})).not_nil!
@@ -50,7 +50,7 @@ describe NewC2::Store do
   end
 
   it "ticks TimeLoops (burst cap, done flip, stop)" do
-    store = NewC2::Store.new(File.tempname("new_c2_spec"))
+    store = Halite::Store.new(File.tempname("halite_spec"))
     agent = store.create_agent("loops")
     args = JSON::Any.new({"command" => JSON::Any.new("whoami")} of String => JSON::Any)
 
@@ -98,7 +98,7 @@ describe NewC2::Store do
   end
 
   it "records results once; late deltas for done tasks append" do
-    store = NewC2::Store.new(File.tempname("new_c2_spec"))
+    store = Halite::Store.new(File.tempname("halite_spec"))
     agent = store.create_agent("a2")
     task = store.create_task(agent.id, "shell", JSON::Any.new({} of String => JSON::Any)).not_nil!
     store.dispatch_tasks(agent.id, 4)
@@ -128,7 +128,7 @@ describe NewC2::Store do
   end
 
   it "updates and deletes agents" do
-    store = NewC2::Store.new(File.tempname("new_c2_spec"))
+    store = Halite::Store.new(File.tempname("halite_spec"))
     agent = store.create_agent("tmp")
     store.create_task(agent.id, "kill", JSON::Any.new({} of String => JSON::Any))
 
@@ -147,7 +147,7 @@ describe NewC2::Store do
   end
 
   it "validates API tokens" do
-    store = NewC2::Store.new(File.tempname("new_c2_spec"))
+    store = Halite::Store.new(File.tempname("halite_spec"))
     store.ensure_token("abc123")
     store.valid_token?("abc123").should be_true
     store.valid_token?(" abc123 ").should be_true
@@ -158,7 +158,7 @@ describe NewC2::Store do
   end
 
   it "logs and lists events" do
-    store = NewC2::Store.new(File.tempname("new_c2_spec"))
+    store = Halite::Store.new(File.tempname("halite_spec"))
     agent = store.create_agent("ev")
     store.log_event(agent.id, "task_complete", JSON::Any.new({"task_id" => JSON::Any.new(1_i64)}))
     store.log_event(nil, "agent_created", JSON::Any.new({} of String => JSON::Any))
@@ -171,7 +171,7 @@ describe NewC2::Store do
   end
 
   it "records persistent session state (console, ps, listings, cwd)" do
-    store = NewC2::Store.new(File.tempname("new_c2_spec"))
+    store = Halite::Store.new(File.tempname("halite_spec"))
     agent = store.create_agent("sess")
     empty_args = JSON::Any.new({} of String => JSON::Any)
 
@@ -219,12 +219,12 @@ describe NewC2::Store do
     session.cwd.should eq "C:\\Users\\op"
 
     # The console transcript keeps the newest CONSOLE_MAX_LINES rows.
-    (NewC2::Store::CONSOLE_MAX_LINES + 5).times do |i|
+    (Halite::Store::CONSOLE_MAX_LINES + 5).times do |i|
       store.session_log(agent.id, 1, "line #{i}")
     end
     capped = store.session(agent.id).not_nil!.console
-    capped.size.should eq NewC2::Store::CONSOLE_MAX_LINES
-    capped.last.text.should eq "line #{NewC2::Store::CONSOLE_MAX_LINES + 4}"
+    capped.size.should eq Halite::Store::CONSOLE_MAX_LINES
+    capped.last.text.should eq "line #{Halite::Store::CONSOLE_MAX_LINES + 4}"
 
     # Deleting the agent cascades its session state away.
     store.delete_agent(agent.id).should be_true
@@ -233,7 +233,7 @@ describe NewC2::Store do
   end
 
   it "serves no session for unknown agents" do
-    store = NewC2::Store.new(File.tempname("new_c2_spec"))
+    store = Halite::Store.new(File.tempname("halite_spec"))
     store.session("deadbeefdeadbeef").should be_nil
     store.close
   end

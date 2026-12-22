@@ -2,7 +2,7 @@ require "json"
 require "uri"
 require "yaml"
 
-module NewC2
+module Halite
   # Task types understood by the implant (see docs/protocol.md).
   TASK_TYPES = Set.new(%w[sysinfo shell powershell exec dir enum_dir type download upload
     ps privs cd screenshot spawn spawnas sleep kill inject killproc
@@ -39,7 +39,7 @@ module NewC2
     getter created_at : String
     getter agent_count : Int32
     getter payload_count : Int32
-    # Transport: "http" (HTTP over TCP, the default), "tcp" (raw NC2 frames
+    # Transport: "http" (HTTP over TCP, the default), "tcp" (raw Halite frames
     # over TCP, no HTTP) or "dns" (UDP TXT queries). DNS listeners
     # additionally carry the zone *domain* check-in queries are encoded
     # under (required for kind "dns", NULL otherwise).
@@ -206,7 +206,7 @@ module NewC2
 
   # Validates an operator-supplied kill date (payload builds) and converts
   # it to epoch seconds at UTC midnight — the value baked into the implant
-  # as -DNEWC2_KILL_EPOCH. Accepts the ISO form YYYY-MM-DD only, with a
+  # as -DHALITE_KILL_EPOCH. Accepts the ISO form YYYY-MM-DD only, with a
   # sane year range (2000-2100) and a real calendar date; blank input is
   # "no kill date" (nil). Raises ArgumentError with a human-readable reason
   # otherwise (the payload route turns that into a 400 before persisting).
@@ -255,11 +255,11 @@ module NewC2
     # plus the DNS zone domain for dns builds (baked in as -D defines).
     getter transport : String
     getter dns_domain : String?
-    # Debug build: bakes -DNEWC2_DEBUG in; the implant then logs a detail
+    # Debug build: bakes -DHALITE_DEBUG in; the implant then logs a detail
     # line per protocol step to stderr instead of staying silent.
     getter debug : Bool
     # Optional kill date (ISO YYYY-MM-DD): the builder converts it to UTC
-    # midnight epoch seconds and bakes -DNEWC2_KILL_EPOCH in; the implant
+    # midnight epoch seconds and bakes -DHALITE_KILL_EPOCH in; the implant
     # exits cleanly on/after it. NULL when the build had no kill date.
     getter kill_date : String?
 

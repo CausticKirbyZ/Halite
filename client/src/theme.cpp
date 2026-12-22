@@ -1,7 +1,7 @@
 #include "theme.h"
 
 /*
- * new_c2 operator client — "neon grid" theme.
+ * Halite operator client — "neon grid" theme.
  *
  * Dark blue-black base with hot pink and cyan accents. Readability rules
  * applied here:

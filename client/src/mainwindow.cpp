@@ -60,7 +60,7 @@
 MainWindow::MainWindow(QWidget *parent)
     : QMainWindow(parent)
 {
-    setWindowTitle(QStringLiteral("new_c2 operator client"));
+    setWindowTitle(QStringLiteral("Halite operator client"));
     buildUi();
     applyWindowFrame(this);
 
@@ -1791,7 +1791,7 @@ void MainWindow::populateListenersTable(const QJsonArray &listeners)
             kindItem->setToolTip(QStringLiteral("DNS beacon: chunked TXT queries "
                                                 "over UDP on the port above"));
         } else if (kind == QStringLiteral("tcp")) {
-            kindItem->setToolTip(QStringLiteral("Raw TCP: bare NC2 frames on the "
+            kindItem->setToolTip(QStringLiteral("Raw TCP: bare Halite frames on the "
                                                 "port above, no HTTP framing"));
         }
         m_listenersTable->setItem(row, 3, kindItem);
@@ -3289,7 +3289,7 @@ void MainWindow::quickActionKillProcess(qint64 pid)
 // gets the summary line.
 void MainWindow::onFetchDir(const QString &agentId, const QString &path)
 {
-    if (qEnvironmentVariableIsSet("NEWC2_TRACE_FETCH")) {
+    if (qEnvironmentVariableIsSet("HALITE_TRACE_FETCH")) {
         fprintf(stderr, "TRACE onFetchDir path='%s' agent=%s\n",
                 path.toUtf8().constData(),
                 agentId.toUtf8().constData());

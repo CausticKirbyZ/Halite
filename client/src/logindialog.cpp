@@ -16,7 +16,7 @@
 LoginDialog::LoginDialog(QWidget *parent)
     : QDialog(parent)
 {
-    setWindowTitle(QStringLiteral("new_c2 login"));
+    setWindowTitle(QStringLiteral("Halite login"));
     setModal(true);
     applyWindowFrame(this);
 

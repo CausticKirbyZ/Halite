@@ -1,7 +1,7 @@
 # Thin wrapper around the Crystal toolchain; see README.md for details.
 # The root Makefile calls this via `make -C server`.
 
-BIN := bin/new_c2
+BIN := bin/halite
 
 .PHONY: all build spec clean
 
@@ -12,7 +12,7 @@ all: build
 build:
 	[ -d lib ] || shards install
 	mkdir -p $(dir $(BIN))
-	crystal build -p src/new_c2.cr -o $(BIN)
+	crystal build -p src/halite.cr -o $(BIN)
 
 spec:
 	crystal spec

@@ -155,7 +155,7 @@ void ProcessTree::onSearchChanged()
 
 int ProcessTree::ingestPs(const QString &agentId, const QString &psText)
 {
-    if (qEnvironmentVariableIsSet("NEWC2_TRACE_FETCH")) {
+    if (qEnvironmentVariableIsSet("HALITE_TRACE_FETCH")) {
         fprintf(stderr, "TRACE ingestPs agent=%s text %d bytes, %d lines\n",
                 agentId.toUtf8().constData(),
                 static_cast<int>(psText.toUtf8().size()),
@@ -408,7 +408,7 @@ void ProcessTree::rebuildTree()
     if (m_expandAll) {
         m_tree->expandAll();
     }
-    if (qEnvironmentVariableIsSet("NEWC2_TRACE_FETCH")) {
+    if (qEnvironmentVariableIsSet("HALITE_TRACE_FETCH")) {
         fprintf(stderr, "TRACE rebuildTree filter='%s' shown %d of %d procs\n",
                 filter.toUtf8().constData(), rows.size(),
                 static_cast<int>(m_procs.size()));

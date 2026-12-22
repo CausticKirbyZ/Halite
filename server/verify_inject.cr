@@ -8,11 +8,11 @@ require "http/client"
 require "socket"
 
 API      = "http://127.0.0.1:3000"
-TOKEN    = ENV["NC2_TOKEN"]? || "fixed-api-key-here"
+TOKEN    = ENV["HALITE_TOKEN"]? || "fixed-api-key-here"
 DNS_HOST = "192.168.1.111"
 DNS_PORT = 5350
 ZONE     = "example.local"
-BLOB     = "/home/valerye/Documents/git_repos/new_c2/payloads/payload-4/newc2.bin"
+BLOB     = "/home/valerye/Documents/git_repos/Halite/payloads/payload-4/geode.bin"
 
 DNS_B32 = "abcdefghijklmnopqrstuvwxyz234567"
 
@@ -171,30 +171,30 @@ def exchange(sid : String, body : Bytes, agent : String? = nil) : Bytes
 end
 
 def registration_body(hostname : String) : Bytes
-  w = NewC2::Wire::Writer.new
-  w.put_u64 NewC2::Wire::CI_PAYLOAD_ID, 3_u64
-  inner = NewC2::Wire::Writer.new
-  inner.put_str NewC2::Wire::OS_HOSTNAME, hostname
-  inner.put_str NewC2::Wire::OS_USERNAME, "localadmin"
-  inner.put_str NewC2::Wire::OS_NAME, "Windows 11"
-  inner.put_str NewC2::Wire::OS_ARCH, "x64"
-  w.put_tlv NewC2::Wire::CI_OS_INFO, inner.to_slice
-  NewC2::Wire.frame(NewC2::Wire::KIND_CHECKIN, w.to_slice)
+  w = Halite::Wire::Writer.new
+  w.put_u64 Halite::Wire::CI_PAYLOAD_ID, 3_u64
+  inner = Halite::Wire::Writer.new
+  inner.put_str Halite::Wire::OS_HOSTNAME, hostname
+  inner.put_str Halite::Wire::OS_USERNAME, "localadmin"
+  inner.put_str Halite::Wire::OS_NAME, "Windows 11"
+  inner.put_str Halite::Wire::OS_ARCH, "x64"
+  w.put_tlv Halite::Wire::CI_OS_INFO, inner.to_slice
+  Halite::Wire.frame(Halite::Wire::KIND_CHECKIN, w.to_slice)
 end
 
 def keyed_body(agent_id : String, key : String, result : JSON::Any? = nil) : Bytes
-  w = NewC2::Wire::Writer.new
-  w.put_str NewC2::Wire::CI_AGENT_ID, agent_id
-  w.put_str NewC2::Wire::CI_KEY, key
+  w = Halite::Wire::Writer.new
+  w.put_str Halite::Wire::CI_AGENT_ID, agent_id
+  w.put_str Halite::Wire::CI_KEY, key
   if result
-    inner = NewC2::Wire::Writer.new
-    inner.put_u64 NewC2::Wire::RES_TASK_ID, result["task_id"].as_i64.to_u64
-    inner.put_u8 NewC2::Wire::RES_STATUS,
-      result["status"].as_s == "failed" ? NewC2::Wire::RESULT_FAILED : NewC2::Wire::RESULT_DONE
-    inner.put_str NewC2::Wire::RES_STDOUT, result["stdout"].as_s
-    w.put_tlv NewC2::Wire::CI_RESULT, inner.to_slice
+    inner = Halite::Wire::Writer.new
+    inner.put_u64 Halite::Wire::RES_TASK_ID, result["task_id"].as_i64.to_u64
+    inner.put_u8 Halite::Wire::RES_STATUS,
+      result["status"].as_s == "failed" ? Halite::Wire::RESULT_FAILED : Halite::Wire::RESULT_DONE
+    inner.put_str Halite::Wire::RES_STDOUT, result["stdout"].as_s
+    w.put_tlv Halite::Wire::CI_RESULT, inner.to_slice
   end
-  NewC2::Wire.frame(NewC2::Wire::KIND_CHECKIN, w.to_slice)
+  Halite::Wire.frame(Halite::Wire::KIND_CHECKIN, w.to_slice)
 end
 
 def parse_task(rec : Bytes)
@@ -203,13 +203,13 @@ def parse_task(rec : Bytes)
   path = nil
   pid = 0_u32
   data = nil
-  NewC2::Wire::Reader.new(rec).each do |tag, val|
+  Halite::Wire::Reader.new(rec).each do |tag, val|
     case tag
-    when NewC2::Wire::TK_TASK_ID then id = NewC2::Wire.get_u64(val).to_i64
-    when NewC2::Wire::TK_TYPE then type = NewC2::Wire.task_type_name(NewC2::Wire.get_u8(val).to_i) || "?"
-    when NewC2::Wire::TK_PATH then path = NewC2::Wire.str(val)
-    when NewC2::Wire::TK_PID then pid = NewC2::Wire.get_u32(val)
-    when NewC2::Wire::TK_DATA then data = val
+    when Halite::Wire::TK_TASK_ID then id = Halite::Wire.get_u64(val).to_i64
+    when Halite::Wire::TK_TYPE then type = Halite::Wire.task_type_name(Halite::Wire.get_u8(val).to_i) || "?"
+    when Halite::Wire::TK_PATH then path = Halite::Wire.str(val)
+    when Halite::Wire::TK_PID then pid = Halite::Wire.get_u32(val)
+    when Halite::Wire::TK_DATA then data = val
     end
   end
   {id: id, type: type, path: path, pid: pid, data: data}
@@ -229,7 +229,7 @@ SID2 = RUN + "02"
 SID3 = RUN + "03"
 
 puts "== 1. registration check-in over DNS (payload_id=3) =="
-reg = NewC2::Wire.parse_checkin_reply(exchange(SID1, registration_body("VERIFY-DNS")))
+reg = Halite::Wire.parse_checkin_reply(exchange(SID1, registration_body("VERIFY-DNS")))
 agent_id = reg.agent_id
 key = reg.key
 raise "no agent id/key issued" if agent_id.nil? || key.nil?
@@ -247,8 +247,8 @@ puts "   task #{task_id} queued"
 puts "== 3. keyed check-in over DNS: fetch the inject-sized response =="
 resp_body = exchange(SID2, keyed_body(agent_id, key))
 puts "   raw response frame: #{resp_body.size} bytes (base32 #{b32_encode(resp_body).size} chars)"
-raise "response exceeds DNS_MAX_RESPONSE" if resp_body.size >= NewC2::DNS_MAX_RESPONSE
-info = NewC2::Wire.parse_checkin_reply(resp_body)
+raise "response exceeds DNS_MAX_RESPONSE" if resp_body.size >= Halite::DNS_MAX_RESPONSE
+info = Halite::Wire.parse_checkin_reply(resp_body)
 raise "expected 1 task, got #{info.tasks.size}" unless info.tasks.size == 1
 task = parse_task(info.tasks.first)
 raise "type: #{task[:type]}" unless task[:type] == "inject"

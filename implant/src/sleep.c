@@ -37,13 +37,13 @@ static const implant_sleep TECH_SYS   = {"sys", sleep_sys};
 
 const implant_sleep *sleep_current(void)
 {
-#ifndef NEWC2_SLEEP_TECH
-#define NEWC2_SLEEP_TECH "win32"
+#ifndef HALITE_SLEEP_TECH
+#define HALITE_SLEEP_TECH "win32"
 #endif
-    if (strcmp(NEWC2_SLEEP_TECH, "nt") == 0) {
+    if (strcmp(HALITE_SLEEP_TECH, "nt") == 0) {
         return &TECH_NT;
     }
-    if (strcmp(NEWC2_SLEEP_TECH, "sys") == 0) {
+    if (strcmp(HALITE_SLEEP_TECH, "sys") == 0) {
         return &TECH_SYS;
     }
     return &TECH_WIN32;

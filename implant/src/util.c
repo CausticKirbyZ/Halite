@@ -9,16 +9,16 @@
 
 /*
  * Console output. Neither Windows build links a C runtime, so the exe's
- * fatal/usage messages and every debug line (-DNEWC2_DEBUG, baked in by
+ * fatal/usage messages and every debug line (-DHALITE_DEBUG, baked in by
  * the payload builder's "debug" option) go through msvcrt's printf,
  * resolved lazily with LoadLibraryA/GetProcAddress; OutputDebugStringA
  * is the fallback when msvcrt is unavailable. Debug builds additionally
  * mirror every debug_log line to OutputDebugStringA, so Sysinternals
  * DebugView shows them even with no console to read (a manually mapped
- * PIC blob). The native test rig (no NEWC2_NO_CRT, POSIX libc) keeps
+ * PIC blob). The native test rig (no HALITE_NO_CRT, POSIX libc) keeps
  * plain stderr output.
  */
-#ifdef NEWC2_NO_CRT
+#ifdef HALITE_NO_CRT
 
 typedef int (*pfn_console_printf)(const char *, ...);
 
@@ -41,7 +41,7 @@ static pfn_console_printf console_printf_get(void)
     if (msvcrt && api.GetProcAddress) {
         f = api.GetProcAddress(msvcrt, fn);
     }
-#ifndef NEWC2_PIC
+#ifndef HALITE_PIC
     /* The exe build also carries the plain kernel32 imports, so output
      * still works before api_init() has run (or after a partial one). */
     if (!msvcrt) {
@@ -70,7 +70,7 @@ void console_print(const char *msg)
         api.OutputDebugStringA(msg);
         return;
     }
-#ifndef NEWC2_PIC
+#ifndef HALITE_PIC
     OutputDebugStringA(msg);
 #endif
 }
@@ -82,18 +82,18 @@ void console_print(const char *msg)
     fprintf(stderr, "%s", msg);
 }
 
-#endif /* NEWC2_NO_CRT */
+#endif /* HALITE_NO_CRT */
 
-#ifdef NEWC2_DEBUG
+#ifdef HALITE_DEBUG
 
-#ifdef NEWC2_NO_CRT
+#ifdef HALITE_NO_CRT
 /* DebugView mirror (Sysinternals DebugView). PIC builds go through the
  * api-table slot, resolved from kernel32 during api_init - lines logged
  * before that simply skip the mirror; the exe build has the plain
  * kernel32 import, always present. */
 static void debug_ods(const char *msg)
 {
-#ifdef NEWC2_PIC
+#ifdef HALITE_PIC
     if (api.OutputDebugStringA) {
         api.OutputDebugStringA(msg);
     }
@@ -101,7 +101,7 @@ static void debug_ods(const char *msg)
     OutputDebugStringA(msg);
 #endif
 }
-#endif /* NEWC2_NO_CRT */
+#endif /* HALITE_NO_CRT */
 
 /* Detail line for debug builds: millisecond tick + the formatted message.
  * The tick makes beacon-loop ordering/timing obvious. */
@@ -115,9 +115,9 @@ void debug_log(const char *fmt, ...)
     va_end(ap);
     unsigned long tick =
         api.GetTickCount64 ? (unsigned long)api.GetTickCount64() : 0;
-    pic_snprintf(line, sizeof(line), "newc2 [%lums]: %s\n", tick, buf);
+    pic_snprintf(line, sizeof(line), "geode [%lums]: %s\n", tick, buf);
     console_print(line);
-#ifdef NEWC2_NO_CRT
+#ifdef HALITE_NO_CRT
     /* Mirror to DebugView as well, so debug builds are watchable without
      * a terminal. Skipped when console_print already fell back to
      * OutputDebugStringA (printf sink dead): one line, one sink. */
@@ -126,7 +126,7 @@ void debug_log(const char *fmt, ...)
     }
 #endif
 }
-#endif /* NEWC2_DEBUG */
+#endif /* HALITE_DEBUG */
 
 void sb_init(strbuf *sb)
 {

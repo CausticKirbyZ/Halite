@@ -1,6 +1,6 @@
-# new_c2 operator client
+# Halite operator client
 
-Qt6 Widgets desktop client for the new_c2 server. Talks REST for all
+Qt6 Widgets desktop client for the Halite server. Talks REST for all
 operations and subscribes to the server's WebSocket event hub for live
 updates (agent check-ins, task dispatch/completion, listener changes).
 
@@ -11,7 +11,7 @@ Requires Qt 6 with Widgets, Network, and WebSockets (tested with 6.12):
 ```sh
 cmake -B build -DCMAKE_BUILD_TYPE=Release
 cmake --build build -j
-./build/new_c2_client
+./build/halite_client
 ```
 
 ## Usage
@@ -189,7 +189,7 @@ the QSS there; text/selection colors are chosen for high contrast. A headless
 screenshot is available for quick checks:
 
 ```sh
-NEWC2_SHOT=/tmp/shot.png QT_QPA_PLATFORM=offscreen ./build/new_c2_client
+HALITE_SHOT=/tmp/shot.png QT_QPA_PLATFORM=offscreen ./build/halite_client
 ```
 
 ## Layout

@@ -2,11 +2,11 @@
 #define IMPLANT_WIRE_H
 
 /*
- * new_c2 binary wire protocol v1 (implant <-> server only; the REST/WS API
+ * Halite binary wire protocol v1 (implant <-> server only; the REST/WS API
  * stays JSON). One frame per HTTP body / DNS query stream:
  *
  *   header (9 bytes, little-endian):
- *     magic  "NC2"      3 bytes
+ *     magic  "HLT"      3 bytes
  *     version = 1       1 byte
  *     kind               1 byte  (1 = check-in, 2 = response)
  *     body length       u32 LE
@@ -25,9 +25,9 @@
 
 /* ---- framing ---------------------------------------------------------- */
 
-#define WIRE_MAGIC_0 'N'
-#define WIRE_MAGIC_1 'C'
-#define WIRE_MAGIC_2 '2'
+#define WIRE_MAGIC_0 'H'
+#define WIRE_MAGIC_1 'L'
+#define WIRE_MAGIC_2 'T'
 #define WIRE_VERSION  1
 #define WIRE_HEADER_LEN 9 /* magic(3) + version(1) + kind(1) + body len u32 */
 
@@ -67,7 +67,7 @@ enum {
 /* ---- relay nested sub-tags (pivot; shared by CI_RELAY / RS_RELAY) ------ */
 
 #define WIRE_REL_ID    0x01 /* u64: relay slot id (parent-assigned) */
-#define WIRE_REL_FRAME 0x02 /* raw: one COMPLETE nested NC2 frame (the
+#define WIRE_REL_FRAME 0x02 /* raw: one COMPLETE nested Halite frame (the
                              * 9-byte header included), so either side can
                              * run its ordinary frame parser on it */
 

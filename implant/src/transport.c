@@ -1,5 +1,5 @@
 /*
- * Transport selection for the implant's check-in loop. NEWC2_TRANSPORT (a
+ * Transport selection for the implant's check-in loop. HALITE_TRANSPORT (a
  * build-time define set by the server-side payload builder, default "http")
  * picks the implementation. All transports are always compiled in, so the
  * selection is a pointer swap — nothing else in the beacon changes.
@@ -16,13 +16,13 @@
 
 const implant_transport *transport_current(void)
 {
-#ifndef NEWC2_TRANSPORT
-#define NEWC2_TRANSPORT "http"
+#ifndef HALITE_TRANSPORT
+#define HALITE_TRANSPORT "http"
 #endif
-    if (strcmp(NEWC2_TRANSPORT, "dns") == 0) {
+    if (strcmp(HALITE_TRANSPORT, "dns") == 0) {
         return &transport_dns;
     }
-    if (strcmp(NEWC2_TRANSPORT, "tcp") == 0) {
+    if (strcmp(HALITE_TRANSPORT, "tcp") == 0) {
         return &transport_tcp;
     }
     return &transport_http;

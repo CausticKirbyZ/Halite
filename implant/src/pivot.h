@@ -5,7 +5,7 @@
  * Beacon->beacon pivot relay (wire task 21 "pivot"; see docs/protocol.md
  * "Pivoting"). The parent implant listens on a TCP port; a CHILD implant
  * (a stock tcp-transport payload pointed at that port) connects once per
- * check-in and exchanges ONE complete NC2 frame per connection. Each
+ * check-in and exchanges ONE complete Halite frame per connection. Each
  * accepted connection is one relay slot:
  *
  *   child frame in  -> queued in the slot -> rides the parent's NEXT

@@ -1,5 +1,5 @@
 /*
- * bof_sample - test BOF for the newc2 loader ABI (src/bof.h), written in
+ * bof_sample - test BOF for the geode loader ABI (src/bof.h), written in
  * the Cobalt Strike style: a `go(PCHAR Buffer, ULONG Length)` entry,
  * datap argument parsing and BeaconOutput/BeaconPrintf output.
  *

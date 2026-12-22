@@ -1,7 +1,7 @@
 [Desktop Entry]
 Type=Application
-Name=new_c2 client
-Exec=new_c2_client
-Icon=new_c2_client
+Name=Halite client
+Exec=halite_client
+Icon=halite_client
 Categories=Development;
 Terminal=false

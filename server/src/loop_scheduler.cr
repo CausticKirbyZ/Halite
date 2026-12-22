@@ -1,7 +1,7 @@
 require "./db"
 require "./models"
 
-module NewC2
+module Halite
   # TimeLoop scheduler (docs/protocol.md "TimeLoop"): a background fiber
   # that wakes every TICK, finds the active loops whose next iteration is
   # due, and enqueues those iterations as ordinary task rows (the
@@ -35,7 +35,7 @@ module NewC2
     private def tick : Nil
       @store.due_loops(Time.utc).each do |loop_row|
         @store.tick_loop(loop_row.id).each do |task|
-          NewC2.hub.broadcast do |b|
+          Halite.hub.broadcast do |b|
             b.object do
               b.field "type", "task_created"
               b.field "task" { task.to_json(b) }

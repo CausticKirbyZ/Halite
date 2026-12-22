@@ -3,7 +3,7 @@ require "sqlite3"
 require "openssl" # create_bof: SHA256 of the stored object bytes
 require "./models"
 
-module NewC2
+module Halite
   # SQLite-backed persistence: agents, tasks, results, events, API tokens,
   # settings (users section — see Settings).
   class Store
@@ -51,7 +51,7 @@ module NewC2
       unless table_has_column?("payloads", "listener_id")
         db.exec "ALTER TABLE payloads ADD COLUMN listener_id TEXT REFERENCES listeners(id) ON DELETE SET NULL"
       end
-      # Transport layer: listeners pick http (HTTP over TCP), tcp (raw NC2
+      # Transport layer: listeners pick http (HTTP over TCP), tcp (raw Halite
       # frames over TCP) or dns (UDP) transport; payloads snapshot their
       # listener's choice at build time.
       unless table_has_column?("listeners", "kind")
@@ -70,7 +70,7 @@ module NewC2
         db.exec "ALTER TABLE payloads ADD COLUMN debug INTEGER NOT NULL DEFAULT 0"
       end
       # Optional kill date (ISO YYYY-MM-DD): baked into the build as
-      # -DNEWC2_KILL_EPOCH; the implant exits cleanly on/after it.
+      # -DHALITE_KILL_EPOCH; the implant exits cleanly on/after it.
       unless table_has_column?("payloads", "kill_date")
         db.exec "ALTER TABLE payloads ADD COLUMN kill_date TEXT"
       end

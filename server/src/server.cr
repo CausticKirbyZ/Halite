@@ -11,10 +11,10 @@ require "./wire"
 require "./dns"
 require "./listener_manager"
 
-# Wires config, storage, event hub and HTTP surface together. `NewC2.run`
-# (entry point in new_c2.cr) sets everything up from the environment and
+# Wires config, storage, event hub and HTTP surface together. `Halite.run`
+# (entry point in halite.cr) sets everything up from the environment and
 # starts Kemal; specs call .setup directly with a test config.
-module NewC2
+module Halite
   VERSION = "0.1.0"
 
   @@config : Config?

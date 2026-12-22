@@ -9,7 +9,7 @@
  * transport, and parses the server's wire-encoded response. HTTP (the
  * default), raw TCP and DNS implement this interface; transport_current()
  * picks one
- * via the NEWC2_TRANSPORT define baked in at build time (the server-side
+ * via the HALITE_TRANSPORT define baked in at build time (the server-side
  * payload builder sets it).
  */
 
@@ -42,7 +42,7 @@ typedef struct implant_transport {
     size_t (*request_limit)(void);
 } implant_transport;
 
-/* The transport selected by NEWC2_TRANSPORT ("http" default, "tcp", "dns").
+/* The transport selected by HALITE_TRANSPORT ("http" default, "tcp", "dns").
  * Never NULL. */
 const implant_transport *transport_current(void);
 

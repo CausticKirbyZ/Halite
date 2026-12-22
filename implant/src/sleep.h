@@ -4,8 +4,8 @@
 /*
  * Sleep-technique vtable (PIC/modularity phase). The beacon loop computes
  * sleep +/- jitter and calls sleep_current()->sleep_ms(); WHICH Windows
- * primitive does the waiting is a build-time choice (-DNEWC2_SLEEP_TECH,
- * baked by the payload builder, same pattern as NEWC2_TRANSPORT):
+ * primitive does the waiting is a build-time choice (-DHALITE_SLEEP_TECH,
+ * baked by the payload builder, same pattern as HALITE_TRANSPORT):
  *
  *   "win32"  Sleep()                    — default, most compatible
  *   "nt"     NtDelayExecution()         — ntdll, alertable-capable, often
@@ -26,7 +26,7 @@ typedef struct {
     void (*sleep_ms)(DWORD ms);
 } implant_sleep;
 
-/* Selected by NEWC2_SLEEP_TECH ("win32" default). Never NULL. */
+/* Selected by HALITE_SLEEP_TECH ("win32" default). Never NULL. */
 const implant_sleep *sleep_current(void);
 
 #endif /* IMPLANT_SLEEP_H */

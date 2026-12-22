@@ -1,7 +1,7 @@
 /*
  * blobtest - minimal reflective-loader harness for the `pic` blob.
  *
- * Stands in for a manual-map loader on Windows: reads a binified newc2.bin,
+ * Stands in for a manual-map loader on Windows: reads a binified geode.bin,
  * VirtualAllocs it, copies the sections, applies the base relocations with
  * the standard delta = loadBase - ImageBase formula (binify zeroes
  * ImageBase, so the delta reduces to plain loadBase), and calls the entry
@@ -9,7 +9,7 @@
  * and spawns its beacon thread, so this harness just needs to keep the
  * process alive afterwards.
  *
- * Usage: blobtest <newc2.bin> [run_seconds]
+ * Usage: blobtest <geode.bin> [run_seconds]
  *   run_seconds: how long to stay alive after the entry returns (default
  *   15; the beacon checks in on that window). 0 = run until killed.
  *
@@ -50,7 +50,7 @@ static uint32_t rd32(const unsigned char *p)
 int main(int argc, char **argv)
 {
     if (argc < 2) {
-        fprintf(stderr, "usage: %s <newc2.bin> [run_seconds]\n", argv[0]);
+        fprintf(stderr, "usage: %s <geode.bin> [run_seconds]\n", argv[0]);
         return 2;
     }
     int run_seconds = argc > 2 ? atoi(argv[2]) : 15;

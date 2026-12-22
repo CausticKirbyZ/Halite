@@ -2,7 +2,7 @@ require "http/server"
 require "socket"
 require "./models"
 
-module NewC2
+module Halite
   # Answers the implant check-in on a single HTTP listener's socket. The
   # implant speaks a fixed wire contract (POST /api/v1/implant/checkin with
   # an X-Agent-Key header), so no other route is needed here — everything
@@ -21,8 +21,8 @@ module NewC2
         body_io = request.body
         body = IO::Memory.new
         IO.copy(body_io, body) if body_io
-        reply = NewC2.process_checkin(request.headers["X-Agent-Key"]?,
-          body.to_slice, @listener_id, NewC2.client_ip(context))
+        reply = Halite.process_checkin(request.headers["X-Agent-Key"]?,
+          body.to_slice, @listener_id, Halite.client_ip(context))
         response.content_type = "application/octet-stream"
         response.status_code = reply.status
         # Pin the length: without it Crystal's ResponseWriter falls back to
@@ -30,7 +30,7 @@ module NewC2
         # buffer (a big dispatched task — e.g. an inject carrying a whole
         # payload blob — does), and the implant's one-shot HTTP client only
         # understands Content-Length; the chunk framing would land in the
-        # body and fail the NC2 magic check ("malformed check-in response").
+        # body and fail the HLT magic check ("malformed check-in response").
         response.content_length = reply.body.bytesize.to_i64
         response.write reply.body
       else
@@ -43,7 +43,7 @@ module NewC2
   end
 
   # Answers the check-in on a raw TCP listener's socket (kind "tcp"): one
-  # connection per exchange, the whole NC2 frame sent verbatim — no HTTP
+  # connection per exchange, the whole Halite frame sent verbatim — no HTTP
   # framing. There are no headers, so the agent key rides in the frame
   # (CI_KEY), exactly like the DNS path.
   class RawTcpHandler
@@ -72,7 +72,7 @@ module NewC2
       end
       remote = socket.remote_address
       ip = remote.is_a?(Socket::IPAddress) ? remote.address : nil
-      reply = NewC2.process_checkin(nil, frame.to_slice, @listener_id, ip)
+      reply = Halite.process_checkin(nil, frame.to_slice, @listener_id, ip)
       socket.write reply.body
     end
   end
@@ -117,7 +117,7 @@ module NewC2
   # endpoint/kind change rebinds, disable/delete closes. Bind
   # failures (port in use, etc.) are recorded per listener and surfaced via
   # the list endpoint plus the on_bind_error callback (wired to the WS hub
-  # in NewC2.setup); they never abort startup or a CRUD request.
+  # in Halite.setup); they never abort startup or a CRUD request.
   class ListenerManager
     def initialize
       @mutex = Mutex.new
@@ -129,7 +129,7 @@ module NewC2
 
     # Binds every enabled listener at boot.
     def start_all : Nil
-      NewC2.store.list_listeners.each do |listener|
+      Halite.store.list_listeners.each do |listener|
         bind(listener) if listener.enabled
       end
     end
@@ -238,7 +238,7 @@ module NewC2
           loop do
             size, remote = udp.receive(buffer)
             next if size <= 0
-            reply = NewC2.handle_datagram(buffer[0, size], remote.address, listener.id)
+            reply = Halite.handle_datagram(buffer[0, size], remote.address, listener.id)
             udp.send(reply, remote) if reply
           end
         rescue IO::Error

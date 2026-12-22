@@ -2,11 +2,11 @@ require "./spec_helper"
 require "./wire_frames"
 
 def api_client
-  HTTP::Client.new("127.0.0.1", port: NewC2::TEST_PORT, tls: false)
+  HTTP::Client.new("127.0.0.1", port: Halite::TEST_PORT, tls: false)
 end
 
 def auth_headers
-  HTTP::Headers{"Authorization" => "Bearer #{NewC2::TEST_TOKEN}", "Content-Type" => "application/json"}
+  HTTP::Headers{"Authorization" => "Bearer #{Halite::TEST_TOKEN}", "Content-Type" => "application/json"}
 end
 
 # Hex SHA256, mirroring Store#create_bof's server-side computation (no
@@ -21,7 +21,7 @@ end
 # toolchain builds (spec_helper uses the repo implant tree when mingw is
 # present) take seconds; stub builds are instant.
 def wait_for_payload(client, headers, payload_id : Int64)
-  deadline = Time.utc + (NewC2.stub_implant? ? 5.seconds : 120.seconds)
+  deadline = Time.utc + (Halite.stub_implant? ? 5.seconds : 120.seconds)
   loop do
     response = client.get("/api/v1/payloads/#{payload_id}", headers)
     payload = JSON.parse(response.body)["payload"]
@@ -63,7 +63,7 @@ def assert_payload_artifact(client, headers, payload_id : Int64, arch : String)
   response = client.get("/api/v1/payloads/#{payload_id}/download", headers)
   response.status_code.should eq 200
   body = response.body
-  if NewC2.stub_implant?
+  if Halite.stub_implant?
     body.should contain(arch == "x86" ? "i686-w64-mingw32-gcc" : "x86_64-w64-mingw32-gcc")
   else
     body[0, 2].should eq "MZ"
@@ -79,8 +79,8 @@ end
 # server drops the keep-alive connection after that response, and the next
 # shared request dies with IO::EOFError.
 
-describe "new_c2 HTTP API" do
-  base_url = "http://127.0.0.1:#{NewC2::TEST_PORT}"
+describe "Halite HTTP API" do
+  base_url = "http://127.0.0.1:#{Halite::TEST_PORT}"
 
   it "serves health without auth" do
     response = HTTP::Client.get("#{base_url}/api/v1/health")
@@ -101,7 +101,7 @@ describe "new_c2 HTTP API" do
     # Agents are created by implant registration (first check-in with a
     # server-built payload — see the registration specs below); this spec
     # exercises the keyed check-in mechanics, so it provisions directly.
-    agent = NewC2.provision_agent("implant-test")
+    agent = Halite.provision_agent("implant-test")
     agent_id = agent.id
     key = agent.key
 
@@ -125,7 +125,7 @@ describe "new_c2 HTTP API" do
     # agent record (hostname, username, process info, ...).
     # (Quadruple backslashes: %(...) eats one level, JSON needs another —
     # the implant really does send Windows paths like this.)
-    identity = %({"hostname":"WS-TEST-PC","username":"op","os":"Windows 10 Pro 10.0.19045","arch":"x64","pid":4242,"ppid":1112,"exe":"C:\\\\Users\\\\op\\\\Downloads\\\\newc2.exe","uptime_seconds":3600})
+    identity = %({"hostname":"WS-TEST-PC","username":"op","os":"Windows 10 Pro 10.0.19045","arch":"x64","pid":4242,"ppid":1112,"exe":"C:\\\\Users\\\\op\\\\Downloads\\\\geode.exe","uptime_seconds":3600})
     response = client.post("/api/v1/implant/checkin", implant_headers(key),
       implant_checkin_body(agent_id: agent_id, os_info: JSON.parse(identity)))
     response.status_code.should eq 200
@@ -161,7 +161,7 @@ describe "new_c2 HTTP API" do
     agent_detail["hostname"].as_s.should eq "WS-TEST-PC"
     agent_detail["username"].as_s.should eq "op"
     agent_detail["os_info"]["pid"].as_i.should eq 4242
-    agent_detail["os_info"]["exe"].as_s.should contain "newc2.exe"
+    agent_detail["os_info"]["exe"].as_s.should contain "geode.exe"
     agent_detail["pending_tasks"].as_i.should eq 0
 
     # Bad key is rejected (the RS_ERROR frame carries the reason).
@@ -189,7 +189,7 @@ describe "new_c2 HTTP API" do
     client = api_client
     headers = auth_headers
 
-    agent = NewC2.provision_agent("session-test")
+    agent = Halite.provision_agent("session-test")
     agent_id = agent.id
     key = agent.key
 
@@ -272,7 +272,7 @@ describe "new_c2 HTTP API" do
     client = api_client
     headers = auth_headers
 
-    agent_id = NewC2.provision_agent("validation-agent").id
+    agent_id = Halite.provision_agent("validation-agent").id
 
     response = client.post("/api/v1/agents/#{agent_id}/tasks", headers, %({"type":"bogus"}))
     response.status_code.should eq 400
@@ -348,7 +348,7 @@ describe "new_c2 HTTP API" do
     client = api_client
     headers = auth_headers
 
-    agent_id = NewC2.provision_agent("loop-validation-agent").id
+    agent_id = Halite.provision_agent("loop-validation-agent").id
 
     # type is required and must be known
     response = client.post("/api/v1/agents/#{agent_id}/loops", headers, %({"count":3}))
@@ -384,7 +384,7 @@ describe "new_c2 HTTP API" do
     headers = auth_headers
 
     # --- burst: interval_sec 0 queues every iteration at once ------------
-    burst_agent = NewC2.provision_agent("loop-burst-agent")
+    burst_agent = Halite.provision_agent("loop-burst-agent")
     response = client.post("/api/v1/agents/#{burst_agent.id}/loops", headers,
       %({"type":"shell","args":{"command":"whoami"},"count":3,"interval_sec":0}))
     response.status_code.should eq 201
@@ -406,7 +406,7 @@ describe "new_c2 HTTP API" do
     end
 
     # --- cadence: the scheduler fiber enqueues later iterations ----------
-    cadence_agent = NewC2.provision_agent("loop-cadence-agent")
+    cadence_agent = Halite.provision_agent("loop-cadence-agent")
     response = client.post("/api/v1/agents/#{cadence_agent.id}/loops", headers,
       %({"type":"shell","args":{"command":"whoami"},"count":3,"interval_sec":1}))
     response.status_code.should eq 201
@@ -440,7 +440,7 @@ describe "new_c2 HTTP API" do
     end
 
     # --- stop: no further iterations; enqueued ones stay -----------------
-    stop_agent = NewC2.provision_agent("loop-stop-agent")
+    stop_agent = Halite.provision_agent("loop-stop-agent")
     response = client.post("/api/v1/agents/#{stop_agent.id}/loops", headers,
       %({"type":"shell","args":{"command":"net config workstation"},"count":5,"interval_sec":60}))
     response.status_code.should eq 201
@@ -468,7 +468,7 @@ describe "new_c2 HTTP API" do
     client = api_client
     headers = auth_headers
 
-    agent = NewC2.provision_agent("keylog-agent")
+    agent = Halite.provision_agent("keylog-agent")
     agent_id = agent.id
     key = agent.key
 
@@ -584,7 +584,7 @@ describe "new_c2 HTTP API" do
     response.headers["Content-Disposition"].should contain "spec-bof-crud"
 
     response = HTTP::Client.get(
-      "http://127.0.0.1:#{NewC2::TEST_PORT}/api/v1/bofs/#{bof_id}/download?token=#{NewC2::TEST_TOKEN}")
+      "http://127.0.0.1:#{Halite::TEST_PORT}/api/v1/bofs/#{bof_id}/download?token=#{Halite::TEST_TOKEN}")
     response.status_code.should eq 200
     response.body.to_slice.should eq blob
 
@@ -615,7 +615,7 @@ describe "new_c2 HTTP API" do
     # is present (this also exercises the `make bof_sample` tooling target),
     # a synthetic blob otherwise.
     object =
-      if NewC2.stub_implant?
+      if Halite.stub_implant?
         Bytes[0x01, 0x02, 0x03, 0x04]
       else
         implant_dir = File.expand_path(File.join(__DIR__, "..", "..", "implant"))
@@ -636,7 +636,7 @@ describe "new_c2 HTTP API" do
     response.status_code.should eq 201
     bof_id = JSON.parse(response.body)["bof"]["id"].as_i64
 
-    agent = NewC2.provision_agent("bof-agent")
+    agent = Halite.provision_agent("bof-agent")
     agent_id = agent.id
 
     # Creation-time validation: exactly one source, the row must exist.
@@ -687,7 +687,7 @@ describe "new_c2 HTTP API" do
     client = api_client
     headers = auth_headers
 
-    agent = NewC2.provision_agent("bof-format-agent")
+    agent = Halite.provision_agent("bof-format-agent")
     agent_id = agent.id
     obj_b64 = Base64.strict_encode(Bytes[0x4d, 0x5a, 0x00, 0x01])
 
@@ -806,7 +806,7 @@ describe "new_c2 HTTP API" do
     response.headers["Content-Disposition"].should contain "spec-dotnet-crud"
 
     response = HTTP::Client.get(
-      "http://127.0.0.1:#{NewC2::TEST_PORT}/api/v1/dotnets/#{dotnet_id}/download?token=#{NewC2::TEST_TOKEN}")
+      "http://127.0.0.1:#{Halite::TEST_PORT}/api/v1/dotnets/#{dotnet_id}/download?token=#{Halite::TEST_TOKEN}")
     response.status_code.should eq 200
     response.body.to_slice.should eq blob
 
@@ -840,7 +840,7 @@ describe "new_c2 HTTP API" do
     response.status_code.should eq 201
     dotnet_id = JSON.parse(response.body)["dotnet"]["id"].as_i64
 
-    agent = NewC2.provision_agent("dotnet-agent")
+    agent = Halite.provision_agent("dotnet-agent")
     agent_id = agent.id
 
     # Creation-time validation: mode required and constrained, exactly
@@ -900,7 +900,7 @@ describe "new_c2 HTTP API" do
     client = api_client
     headers = auth_headers
 
-    agent_id = NewC2.provision_agent("extended-types-agent").id
+    agent_id = Halite.provision_agent("extended-types-agent").id
 
     # ps/privs/cd/screenshot/spawn/spawnas are valid task types too.
     ["ps", "privs", "cd", "screenshot", "spawn", "spawnas"].each do |type|
@@ -915,7 +915,7 @@ describe "new_c2 HTTP API" do
     client = api_client
     headers = auth_headers
 
-    agent = NewC2.provision_agent("screenshot-agent")
+    agent = Halite.provision_agent("screenshot-agent")
     agent_id = agent.id
     key = agent.key
 
@@ -949,7 +949,7 @@ describe "new_c2 HTTP API" do
     client = api_client
     headers = auth_headers
 
-    agent = NewC2.provision_agent("gallery-agent")
+    agent = Halite.provision_agent("gallery-agent")
     agent_id = agent.id
     key = agent.key
 
@@ -988,7 +988,7 @@ describe "new_c2 HTTP API" do
     response.status_code.should eq 200
 
     # A different agent's screenshots must not leak in.
-    other = NewC2.provision_agent("gallery-other")
+    other = Halite.provision_agent("gallery-other")
     response = client.post("/api/v1/agents/#{other.id}/tasks", headers,
       %({"type":"screenshot","args":{"format":"png"}}))
     other_task = JSON.parse(response.body)["task"]["id"].as_i64
@@ -1025,7 +1025,7 @@ describe "new_c2 HTTP API" do
     client = api_client
     headers = auth_headers
 
-    agent = NewC2.provision_agent("downloads-agent")
+    agent = Halite.provision_agent("downloads-agent")
     agent_id = agent.id
     key = agent.key
 
@@ -1140,7 +1140,7 @@ describe "new_c2 HTTP API" do
     response.body.should eq refreshed
 
     # A different agent's downloads must not leak in.
-    other = NewC2.provision_agent("downloads-other")
+    other = Halite.provision_agent("downloads-other")
     response = client.post("/api/v1/agents/#{other.id}/tasks", headers,
       %({"type":"download","args":{"path":"/tmp/other.txt"}}))
     response.status_code.should eq 201
@@ -1161,7 +1161,7 @@ describe "new_c2 HTTP API" do
     client = api_client
     headers = auth_headers
 
-    agent = NewC2.provision_agent("bof-exfil-agent")
+    agent = Halite.provision_agent("bof-exfil-agent")
     agent_id = agent.id
     key = agent.key
 
@@ -1229,10 +1229,10 @@ describe "new_c2 HTTP API" do
     client = api_client
     headers = auth_headers
 
-    agent_id = NewC2.provision_agent("ws-agent").id
+    agent_id = Halite.provision_agent("ws-agent").id
 
     channel = Channel(String).new
-    ws = HTTP::WebSocket.new(URI.parse("ws://127.0.0.1:#{NewC2::TEST_PORT}/api/v1/ws?token=#{NewC2::TEST_TOKEN}"))
+    ws = HTTP::WebSocket.new(URI.parse("ws://127.0.0.1:#{Halite::TEST_PORT}/api/v1/ws?token=#{Halite::TEST_TOKEN}"))
     ws.on_message { |message| channel.send(message) }
     spawn { ws.run }
 
@@ -1265,7 +1265,7 @@ describe "new_c2 HTTP API" do
   it "manages listeners" do
     client = api_client
     headers = auth_headers
-    port = NewC2::TEST_LISTENER_PORT
+    port = Halite::TEST_LISTENER_PORT
 
     # Create: the socket binds immediately, so the record reports live status.
     response = client.post("/api/v1/listeners", headers,
@@ -1333,10 +1333,10 @@ describe "new_c2 HTTP API" do
 
     # Moving the endpoint rebinds the socket.
     response = client.patch("/api/v1/listeners/#{conflict_id}", headers,
-      %({"port":#{NewC2::TEST_LISTENER_PORT2}}))
+      %({"port":#{Halite::TEST_LISTENER_PORT2}}))
     response.status_code.should eq 200
     rebound = JSON.parse(response.body)["listener"]
-    rebound["port"].as_i.should eq NewC2::TEST_LISTENER_PORT2
+    rebound["port"].as_i.should eq Halite::TEST_LISTENER_PORT2
     rebound["listening"].as_bool.should be_true
     rebound["bind_error"].raw.should be_nil
 
@@ -1345,14 +1345,14 @@ describe "new_c2 HTTP API" do
     JSON.parse(response.body)["listener"]["enabled"].as_bool.should be_false
     raised = false
     begin
-      HTTP::Client.get("http://127.0.0.1:#{NewC2::TEST_LISTENER_PORT2}/api/v1/agents")
+      HTTP::Client.get("http://127.0.0.1:#{Halite::TEST_LISTENER_PORT2}/api/v1/agents")
     rescue IO::Error
       raised = true
     end
     raised.should be_true
     response = client.patch("/api/v1/listeners/#{conflict_id}", headers, %({"enabled":true}))
     JSON.parse(response.body)["listener"]["enabled"].as_bool.should be_true
-    response = HTTP::Client.get("http://127.0.0.1:#{NewC2::TEST_LISTENER_PORT2}/api/v1/agents")
+    response = HTTP::Client.get("http://127.0.0.1:#{Halite::TEST_LISTENER_PORT2}/api/v1/agents")
     response.status_code.should eq 404
 
     # Listing shows both with counts and runtime status. Other spec files
@@ -1374,7 +1374,7 @@ describe "new_c2 HTTP API" do
     response.status_code.should eq 404
     raised = false
     begin
-      HTTP::Client.get("http://127.0.0.1:#{NewC2::TEST_LISTENER_PORT2}/api/v1/agents")
+      HTTP::Client.get("http://127.0.0.1:#{Halite::TEST_LISTENER_PORT2}/api/v1/agents")
     rescue IO::Error
       raised = true
     end
@@ -1431,7 +1431,7 @@ describe "new_c2 HTTP API" do
 
     # The dropper scenario: download authenticated via ?token= query.
     response = HTTP::Client.get(
-      "http://127.0.0.1:#{NewC2::TEST_PORT}/api/v1/payloads/#{payload_id}/download?token=#{NewC2::TEST_TOKEN}")
+      "http://127.0.0.1:#{Halite::TEST_PORT}/api/v1/payloads/#{payload_id}/download?token=#{Halite::TEST_TOKEN}")
     response.status_code.should eq 200
     assert_payload_artifact(client, headers, payload_id, "x64")
 
@@ -1451,7 +1451,7 @@ describe "new_c2 HTTP API" do
     payload["status"].as_s.should eq "ready"
     assert_payload_artifact(client, headers, payload["id"].as_i64, "x86")
 
-    # Debug builds flag the record; the builder bakes -DNEWC2_DEBUG in (the
+    # Debug builds flag the record; the builder bakes -DHALITE_DEBUG in (the
     # implant then logs a detail line per protocol step to stderr).
     response = client.post("/api/v1/listeners/#{listener_id}/payloads", headers,
       %({"debug":true}))
@@ -1503,9 +1503,9 @@ describe "new_c2 HTTP API" do
     # The builder renders it as UTC-midnight epoch seconds into the build
     # defines. Pinned directly: the stub tree's Makefile ignores defines,
     # so a real-toolchain build is the only place they surface otherwise.
-    record = NewC2.store.payload(payload_id).not_nil!
-    NewC2.builder.defines_for(record)
-      .should contain "-DNEWC2_KILL_EPOCH=#{Time.utc(2030, 6, 15).to_unix}"
+    record = Halite.store.payload(payload_id).not_nil!
+    Halite.builder.defines_for(record)
+      .should contain "-DHALITE_KILL_EPOCH=#{Time.utc(2030, 6, 15).to_unix}"
     # The build itself completes with the define baked in.
     built = wait_for_payload(client, headers, payload_id)
     built["status"].as_s.should eq "ready"
@@ -1515,8 +1515,8 @@ describe "new_c2 HTTP API" do
     response.status_code.should eq 202
     plain = JSON.parse(response.body)["payload"]
     plain["kill_date"].raw.should be_nil
-    plain_record = NewC2.store.payload(plain["id"].as_i64).not_nil!
-    NewC2.builder.defines_for(plain_record).should_not contain "NEWC2_KILL_EPOCH"
+    plain_record = Halite.store.payload(plain["id"].as_i64).not_nil!
+    Halite.builder.defines_for(plain_record).should_not contain "HALITE_KILL_EPOCH"
     wait_for_payload(client, headers, plain["id"].as_i64)
 
     # Malformed, out-of-range and impossible dates are rejected with a 400
@@ -1572,7 +1572,7 @@ describe "new_c2 HTTP API" do
     # and the record is fully initialized right away (registration *is* the
     # first check-in).
     # (Quadruple backslashes: %(...) eats one level, JSON needs another.)
-    identity = %({"hostname":"REG-PC","username":"op","os":"Windows 11 Pro 10.0.26100","arch":"x64","pid":99,"ppid":1,"exe":"C:\\\\Temp\\\\newc2.exe","uptime_seconds":60})
+    identity = %({"hostname":"REG-PC","username":"op","os":"Windows 11 Pro 10.0.26100","arch":"x64","pid":99,"ppid":1,"exe":"C:\\\\Temp\\\\geode.exe","uptime_seconds":60})
     response = client.post("/api/v1/implant/checkin",
       HTTP::Headers{"Content-Type" => "application/octet-stream"},
       implant_checkin_body(payload_id: payload_id, os_info: JSON.parse(identity)))
@@ -1635,7 +1635,7 @@ describe "new_c2 HTTP API" do
     headers = auth_headers
 
     response = client.post("/api/v1/listeners", headers,
-      %({"name":"spec-ps1","host":"127.0.0.1","port":#{NewC2::TEST_LISTENER_PORT2}}))
+      %({"name":"spec-ps1","host":"127.0.0.1","port":#{Halite::TEST_LISTENER_PORT2}}))
     response.status_code.should eq 201
     listener_id = JSON.parse(response.body)["listener"]["id"].as_s
 
@@ -1648,7 +1648,7 @@ describe "new_c2 HTTP API" do
     payload = body["payload"]
     payload_id = payload["id"].as_i64
     # Default names track the artifact type.
-    payload["name"].as_s.should eq "newc2.ps1"
+    payload["name"].as_s.should eq "geode.ps1"
 
     payload = wait_for_payload(client, headers, payload_id)
     payload["status"].as_s.should eq "ready"
@@ -1656,7 +1656,7 @@ describe "new_c2 HTTP API" do
     response.status_code.should eq 200
     response.headers["Content-Disposition"].should contain ".ps1"
     dropper = response.body
-    dropper.should start_with "# new_c2 implant dropper"
+    dropper.should start_with "# geode implant dropper"
     dropper.should contain "@'" # literal here-string wrapping the base64
     # Size reflects the wrapped script, not the bare binary.
     payload["size"].as_i.should eq dropper.bytesize
@@ -1664,7 +1664,7 @@ describe "new_c2 HTTP API" do
     # The embedded binary is the implant itself: a PE image for x64 when the
     # specs compiled the real tree, the stub's compiler fingerprint else.
     embedded = dropper_payload(dropper)
-    if NewC2.stub_implant?
+    if Halite.stub_implant?
       embedded.should eq "x86_64-w64-mingw32-gcc"
     else
       embedded[0, 2].should eq "MZ"
@@ -1680,7 +1680,7 @@ describe "new_c2 HTTP API" do
     headers = auth_headers
 
     response = client.post("/api/v1/listeners", headers,
-      %({"name":"spec-bin","host":"127.0.0.1","port":#{NewC2::TEST_LISTENER_PORT2}}))
+      %({"name":"spec-bin","host":"127.0.0.1","port":#{Halite::TEST_LISTENER_PORT2}}))
     response.status_code.should eq 201
     listener_id = JSON.parse(response.body)["listener"]["id"].as_s
 
@@ -1693,7 +1693,7 @@ describe "new_c2 HTTP API" do
     payload = body["payload"]
     payload_id = payload["id"].as_i64
     # Default names track the artifact type.
-    payload["name"].as_s.should eq "newc2.bin"
+    payload["name"].as_s.should eq "geode.bin"
 
     payload = wait_for_payload(client, headers, payload_id)
     payload["status"].as_s.should eq "ready"
@@ -1704,7 +1704,7 @@ describe "new_c2 HTTP API" do
     # Size reflects the raw blob (no ps1 wrapper).
     payload["size"].as_i.should eq blob.bytesize
 
-    if NewC2.stub_implant?
+    if Halite.stub_implant?
       blob.should eq "x86_64-w64-mingw32-gcc"
     else
       # The blob is still a PE image (MZ + x64 machine), but binify has
@@ -1731,7 +1731,7 @@ describe "new_c2 HTTP API" do
     headers = auth_headers
 
     response = client.post("/api/v1/listeners", headers,
-      %({"name":"spec-payload-validation","host":"127.0.0.1","port":#{NewC2::TEST_LISTENER_PORT2}}))
+      %({"name":"spec-payload-validation","host":"127.0.0.1","port":#{Halite::TEST_LISTENER_PORT2}}))
     response.status_code.should eq 201
     listener_id = JSON.parse(response.body)["listener"]["id"].as_s
 
@@ -1760,7 +1760,7 @@ describe "new_c2 HTTP API" do
     payload = JSON.parse(response.body)["payload"]
     payload["sleep"].as_i.should eq 30
     payload["jitter"].as_i.should eq 20
-    payload["name"].as_s.should eq "newc2.exe"
+    payload["name"].as_s.should eq "geode.exe"
     payload["agent_id"].raw.should be_nil
     wait_for_payload(client, headers, payload["id"].as_i64)
 
@@ -1775,7 +1775,7 @@ describe "new_c2 HTTP API" do
     # so probing it over the shared connection would kill that connection.
     # (headers.dup: one-shot calls mutate the object; see the note at top.)
     response = HTTP::Client.post(
-      "http://127.0.0.1:#{NewC2::TEST_PORT}/api/v1/agents/deadbeefdeadbeef/payloads",
+      "http://127.0.0.1:#{Halite::TEST_PORT}/api/v1/agents/deadbeefdeadbeef/payloads",
       headers.dup, %({}))
     response.status_code.should eq 404
 
@@ -1793,7 +1793,7 @@ describe "new_c2 HTTP API" do
   it "serves check-ins on listener sockets with attribution" do
     client = api_client
     headers = auth_headers
-    port = NewC2::TEST_LISTENER_PORT
+    port = Halite::TEST_LISTENER_PORT
 
     # Reuse the listener the CRUD spec left running (spec-main, 45s ±10%).
     response = client.get("/api/v1/listeners", headers)
@@ -1854,10 +1854,10 @@ describe "new_c2 HTTP API" do
     # payload attributed to spec-main (registration gating). The build need
     # not be finished for the attribution check: only the row matters.
     response = client.post("/api/v1/listeners", headers,
-      %({"name":"spec-other","host":"127.0.0.1","port":#{NewC2::TEST_LISTENER_PORT2}}))
+      %({"name":"spec-other","host":"127.0.0.1","port":#{Halite::TEST_LISTENER_PORT2}}))
     response.status_code.should eq 201
     other_id = JSON.parse(response.body)["listener"]["id"].as_s
-    response = HTTP::Client.post("http://127.0.0.1:#{NewC2::TEST_LISTENER_PORT2}/api/v1/implant/checkin",
+    response = HTTP::Client.post("http://127.0.0.1:#{Halite::TEST_LISTENER_PORT2}/api/v1/implant/checkin",
       implant_headers(key),
       implant_checkin_body(agent_id: agent_id))
     response.status_code.should eq 403
@@ -1865,7 +1865,7 @@ describe "new_c2 HTTP API" do
     response = client.post("/api/v1/listeners/#{listener_id}/payloads", headers, %({}))
     response.status_code.should eq 202
     stray_payload_id = JSON.parse(response.body)["payload"]["id"].as_i64
-    response = HTTP::Client.post("http://127.0.0.1:#{NewC2::TEST_LISTENER_PORT2}/api/v1/implant/checkin",
+    response = HTTP::Client.post("http://127.0.0.1:#{Halite::TEST_LISTENER_PORT2}/api/v1/implant/checkin",
       HTTP::Headers{"Content-Type" => "application/octet-stream"},
       implant_checkin_body(payload_id: stray_payload_id))
     response.status_code.should eq 403
@@ -1873,7 +1873,7 @@ describe "new_c2 HTTP API" do
 
     # Agents without a listener (e.g. after their listener was deleted)
     # check in anywhere.
-    legacy = NewC2.provision_agent("legacy-agent")
+    legacy = Halite.provision_agent("legacy-agent")
     legacy.listener_id.should be_nil
     response = HTTP::Client.post("http://127.0.0.1:#{port}/api/v1/implant/checkin",
       implant_headers(legacy.key),
@@ -1914,7 +1914,7 @@ describe "new_c2 HTTP API" do
   it "applies a completed sleep task's interval to the agent" do
     client = api_client
     headers = auth_headers
-    agent = NewC2.provision_agent("sleep-agent")
+    agent = Halite.provision_agent("sleep-agent")
 
     # Queue a sleep task exactly like the operator client's command bar.
     response = client.post("/api/v1/agents/#{agent.id}/tasks", headers,
@@ -1924,7 +1924,7 @@ describe "new_c2 HTTP API" do
 
     # The check-in picks the task up; until the result comes back the
     # interval served is still the old one.
-    response = HTTP::Client.post("http://127.0.0.1:#{NewC2::TEST_PORT}/api/v1/implant/checkin",
+    response = HTTP::Client.post("http://127.0.0.1:#{Halite::TEST_PORT}/api/v1/implant/checkin",
       implant_headers(agent.key),
       implant_checkin_body(agent_id: agent.id))
     response.status_code.should eq 200
@@ -1938,7 +1938,7 @@ describe "new_c2 HTTP API" do
     # values back — the implant overwrites its local sleep/jitter from
     # every response), and the agent record is updated too.
     result = JSON.parse(%({"task_id":#{task_id},"status":"done","exit_code":0,"stdout":"beacon interval updated"}))
-    response = HTTP::Client.post("http://127.0.0.1:#{NewC2::TEST_PORT}/api/v1/implant/checkin",
+    response = HTTP::Client.post("http://127.0.0.1:#{Halite::TEST_PORT}/api/v1/implant/checkin",
       implant_headers(agent.key),
       implant_checkin_body(agent_id: agent.id, results: [result]))
     response.status_code.should eq 200

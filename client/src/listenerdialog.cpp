@@ -32,7 +32,7 @@ ListenerDialog::ListenerDialog(QWidget *parent)
     m_kindCombo->addItem(QStringLiteral("dns — TXT-query beacon"), QStringLiteral("dns"));
     m_kindCombo->setToolTip(QStringLiteral(
         "http: implants check in over HTTP(S) on the port below.\n"
-        "tcp:  implants check in over a raw TCP socket — bare NC2 frames,\n"
+        "tcp:  implants check in over a raw TCP socket — bare Halite frames,\n"
         "no HTTP parsing (lower overhead, same binary wire).\n"
         "dns:  implants beacon with chunked DNS TXT queries (UDP); a\n"
         "zone domain is required and baked into the payload."));

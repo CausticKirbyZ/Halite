@@ -3,11 +3,11 @@ require "./spec_helper"
 # Settings class unit coverage (own Store, independent of the boot server)
 # plus HTTP coverage of the login flow and the users-section management
 # API against the booted spec server.
-describe NewC2::Settings do
+describe Halite::Settings do
   it "bootstraps an empty users section, authenticates, and manages users" do
-    store = NewC2::Store.new(File.tempname("new_c2_settings_unit"))
+    store = Halite::Store.new(File.tempname("halite_settings_unit"))
     begin
-      settings = NewC2::Settings.new(store.db)
+      settings = Halite::Settings.new(store.db)
       settings.users.should be_empty
 
       # Empty password -> generated one, returned for the startup log.
@@ -39,7 +39,7 @@ describe NewC2::Settings do
 
       # Persistence round-trip: a fresh Settings over the same DB sees the
       # section (hash included) and can authenticate again.
-      reread = NewC2::Settings.new(store.db)
+      reread = Halite::Settings.new(store.db)
       reread.users.map(&.username).sort.should eq ["admin", "operator"]
       reread.authenticate("operator", "op-pass").should_not be_nil
       reread.authenticate("admin", password).should_not be_nil
@@ -57,9 +57,9 @@ describe NewC2::Settings do
   end
 
   it "upserts users idempotently (config-file seeding)" do
-    store = NewC2::Store.new(File.tempname("new_c2_settings_upsert"))
+    store = Halite::Store.new(File.tempname("halite_settings_upsert"))
     begin
-      settings = NewC2::Settings.new(store.db)
+      settings = Halite::Settings.new(store.db)
 
       # New username -> created like add_user (key generated or taken).
       user = settings.upsert_user("seeded", "pw-1", "seeded-key")
@@ -89,7 +89,7 @@ describe NewC2::Settings do
 end
 
 describe "settings login and users API" do
-  base_url = "http://127.0.0.1:#{NewC2::TEST_PORT}"
+  base_url = "http://127.0.0.1:#{Halite::TEST_PORT}"
   client = api_client
 
   it "exchanges username/password for the API key at /api/v1/auth/login" do
@@ -97,21 +97,21 @@ describe "settings login and users API" do
     response = client.post(
       "/api/v1/auth/login",
       HTTP::Headers{"Content-Type" => "application/json"},
-      body: {username: NewC2::TEST_ADMIN_USER, password: NewC2::TEST_ADMIN_PASSWORD}.to_json,
+      body: {username: Halite::TEST_ADMIN_USER, password: Halite::TEST_ADMIN_PASSWORD}.to_json,
     )
     response.status_code.should eq 200
     parsed = JSON.parse(response.body)
-    parsed["username"].as_s.should eq NewC2::TEST_ADMIN_USER
+    parsed["username"].as_s.should eq Halite::TEST_ADMIN_USER
     # The bootstrap reuses the legacy API token as the admin's key, so
     # pre-login credentials keep working everywhere.
-    parsed["api_key"].as_s.should eq NewC2::TEST_TOKEN
+    parsed["api_key"].as_s.should eq Halite::TEST_TOKEN
   end
 
   it "rejects a wrong password with 401" do
     response = client.post(
       "/api/v1/auth/login",
       HTTP::Headers{"Content-Type" => "application/json"},
-      body: {username: NewC2::TEST_ADMIN_USER, password: "definitely-wrong"}.to_json,
+      body: {username: Halite::TEST_ADMIN_USER, password: "definitely-wrong"}.to_json,
     )
     response.status_code.should eq 401
     JSON.parse(response.body)["error"].as_s.should eq "invalid username or password"
@@ -121,14 +121,14 @@ describe "settings login and users API" do
     response = client.post(
       "/api/v1/auth/login",
       HTTP::Headers{"Content-Type" => "application/json"},
-      body: {username: NewC2::TEST_ADMIN_USER}.to_json,
+      body: {username: Halite::TEST_ADMIN_USER}.to_json,
     )
     response.status_code.should eq 400
   end
 
   it "manages the users section and issues working API keys" do
     headers = HTTP::Headers{
-      "Authorization" => "Bearer #{NewC2::TEST_TOKEN}",
+      "Authorization" => "Bearer #{Halite::TEST_TOKEN}",
       "Content-Type"  => "application/json",
     }
 
@@ -169,7 +169,7 @@ describe "settings login and users API" do
     users = JSON.parse(listing.body)["users"].as_a
     usernames = users.map(&.["username"].as_s)
     usernames.should contain "spec-operator"
-    usernames.should contain NewC2::TEST_ADMIN_USER
+    usernames.should contain Halite::TEST_ADMIN_USER
     users.each do |u|
       u.to_json.should_not contain("password_hash")
     end

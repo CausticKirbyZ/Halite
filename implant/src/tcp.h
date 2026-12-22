@@ -4,7 +4,7 @@
 #include "transport.h"
 
 /*
- * Raw-TCP transport: the NC2 frame sent verbatim over a plain socket, no
+ * Raw-TCP transport: the Halite frame sent verbatim over a plain socket, no
  * HTTP framing (wire contract in docs/protocol.md, "Transports").
  * Registered through the transport vtable; main.c only ever calls it via
  * transport_current().

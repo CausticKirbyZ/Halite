@@ -46,7 +46,7 @@
 #include <QWidget>
 
 // ---------------------------------------------------------------------------
-// NEWC2_PERAGENT hook helpers (file scope so the timer chain can capture
+// HALITE_PERAGENT hook helpers (file scope so the timer chain can capture
 // them by value — locals of the hook's else-if block die before exec()).
 // ---------------------------------------------------------------------------
 
@@ -127,7 +127,7 @@ static void perAgentDumpFiles(MainWindow &window, const char *phase)
 }
 
 // fetchRequested signals fired on the agent's DirModel - every emission
-// is one enum_dir dispatch. The NEWC2_FILESNAV hook verifies the
+// is one enum_dir dispatch. The HALITE_FILESNAV hook verifies the
 // "one enum_dir per command" rule with it: dropdown expansions must not
 // add to the count, only the cwd probe, navigation and row clicks
 // (selection) may.
@@ -135,7 +135,7 @@ static int g_filesNavFetchCount = 0;
 
 // Files-tab navigation dump: the fetch-dispatch count, the path combo's
 // text, the folder label, the file list's rows and the directory
-// browser's tree (name + path per row). Used by the NEWC2_FILESNAV hook
+// browser's tree (name + path per row). Used by the HALITE_FILESNAV hook
 // to verify that the path box tracks the folder on screen (background
 // listings must not steal it), that clicking a subfolder shows its
 // contents, and that only row clicks dispatch enum_dir tasks.
@@ -315,7 +315,7 @@ static void perAgentDumpShotsConsole(MainWindow &window, const char *phase,
     }
 }
 
-// Demo connection: NEWC2_DEMO=host:port:token drives the same path the
+// Demo connection: HALITE_DEMO=host:port:token drives the same path the
 // login dialog takes — applyLogin stores the credentials, points the
 // status-bar connection label at "user - server:port" and connects
 // (REST + event hub). The hooks below use it instead of the old
@@ -337,13 +337,13 @@ static void demoConnect(MainWindow &window, const QString &demo)
 int main(int argc, char *argv[])
 {
     QApplication app(argc, argv);
-    QApplication::setApplicationName(QStringLiteral("new_c2 client"));
-    QApplication::setOrganizationName(QStringLiteral("new_c2"));
+    QApplication::setApplicationName(QStringLiteral("Halite client"));
+    QApplication::setOrganizationName(QStringLiteral("Halite"));
 
     // Fusion gives a consistent baseline for the neon stylesheet.
     QApplication::setStyle(QStyleFactory::create(QStringLiteral("Fusion")));
-    app.setDesktopFileName(QStringLiteral("new_c2_client"));
-    app.setWindowIcon(QIcon(QStringLiteral(":/assets/new_c2_client.svg")));
+    app.setDesktopFileName(QStringLiteral("halite_client"));
+    app.setWindowIcon(QIcon(QStringLiteral(":/assets/halite_client.svg")));
     app.setStyleSheet(cyberThemeQss());
 
     MainWindow window;
@@ -354,15 +354,15 @@ int main(int argc, char *argv[])
     // bypass or drive it instead.
     //
     // Headless verification of the login flow itself:
-    //   NEWC2_LOGIN_SHOT=/tmp/login.png NEWC2_DEMO_URL=http://host:port \
-    //     NEWC2_DEMO_LOGIN=user:password QT_QPA_PLATFORM=offscreen \
-    //     ./new_c2_client
+    //   HALITE_LOGIN_SHOT=/tmp/login.png HALITE_DEMO_URL=http://host:port \
+    //     HALITE_DEMO_LOGIN=user:password QT_QPA_PLATFORM=offscreen \
+    //     ./halite_client
     // shows the dialog, fills it, clicks Login, screenshots the dialog
     // and dumps the outcome as text.
     //
     // NOTE: the dialog lives for the whole of main() — the headless timer
     // lambdas capture it by reference.
-    const QString loginShot = qEnvironmentVariable("NEWC2_LOGIN_SHOT");
+    const QString loginShot = qEnvironmentVariable("HALITE_LOGIN_SHOT");
     LoginDialog login;
     if (!loginShot.isEmpty()) {
         QObject::connect(&login, &LoginDialog::loginSucceeded, &window,
@@ -371,9 +371,9 @@ int main(int argc, char *argv[])
                              window.applyLogin(url, user, key);
                          });
         login.show();
-        const QString creds = qEnvironmentVariable("NEWC2_DEMO_LOGIN");
+        const QString creds = qEnvironmentVariable("HALITE_DEMO_LOGIN");
         const QStringList parts = creds.split(QLatin1Char(':'));
-        const QString demoUrl = qEnvironmentVariable("NEWC2_DEMO_URL");
+        const QString demoUrl = qEnvironmentVariable("HALITE_DEMO_URL");
         QTimer::singleShot(200, [&login, parts, demoUrl] {
             if (!demoUrl.isEmpty()) {
                 if (auto *edit = login.findChild<QLineEdit *>(
@@ -419,15 +419,15 @@ int main(int argc, char *argv[])
             }
             app.quit();
         });
-    } else if (qEnvironmentVariableIsEmpty("NEWC2_SHOT")
-               && qEnvironmentVariableIsEmpty("NEWC2_DETACH_SHOT")
-               && qEnvironmentVariableIsEmpty("NEWC2_TABTEST")
-               && qEnvironmentVariableIsEmpty("NEWC2_PERAGENT")
-               && qEnvironmentVariableIsEmpty("NEWC2_INJECT")
-               && qEnvironmentVariableIsEmpty("NEWC2_EVENTLOG_SHOT")
-               && qEnvironmentVariableIsEmpty("NEWC2_GRAPH")
-               && qEnvironmentVariableIsEmpty("NEWC2_FILESNAV")
-               && qEnvironmentVariableIsEmpty("NEWC2_SEENAGE")) {
+    } else if (qEnvironmentVariableIsEmpty("HALITE_SHOT")
+               && qEnvironmentVariableIsEmpty("HALITE_DETACH_SHOT")
+               && qEnvironmentVariableIsEmpty("HALITE_TABTEST")
+               && qEnvironmentVariableIsEmpty("HALITE_PERAGENT")
+               && qEnvironmentVariableIsEmpty("HALITE_INJECT")
+               && qEnvironmentVariableIsEmpty("HALITE_EVENTLOG_SHOT")
+               && qEnvironmentVariableIsEmpty("HALITE_GRAPH")
+               && qEnvironmentVariableIsEmpty("HALITE_FILESNAV")
+               && qEnvironmentVariableIsEmpty("HALITE_SEENAGE")) {
         if (login.exec() != QDialog::Accepted) {
             return 0;
         }
@@ -438,20 +438,20 @@ int main(int argc, char *argv[])
     window.show();
 
     // Optional headless screenshot, handy for theme checks:
-    //   NEWC2_SHOT=/tmp/shot.png QT_QPA_PLATFORM=offscreen ./new_c2_client
+    //   HALITE_SHOT=/tmp/shot.png QT_QPA_PLATFORM=offscreen ./halite_client
     //
-    // NEWC2_DEMO=host:port:token additionally drives the UI: fills the
+    // HALITE_DEMO=host:port:token additionally drives the UI: fills the
     // connection bar, connects, selects the first agent (the command bar
-    // pops up), types NEWC2_DEMO_CMD (default "help") + Enter, then
+    // pops up), types HALITE_DEMO_CMD (default "help") + Enter, then
     // screenshots and dumps the console twice: once at the default Info
     // log level, then with the log-level dropdown flipped to Debug
-    // (telemetry like check-ins must only appear there). NEWC2_DEMO_HOLD_MS
+    // (telemetry like check-ins must only appear there). HALITE_DEMO_HOLD_MS
     // is how long the Debug phase waits for that traffic to arrive. Used
     // for headless verification of the command bar and the log levels.
-    if (const QString shotPath = qEnvironmentVariable("NEWC2_SHOT"); !shotPath.isEmpty()) {
-        const QString demo = qEnvironmentVariable("NEWC2_DEMO");
-        const QString demoCmd = qEnvironmentVariable("NEWC2_DEMO_CMD", "help");
-        const int holdMs = qEnvironmentVariable("NEWC2_DEMO_HOLD_MS").toInt();
+    if (const QString shotPath = qEnvironmentVariable("HALITE_SHOT"); !shotPath.isEmpty()) {
+        const QString demo = qEnvironmentVariable("HALITE_DEMO");
+        const QString demoCmd = qEnvironmentVariable("HALITE_DEMO_CMD", "help");
+        const int holdMs = qEnvironmentVariable("HALITE_DEMO_HOLD_MS").toInt();
         QTimer::singleShot(300, [&window, &app, path = shotPath, demo, demoCmd, holdMs] {
             if (!demo.isEmpty()) {
                 demoConnect(window, demo);
@@ -568,15 +568,15 @@ int main(int argc, char *argv[])
                             // was filtered out must now be visible.
                             dumpConsole("Info");
                             // Screenshots-tab verification
-                            // (NEWC2_SCREENSHOT_TAB=1): switch the bottom
+                            // (HALITE_SCREENSHOT_TAB=1): switch the bottom
                             // tab bar to the Screenshots gallery, give
                             // the fetch time to land, then dump the tab
                             // list + thumbnail inventory and quit.
                             const QString shotsTab =
-                                qEnvironmentVariable("NEWC2_SCREENSHOT_TAB");
+                                qEnvironmentVariable("HALITE_SCREENSHOT_TAB");
                             if (!shotsTab.isEmpty()) {
                                 const int waitMs = qEnvironmentVariable(
-                                    "NEWC2_QUICKACTION_WAIT_MS", "2500")
+                                    "HALITE_QUICKACTION_WAIT_MS", "2500")
                                                        .toInt();
                                 if (auto *tabs = window.findChild<
                                         QTabWidget *>(QStringLiteral(
@@ -755,18 +755,18 @@ int main(int argc, char *argv[])
                                     });
                                 return; // skip the quick-action + verbosity paths
                             }
-                            // Quick-action verification (NEWC2_QUICKACTION=
+                            // Quick-action verification (HALITE_QUICKACTION=
                             // ps|files|sleep|kill): fire the agents-table
                             // action, give the simulated implant
                             // (feed_results.py) time to answer, then dump
                             // the viewer state and quit — the two-phase
                             // verbosity check below is for plain
-                            // NEWC2_SHOT runs.
+                            // HALITE_SHOT runs.
                             const QString quickAction =
-                                qEnvironmentVariable("NEWC2_QUICKACTION");
+                                qEnvironmentVariable("HALITE_QUICKACTION");
                             if (!quickAction.isEmpty()) {
                                 const int waitMs = qEnvironmentVariable(
-                                    "NEWC2_QUICKACTION_WAIT_MS", "2500")
+                                    "HALITE_QUICKACTION_WAIT_MS", "2500")
                                                        .toInt();
                                 if (quickAction == QLatin1String("ps")) {
                                     window.quickActionProcesses();
@@ -1499,15 +1499,15 @@ int main(int argc, char *argv[])
                 }
             });
         });
-    } else if (const QString perAgentShot = qEnvironmentVariable("NEWC2_PERAGENT");
+    } else if (const QString perAgentShot = qEnvironmentVariable("HALITE_PERAGENT");
                !perAgentShot.isEmpty()) {
         // Per-agent tab verification: Console / Files / Processes /
         // Screenshots keep their data PER AGENT, so results landing for
         // an implant that is NOT on screen (or arriving after a switch)
         // cache for it instead of being lost.
-        //   NEWC2_PERAGENT=/tmp/out.png NEWC2_DEMO=host:port:token \
-        //     NEWC2_PERAGENT_A=<agent id> NEWC2_PERAGENT_B=<agent id> \
-        //     QT_QPA_PLATFORM=offscreen ./new_c2_client
+        //   HALITE_PERAGENT=/tmp/out.png HALITE_DEMO=host:port:token \
+        //     HALITE_PERAGENT_A=<agent id> HALITE_PERAGENT_B=<agent id> \
+        //     QT_QPA_PLATFORM=offscreen ./halite_client
         // Driven against a live server with two simulated implants:
         //   0.3s connect; 1.2s select A; 1.5s A runs ps + Browse files;
         //   2.3s switch to B (A's results are still in flight — they
@@ -1518,9 +1518,9 @@ int main(int argc, char *argv[])
         //   state; 9.2s re-check A's prompt (name resolution is async);
         //   9.6s switch to B; 10.2s dump B's state — each tab must
         //   hold ONLY its own implant's data.
-        const QString demo = qEnvironmentVariable("NEWC2_DEMO");
-        const QString agentA = qEnvironmentVariable("NEWC2_PERAGENT_A");
-        const QString agentB = qEnvironmentVariable("NEWC2_PERAGENT_B");
+        const QString demo = qEnvironmentVariable("HALITE_DEMO");
+        const QString agentA = qEnvironmentVariable("HALITE_PERAGENT_A");
+        const QString agentB = qEnvironmentVariable("HALITE_PERAGENT_B");
         const QString markerA = QStringLiteral("ALPHA_MARKER");
         const QString markerB = QStringLiteral("BETA_MARKER");
 
@@ -1623,13 +1623,13 @@ int main(int argc, char *argv[])
                                      markerA);
             app.quit();
         });
-    } else if (const QString injectShot = qEnvironmentVariable("NEWC2_INJECT");
+    } else if (const QString injectShot = qEnvironmentVariable("HALITE_INJECT");
                !injectShot.isEmpty()) {
         // Processes-tab right-click menu verification (Inject structure +
         // Kill dispatch):
-        //   NEWC2_INJECT=/tmp/out.png NEWC2_DEMO=host:port:token \
-        //     NEWC2_INJECT_AGENT=<agent id> QT_QPA_PLATFORM=offscreen \
-        //     ./new_c2_client
+        //   HALITE_INJECT=/tmp/out.png HALITE_DEMO=host:port:token \
+        //     HALITE_INJECT_AGENT=<agent id> QT_QPA_PLATFORM=offscreen \
+        //     ./halite_client
         // Ingests a fake ps snapshot (with a known process: PID 4321,
         // "winword.exe") into the selected implant's process tree, then
         // drives the tree's REAL right-click menu: a synthetic
@@ -1638,8 +1638,8 @@ int main(int argc, char *argv[])
         // new "Kill" action is present), then triggers Kill. Evidence:
         // the menu/action dumps and the console echo + Jobs row for the
         // "killproc 4321" task it creates.
-        const QString demo = qEnvironmentVariable("NEWC2_DEMO");
-        const QString agentId = qEnvironmentVariable("NEWC2_INJECT_AGENT");
+        const QString demo = qEnvironmentVariable("HALITE_DEMO");
+        const QString agentId = qEnvironmentVariable("HALITE_INJECT_AGENT");
         constexpr qint64 kTargetPid = 4321;
 
         QTimer::singleShot(300, [&window, demo] {
@@ -1884,14 +1884,14 @@ int main(int argc, char *argv[])
                                   tree->viewport()->mapToGlobal(pos));
             QApplication::sendEvent(tree->viewport(), &ctx);
         });
-    } else if (const QString filesNav = qEnvironmentVariable("NEWC2_FILESNAV");
+    } else if (const QString filesNav = qEnvironmentVariable("HALITE_FILESNAV");
                !filesNav.isEmpty()) {
         // Files-tab navigation verification (the "path clears back to
         // c:\" / "subdirs vanish" regression + one enum_dir per command,
         // dropdown expansions never queue one):
-        //   NEWC2_FILESNAV=1 NEWC2_DEMO=host:port:token \
-        //     NEWC2_FILESNAV_AGENT=<agent id> QT_QPA_PLATFORM=offscreen \
-        //     ./new_c2_client
+        //   HALITE_FILESNAV=1 HALITE_DEMO=host:port:token \
+        //     HALITE_FILESNAV_AGENT=<agent id> QT_QPA_PLATFORM=offscreen \
+        //     ./halite_client
         // Drives the Files tab against a simulated implant (the same
         // canned C:\Users\simuser\Desktop tree as /tmp's sim.py). Every
         // dump prints the fetchRequested counter (each emission = one
@@ -1914,9 +1914,9 @@ int main(int argc, char *argv[])
         // The DB's enum_dir task count must match the counter: 3 (the
         // probe, Sub1, simuser — never Sub2 from the dropdown, never a
         // per-ancestor fetch).
-        const QString demo = qEnvironmentVariable("NEWC2_DEMO");
+        const QString demo = qEnvironmentVariable("HALITE_DEMO");
         const QString agentId =
-            qEnvironmentVariable("NEWC2_FILESNAV_AGENT");
+            qEnvironmentVariable("HALITE_FILESNAV_AGENT");
 
         // A big window: the off-screen default viewport is tiny (a few
         // rows), which would confound the rendered= checks with rows
@@ -2012,15 +2012,15 @@ int main(int argc, char *argv[])
             filesNavDump(window, "filesnav[marked-level-open]");
             app.quit();
         });
-    } else if (!qEnvironmentVariableIsEmpty("NEWC2_SEENAGE")) {
+    } else if (!qEnvironmentVariableIsEmpty("HALITE_SEENAGE")) {
         // "Last seen" seconds-counter + "Last seen date" verification:
-        //   NEWC2_SEENAGE=1 NEWC2_DEMO=host:port:token \
-        //     QT_QPA_PLATFORM=offscreen ./new_c2_client
+        //   HALITE_SEENAGE=1 HALITE_DEMO=host:port:token \
+        //     QT_QPA_PLATFORM=offscreen ./halite_client
         // Dumps the agents table's Last seen counter (column 7) and Last
         // seen date (column 8) twice, ~2.3s apart: the counter must tick
         // up between the dumps, the date must stay put, and a never-checked-
         // in agent must read "(pending)" / "-".
-        const QString demo = qEnvironmentVariable("NEWC2_DEMO");
+        const QString demo = qEnvironmentVariable("HALITE_DEMO");
 
         auto dumpSeen = [&window](const char *phase) {
             auto *table = window.findChild<QTableWidget *>(
@@ -2068,11 +2068,11 @@ int main(int argc, char *argv[])
             dumpSeen("t=3.8s");
             app.quit();
         });
-    } else if (const QString detachShot = qEnvironmentVariable("NEWC2_DETACH_SHOT");
+    } else if (const QString detachShot = qEnvironmentVariable("HALITE_DETACH_SHOT");
                !detachShot.isEmpty()) {
         // Detach/re-dock verification for the detachable tabs:
-        //   NEWC2_DETACH_SHOT=/tmp/detach QT_QPA_PLATFORM=offscreen \
-        //     ./new_c2_client
+        //   HALITE_DETACH_SHOT=/tmp/detach QT_QPA_PLATFORM=offscreen \
+        //     ./halite_client
         // Detaches the Jobs tab and the Agents tab (index 0 since the
         // agents list moved into the tab bar), screenshots the main
         // window and every floating pane window, then closes the floating
@@ -2166,11 +2166,11 @@ int main(int argc, char *argv[])
                 app.quit();
             });
         });
-    } else if (const QString tabTest = qEnvironmentVariable("NEWC2_TABTEST");
+    } else if (const QString tabTest = qEnvironmentVariable("HALITE_TABTEST");
                !tabTest.isEmpty()) {
         // Closeable-tabs + View-menu verification:
-        //   NEWC2_TABTEST=/tmp/tabtest QT_QPA_PLATFORM=offscreen \
-        //     ./new_c2_client
+        //   HALITE_TABTEST=/tmp/tabtest QT_QPA_PLATFORM=offscreen \
+        //     ./halite_client
         // Clicks the × on the Jobs (main strip) and Screenshots (bottom
         // strip) tabs through the tab bars' close buttons, checks both
         // left the strip and their View toggles unchecked, re-opens each
@@ -2326,16 +2326,16 @@ int main(int argc, char *argv[])
             app.quit();
         });
     } else if (const QString eventLogShot =
-                   qEnvironmentVariable("NEWC2_EVENTLOG_SHOT");
+                   qEnvironmentVariable("HALITE_EVENTLOG_SHOT");
                !eventLogShot.isEmpty()) {
         // Event log tab verification against a live server:
-        //   NEWC2_EVENTLOG_SHOT=/tmp/eventlog NEWC2_DEMO=127.0.0.1:3000:<token> \
-        //     QT_QPA_PLATFORM=offscreen ./new_c2_client
+        //   HALITE_EVENTLOG_SHOT=/tmp/eventlog HALITE_DEMO=127.0.0.1:3000:<token> \
+        //     QT_QPA_PLATFORM=offscreen ./halite_client
         // Connects (which seeds the tab from the server's persisted audit
         // history and attaches the event hub), switches the main strip to
         // the Event log tab, dumps the buffered rows and saves a shot.
         QTimer::singleShot(300, [&window, &app, path = eventLogShot] {
-            const QString demo = qEnvironmentVariable("NEWC2_DEMO");
+            const QString demo = qEnvironmentVariable("HALITE_DEMO");
             demoConnect(window, demo);
             // Give the history fetch and the hub attach time to land.
             QTimer::singleShot(1500, [&window, &app, path] {
@@ -2368,19 +2368,19 @@ int main(int argc, char *argv[])
                 app.quit();
             });
         });
-    } else if (const QString graphShot = qEnvironmentVariable("NEWC2_GRAPH");
+    } else if (const QString graphShot = qEnvironmentVariable("HALITE_GRAPH");
                !graphShot.isEmpty()) {
         // Session graph verification — empty state or against a live server:
-        //   NEWC2_GRAPH=/tmp/graph NEWC2_DEMO=127.0.0.1:3000:<token> \
-        //     QT_QPA_PLATFORM=offscreen ./new_c2_client
-        // Without NEWC2_DEMO it runs against EMPTY data (no agents or
+        //   HALITE_GRAPH=/tmp/graph HALITE_DEMO=127.0.0.1:3000:<token> \
+        //     QT_QPA_PLATFORM=offscreen ./halite_client
+        // Without HALITE_DEMO it runs against EMPTY data (no agents or
         // listeners): the graph must render its hint and not crash. With it,
         // connects, switches the main strip to the Graph tab, dumps the
         // node/edge counts, checks the table->graph selection sync, then
         // synthesises a click on a second agent's node and checks the
         // graph->table selection path (the click handler routes through
         // selectAgentRow, so the table's current row must move).
-        const QString demo = qEnvironmentVariable("NEWC2_DEMO");
+        const QString demo = qEnvironmentVariable("HALITE_DEMO");
         QTimer::singleShot(300, [&window, &app, path = graphShot, demo] {
             demoConnect(window, demo);
             // Give the REST fetches and the hub attach time to land.

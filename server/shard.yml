@@ -1,12 +1,12 @@
-name: new_c2
+name: halite
 version: 0.1.0
 
 authors:
   - CausticKirbyZ
 
 targets:
-  new_c2:
-    main: src/new_c2.cr
+  halite:
+    main: src/halite.cr
 
 crystal: '>= 1.22.3'
 

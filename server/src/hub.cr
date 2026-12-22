@@ -1,6 +1,6 @@
 require "json"
 
-module NewC2
+module Halite
   # Fan-out hub for operator WebSocket connections. Handlers build event
   # payloads with JSON::Builder; the hub serializes once and sends to every
   # connected client, dropping sockets that fail.

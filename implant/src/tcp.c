@@ -14,7 +14,7 @@
 
 /*
  * Minimal one-shot raw-TCP client: one connection per check-in, the whole
- * NC2 frame (9-byte header + TLV stream) sent verbatim, the response frame
+ * Halite frame (9-byte header + TLV stream) sent verbatim, the response frame
  * read the same way. No HTTP parsing — the server side is a bare accept
  * loop (ListenerManager kind "tcp"). The agent key rides in the frame
  * itself (CI_KEY / identity_put), since there are no headers to carry it.

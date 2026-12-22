@@ -4,7 +4,7 @@
 #include "implant.h"
 
 /*
- * Debug builds (NEWC2_DEBUG, baked in by the payload builder's "debug"
+ * Debug builds (HALITE_DEBUG, baked in by the payload builder's "debug"
  * option): debug_log writes a timestamped detail line to the console and
  * mirrors it to OutputDebugStringA, so Sysinternals DebugView shows every
  * line even without a terminal. The Windows builds link no CRT, so console
@@ -13,7 +13,7 @@
  * native test rig uses plain stderr. Release builds compile every call
  * away.
  */
-#ifdef NEWC2_DEBUG
+#ifdef HALITE_DEBUG
 void debug_log(const char *fmt, ...);
 #else
 #define debug_log(...) ((void)0)

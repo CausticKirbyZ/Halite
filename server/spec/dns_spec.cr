@@ -68,7 +68,7 @@ def dns_query(sid : String, seq : String, data : String, zone : String,
   label.call(seq)
   offset = 0
   while offset < data.size
-    take = Math.min(NewC2::DNS_LABEL_MAX, data.size - offset)
+    take = Math.min(Halite::DNS_LABEL_MAX, data.size - offset)
     label.call(data[offset, take])
     offset += take
   end
@@ -136,7 +136,7 @@ end
 def dns_ws_client : {Channel(String), HTTP::WebSocket}
   channel = Channel(String).new
   ws = HTTP::WebSocket.new(
-    URI.parse("ws://127.0.0.1:#{NewC2::TEST_PORT}/api/v1/ws?token=#{NewC2::TEST_TOKEN}"))
+    URI.parse("ws://127.0.0.1:#{Halite::TEST_PORT}/api/v1/ws?token=#{Halite::TEST_TOKEN}"))
   ws.on_message { |message| channel.send(message) }
   spawn { ws.run }
   # Let the handshake finish before triggering events.
@@ -158,16 +158,16 @@ def dns_exchange(listener_id : String, remote : String, sid : String, body : Byt
                  announce_agent : String? = nil) : Bytes
   stream = dns_b32_encode(body)
   received = String.new
-  n_queries = stream.size // NewC2::DNS_CHUNK_MAX + 1
-  if (agent = announce_agent) && n_queries >= NewC2::DNS_PROGRESS_MIN
-    NewC2.handle_datagram(
+  n_queries = stream.size // Halite::DNS_CHUNK_MAX + 1
+  if (agent = announce_agent) && n_queries >= Halite::DNS_PROGRESS_MIN
+    Halite.handle_datagram(
       dns_query(sid, "pu#{n_queries}", agent, zone, tid), remote, listener_id)
   end
   fetch_from = 0
   (0...n_queries).each do |i|
-    off = i * NewC2::DNS_CHUNK_MAX
-    data = stream[off, Math.min(NewC2::DNS_CHUNK_MAX, stream.size - off)]
-    reply = NewC2.handle_datagram(dns_query(sid, i.to_s, data, zone, tid),
+    off = i * Halite::DNS_CHUNK_MAX
+    data = stream[off, Math.min(Halite::DNS_CHUNK_MAX, stream.size - off)]
+    reply = Halite.handle_datagram(dns_query(sid, i.to_s, data, zone, tid),
       remote, listener_id).not_nil!
     txt = dns_reply_txt(reply, tid)
     received += txt
@@ -175,11 +175,11 @@ def dns_exchange(listener_id : String, remote : String, sid : String, body : Byt
   end
   k = fetch_from
   while true
-    reply = NewC2.handle_datagram(dns_query(sid, "f#{k}", "", zone, tid),
+    reply = Halite.handle_datagram(dns_query(sid, "f#{k}", "", zone, tid),
       remote, listener_id).not_nil!
     txt = dns_reply_txt(reply, tid)
     received += txt
-    break if txt.size < NewC2::DNS_CHUNK_MAX
+    break if txt.size < Halite::DNS_CHUNK_MAX
     k += 1
   end
   dns_b32_decode(received)
@@ -187,52 +187,52 @@ end
 
 describe "DNS transport" do
   it "reassembles a chunked check-in and returns a chunked response" do
-    listener = NewC2.store.create_listener("spec-dns-ex", "127.0.0.1", 39_330,
+    listener = Halite.store.create_listener("spec-dns-ex", "127.0.0.1", 39_330,
       kind: "dns", domain: "ex.example")
-    agent = NewC2.provision_agent("dns-ex", listener.id)
+    agent = Halite.provision_agent("dns-ex", listener.id)
 
     # A body over 118 raw bytes needs several request chunks (189 encoded
     # chars carry 118 raw bytes); the exchange reassembles them all. The
     # padding rides a long hostname in the identity block.
     body = implant_checkin_body(agent_id: agent.id, key: agent.key,
       os_info: JSON::Any.new({"hostname" => JSON::Any.new("x" * 200)}))
-    dns_b32_encode(body).size.should be > NewC2::DNS_CHUNK_MAX
+    dns_b32_encode(body).size.should be > Halite::DNS_CHUNK_MAX
 
     response = dns_exchange(listener.id, "10.1.0.1", "ex01", body, "ex.example")
-    info = NewC2::Wire.parse_checkin_reply(response)
+    info = Halite::Wire.parse_checkin_reply(response)
     info.sleep.should eq 30
     info.jitter.should eq 20
     info.tasks.should be_empty
   end
 
   it "dispatches tasks within the byte budget across multiple response chunks" do
-    listener = NewC2.store.create_listener("spec-dns-tasks", "127.0.0.1", 39_331,
+    listener = Halite.store.create_listener("spec-dns-tasks", "127.0.0.1", 39_331,
       kind: "dns", domain: "tasks.example")
-    agent = NewC2.provision_agent("dns-tasks", listener.id)
+    agent = Halite.provision_agent("dns-tasks", listener.id)
 
     # Three ~590-byte tasks: against the 1536-byte DNS budget the first
     # always goes, the second fits, the third would overflow and stays
     # queued for a later check-in.
     big = JSON::Any.new({"command" => JSON::Any.new("y" * 400)})
-    3.times { NewC2.store.create_task(agent.id, "shell", big) }
+    3.times { Halite.store.create_task(agent.id, "shell", big) }
 
     body = implant_checkin_body(agent_id: agent.id, key: agent.key)
     response = dns_exchange(listener.id, "10.1.0.2", "tk01", body, "tasks.example")
-    info = NewC2::Wire.parse_checkin_reply(response)
+    info = Halite::Wire.parse_checkin_reply(response)
     info.tasks.size.should eq 2
     info.tasks.each do |rec|
       parse_task_record(rec).type.should eq "shell"
     end
-    NewC2.store.agent(agent.id).not_nil!.pending_tasks.should eq 1
+    Halite.store.agent(agent.id).not_nil!.pending_tasks.should eq 1
 
     # The response outgrew one chunk, so the exchange had to fetch it.
-    response.size.should be > NewC2::DNS_CHUNK_MAX
+    response.size.should be > Halite::DNS_CHUNK_MAX
   end
 
   it "delivers an inject-sized task in a single exchange" do
-    listener = NewC2.store.create_listener("spec-dns-inject", "127.0.0.1", 39_336,
+    listener = Halite.store.create_listener("spec-dns-inject", "127.0.0.1", 39_336,
       kind: "dns", domain: "inject.example")
-    agent = NewC2.provision_agent("dns-inject", listener.id)
+    agent = Halite.provision_agent("dns-inject", listener.id)
 
     # An inject task carries the whole PIC blob (~60 KB) as raw TK_DATA.
     # That response frame used to overflow the implant's old 2048-byte
@@ -245,18 +245,18 @@ describe "DNS transport" do
       "pid"      => JSON::Any.new(4242_i64),
       "data_b64" => JSON::Any.new(Base64.strict_encode(blob)),
     })
-    task = NewC2.store.create_task(agent.id, "inject", args).not_nil!
+    task = Halite.store.create_task(agent.id, "inject", args).not_nil!
 
     body = implant_checkin_body(agent_id: agent.id, key: agent.key)
     response = dns_exchange(listener.id, "10.1.0.8", "ij01", body, "inject.example")
     # The full response must fit the implant's per-exchange response cap
     # (it aborts the exchange past it)...
-    response.size.should be < NewC2::DNS_MAX_RESPONSE
+    response.size.should be < Halite::DNS_MAX_RESPONSE
     # ...and it still outgrows the old 2048-byte cap (~3292 base32
     # chars): this is exactly the exchange that used to abort.
     dns_b32_encode(response).size.should be > 3_300
 
-    info = NewC2::Wire.parse_checkin_reply(response)
+    info = Halite::Wire.parse_checkin_reply(response)
     info.tasks.size.should eq 1
     rec = parse_task_record(info.tasks.first)
     rec.id.should eq task.id
@@ -267,11 +267,11 @@ describe "DNS transport" do
   end
 
   it "requeues a stale dispatched task on the next check-in" do
-    listener = NewC2.store.create_listener("spec-dns-requeue", "127.0.0.1", 39_337,
+    listener = Halite.store.create_listener("spec-dns-requeue", "127.0.0.1", 39_337,
       kind: "dns", domain: "requeue.example")
-    agent = NewC2.provision_agent("dns-requeue", listener.id)
+    agent = Halite.provision_agent("dns-requeue", listener.id)
     shell_task = ->(name : String) {
-      NewC2.store.create_task(agent.id, "shell",
+      Halite.store.create_task(agent.id, "shell",
         JSON::Any.new({"command" => JSON::Any.new("echo #{name}")})).not_nil!
     }
     stale     = shell_task.call("stale")     # aged, nothing in flight
@@ -283,31 +283,31 @@ describe "DNS transport" do
     # on the wire (the implant never saw the tasks).
     body = implant_checkin_body(agent_id: agent.id, key: agent.key)
     dns_exchange(listener.id, "10.1.0.8", "rq01", body, "requeue.example")
-    NewC2.store.list_tasks(agent.id).each do |t|
+    Halite.store.list_tasks(agent.id).each do |t|
       t.status.should eq "dispatched"
     end
 
     # 'reported' finished but its result never acked its way out of the
     # dispatched state in this scenario: force the state a partial
     # delivery leaves behind (result row present, row still dispatched).
-    NewC2.store.record_result(reported.id, agent.id, "done", 0_i64, "", "", nil)
-    NewC2.store.db.exec("UPDATE tasks SET status = 'dispatched' WHERE id = ?", reported.id)
+    Halite.store.record_result(reported.id, agent.id, "done", 0_i64, "", "", nil)
+    Halite.store.db.exec("UPDATE tasks SET status = 'dispatched' WHERE id = ?", reported.id)
     # 'uploading' has a chunked result upload in flight (excluded).
-    NewC2.store.upload_save(agent.id, uploading.id, 1_000_i64, Bytes.new(100))
+    Halite.store.upload_save(agent.id, uploading.id, 1_000_i64, Bytes.new(100))
     # Age the three past the STALE_DISPATCH horizon; 'fresh' stays recent.
-    aged = (Time.utc - (NewC2::Store::STALE_DISPATCH + 1.minute)).to_rfc3339
+    aged = (Time.utc - (Halite::Store::STALE_DISPATCH + 1.minute)).to_rfc3339
     [stale.id, uploading.id, reported.id].each do |id|
-      NewC2.store.db.exec("UPDATE tasks SET dispatched_at = ? WHERE id = ?", aged, id)
+      Halite.store.db.exec("UPDATE tasks SET dispatched_at = ? WHERE id = ?", aged, id)
     end
 
     # The next check-in requeues ONLY the stale task without a result and
     # without an upload in flight: 'stale' rides again, the others hold.
     response = dns_exchange(listener.id, "10.1.0.8", "rq02", body, "requeue.example")
-    info = NewC2::Wire.parse_checkin_reply(response)
+    info = Halite::Wire.parse_checkin_reply(response)
     info.tasks.size.should eq 1
     parse_task_record(info.tasks.first).id.should eq stale.id
     # All four are dispatched again or still: nothing was dropped.
-    tasks = NewC2.store.list_tasks(agent.id)
+    tasks = Halite.store.list_tasks(agent.id)
     tasks.size.should eq 4
     tasks.each { |t| t.status.should eq "dispatched" }
     # 'stale' was re-dispatched (fresh timestamp); 'fresh' kept its
@@ -320,77 +320,77 @@ describe "DNS transport" do
   end
 
   it "self-heals a lost marker reply through the fetch phase" do
-    listener = NewC2.store.create_listener("spec-dns-heal", "127.0.0.1", 39_332,
+    listener = Halite.store.create_listener("spec-dns-heal", "127.0.0.1", 39_332,
       kind: "dns", domain: "heal.example")
-    agent = NewC2.provision_agent("dns-heal", listener.id)
+    agent = Halite.provision_agent("dns-heal", listener.id)
 
     # Small body: one query carries the whole request and is the marker;
     # its reply carries the whole (single-chunk) response.
     body = implant_checkin_body(agent_id: agent.id, key: agent.key)
     stream = dns_b32_encode(body)
-    stream.size.should be < NewC2::DNS_CHUNK_MAX
+    stream.size.should be < Halite::DNS_CHUNK_MAX
     sid, tid = "hl01", 0x5151_u16
 
-    reply = NewC2.handle_datagram(dns_query(sid, "0", stream, "heal.example", tid),
+    reply = Halite.handle_datagram(dns_query(sid, "0", stream, "heal.example", tid),
       "10.1.0.3", listener.id).not_nil!
     chunk0 = dns_reply_txt(reply, tid)
     chunk0.should_not be_empty
 
     # The implant missed that reply and retried the marker query: the
     # finished session answers empty...
-    reply = NewC2.handle_datagram(dns_query(sid, "0", stream, "heal.example", tid),
+    reply = Halite.handle_datagram(dns_query(sid, "0", stream, "heal.example", tid),
       "10.1.0.3", listener.id).not_nil!
     dns_reply_txt(reply, tid).should eq ""
 
     # ...and fetching chunk 0 recovers the response.
-    reply = NewC2.handle_datagram(dns_query(sid, "f0", "", "heal.example", tid),
+    reply = Halite.handle_datagram(dns_query(sid, "f0", "", "heal.example", tid),
       "10.1.0.3", listener.id).not_nil!
     dns_b32_decode(dns_reply_txt(reply, tid)).should eq dns_b32_decode(chunk0)
   end
 
   it "dedupes a retransmitted request chunk instead of double-appending it" do
-    listener = NewC2.store.create_listener("spec-dns-dedupe", "127.0.0.1", 39_334,
+    listener = Halite.store.create_listener("spec-dns-dedupe", "127.0.0.1", 39_334,
       kind: "dns", domain: "dedupe.example")
-    agent = NewC2.provision_agent("dns-dedupe", listener.id)
+    agent = Halite.provision_agent("dns-dedupe", listener.id)
 
     # A body needing two request chunks: one full chunk + a short marker.
     body = implant_checkin_body(agent_id: agent.id, key: agent.key,
       os_info: JSON::Any.new({"hostname" => JSON::Any.new("x" * 200)}))
     stream = dns_b32_encode(body)
-    stream.size.should be > NewC2::DNS_CHUNK_MAX
+    stream.size.should be > Halite::DNS_CHUNK_MAX
     sid, tid = "dp01", 0x6262_u16
-    chunk0 = stream[0, NewC2::DNS_CHUNK_MAX]
-    marker = stream[NewC2::DNS_CHUNK_MAX..]
+    chunk0 = stream[0, Halite::DNS_CHUNK_MAX]
+    marker = stream[Halite::DNS_CHUNK_MAX..]
 
     # Chunk 0 folds in; its (empty) ACK reply goes missing on the wire...
-    reply = NewC2.handle_datagram(dns_query(sid, "0", chunk0, "dedupe.example", tid),
+    reply = Halite.handle_datagram(dns_query(sid, "0", chunk0, "dedupe.example", tid),
       "10.1.0.5", listener.id).not_nil!
     dns_reply_txt(reply, tid).should eq ""
 
     # ...so the implant retransmits the SAME chunk. The server must answer
     # it again WITHOUT folding it in a second time — a double-appended
     # chunk would decode the body to garbage.
-    reply = NewC2.handle_datagram(dns_query(sid, "0", chunk0, "dedupe.example", tid),
+    reply = Halite.handle_datagram(dns_query(sid, "0", chunk0, "dedupe.example", tid),
       "10.1.0.5", listener.id).not_nil!
     dns_reply_txt(reply, tid).should eq ""
 
     # The marker completes the request with the body intact: a clean
     # check-in response (a corrupt body would earn the 400 envelope).
-    reply = NewC2.handle_datagram(dns_query(sid, "1", marker, "dedupe.example", tid),
+    reply = Halite.handle_datagram(dns_query(sid, "1", marker, "dedupe.example", tid),
       "10.1.0.5", listener.id).not_nil!
     txt = dns_reply_txt(reply, tid)
     txt.should_not be_empty
-    info = NewC2::Wire.parse_checkin_reply(dns_b32_decode(txt))
+    info = Halite::Wire.parse_checkin_reply(dns_b32_decode(txt))
     info.sleep.should eq 30
     info.jitter.should eq 20
     info.tasks.should be_empty
   end
 
   it "reassembles a chunked result upload across check-ins" do
-    listener = NewC2.store.create_listener("spec-dns-upload", "127.0.0.1", 39_335,
+    listener = Halite.store.create_listener("spec-dns-upload", "127.0.0.1", 39_335,
       kind: "dns", domain: "upload.example")
-    agent = NewC2.provision_agent("dns-upload", listener.id)
-    task = NewC2.store.create_task(agent.id, "screenshot",
+    agent = Halite.provision_agent("dns-upload", listener.id)
+    task = Halite.store.create_task(agent.id, "screenshot",
       JSON::Any.new({} of String => JSON::Any)).not_nil!
 
     # A screenshot-sized result: the serialized RES_* record is ~9 KB —
@@ -409,10 +409,10 @@ describe "DNS transport" do
       body = implant_checkin_body(agent_id: agent.id, key: agent.key,
         upload: {upload_task_id, from.to_i64, total.to_i64, res_record[from, to - from]})
       response = dns_exchange(listener.id, "10.1.0.6", sid, body, "upload.example", tid)
-      NewC2::Wire.parse_checkin_reply(response)
+      Halite::Wire.parse_checkin_reply(response)
     }
-    received_ack = NewC2::Wire::ACK_STATUS_RECEIVED
-    complete_ack = NewC2::Wire::ACK_STATUS_COMPLETE
+    received_ack = Halite::Wire::ACK_STATUS_RECEIVED
+    complete_ack = Halite::Wire::ACK_STATUS_COMPLETE
 
     # Slice 1 lands: the server holds 400 bytes, upload not complete.
     ack = exchange_slice.call("up01", 0x7570_u16, task.id, 0, cut1).acks.first
@@ -455,26 +455,26 @@ describe "DNS transport" do
     ack = exchange_slice.call("up07", 0x7576_u16, task.id, cut2, total).acks.first
     ack.received.should eq total
     ack.status.should eq complete_ack
-    NewC2.store.upload_state(agent.id).not_nil!.data.bytesize.should eq total
+    Halite.store.upload_state(agent.id).not_nil!.data.bytesize.should eq total
 
     # A new upload (offset 0, different task) REPLACES the retained
     # session — the implant always begins a new upload at byte zero, so
     # this also covers a plain implant restart mid-upload.
-    task2 = NewC2.store.create_task(agent.id, "shell",
+    task2 = Halite.store.create_task(agent.id, "shell",
       JSON::Any.new({} of String => JSON::Any)).not_nil!
     ack = exchange_slice.call("up08", 0x7577_u16, task2.id, 0, cut1).acks.first
     ack.task_id.should eq task2.id
     ack.received.should eq cut1
     ack.status.should eq received_ack
 
-    stored = NewC2.store.result_for_task(task.id).not_nil!
+    stored = Halite.store.result_for_task(task.id).not_nil!
     stored.data_b64.should eq capture
   end
 
   it "streams upload progress events while a multi-packet request uploads" do
-    listener = NewC2.store.create_listener("spec-dns-prog-up", "127.0.0.1", 39_338,
+    listener = Halite.store.create_listener("spec-dns-prog-up", "127.0.0.1", 39_338,
       kind: "dns", domain: "progup.example")
-    agent = NewC2.provision_agent("dns-prog-up", listener.id)
+    agent = Halite.provision_agent("dns-prog-up", listener.id)
 
     channel, ws = dns_ws_client
 
@@ -484,7 +484,7 @@ describe "DNS transport" do
     # throttle step clamps to 1 at this size).
     body = implant_checkin_body(agent_id: agent.id, key: agent.key,
       os_info: JSON::Any.new({"hostname" => JSON::Any.new("x" * 2000)}))
-    n_queries = dns_b32_encode(body).size // NewC2::DNS_CHUNK_MAX + 1
+    n_queries = dns_b32_encode(body).size // Halite::DNS_CHUNK_MAX + 1
     n_queries.should be >= 3
 
     dns_exchange(listener.id, "10.2.0.1", "pg01", body, "progup.example",
@@ -506,9 +506,9 @@ describe "DNS transport" do
   end
 
   it "streams fetch progress events while an inject-sized response downloads" do
-    listener = NewC2.store.create_listener("spec-dns-prog-fetch", "127.0.0.1",
+    listener = Halite.store.create_listener("spec-dns-prog-fetch", "127.0.0.1",
       39_339, kind: "dns", domain: "progfetch.example")
-    agent = NewC2.provision_agent("dns-prog-fetch", listener.id)
+    agent = Halite.provision_agent("dns-prog-fetch", listener.id)
 
     # An inject-sized response: the whole ~60 KB PIC blob rides one
     # exchange, fetched in ~520 chunks.
@@ -518,7 +518,7 @@ describe "DNS transport" do
       "pid"      => JSON::Any.new(4242_i64),
       "data_b64" => JSON::Any.new(Base64.strict_encode(blob)),
     })
-    NewC2.store.create_task(agent.id, "inject", args)
+    Halite.store.create_task(agent.id, "inject", args)
 
     channel, ws = dns_ws_client
 
@@ -537,8 +537,8 @@ describe "DNS transport" do
     # exactly the chunk count it serves: ceil(chars/189), plus the empty
     # terminator chunk when the char count is an exact multiple.
     chars = dns_b32_encode(response).size
-    expected_total = (chars + NewC2::DNS_CHUNK_MAX - 1) // NewC2::DNS_CHUNK_MAX
-    expected_total += 1 if chars % NewC2::DNS_CHUNK_MAX == 0
+    expected_total = (chars + Halite::DNS_CHUNK_MAX - 1) // Halite::DNS_CHUNK_MAX
+    expected_total += 1 if chars % Halite::DNS_CHUNK_MAX == 0
     expected_total.should be > 100
 
     events.should_not be_empty
@@ -556,27 +556,27 @@ describe "DNS transport" do
   end
 
   it "ignores malformed and foreign datagrams" do
-    listener = NewC2.store.create_listener("spec-dns-zone", "127.0.0.1", 39_333,
+    listener = Halite.store.create_listener("spec-dns-zone", "127.0.0.1", 39_333,
       kind: "dns", domain: "zone.example")
     tid = 0x6161_u16
 
     # Wrong zone suffix, truncated datagram, unknown listener.
-    NewC2.handle_datagram(dns_query("fg01", "0", "aaaa", "other.example", tid),
+    Halite.handle_datagram(dns_query("fg01", "0", "aaaa", "other.example", tid),
       "10.1.0.4", listener.id).should be_nil
-    NewC2.handle_datagram(Bytes.new(4), "10.1.0.4", listener.id).should be_nil
-    NewC2.handle_datagram(dns_query("fg01", "0", "aaaa", "zone.example", tid),
+    Halite.handle_datagram(Bytes.new(4), "10.1.0.4", listener.id).should be_nil
+    Halite.handle_datagram(dns_query("fg01", "0", "aaaa", "zone.example", tid),
       "10.1.0.4", "deadbeefdeadbeef").should be_nil
 
     # A fetch before the request completes has nothing to serve yet, and
     # an incomplete (full-size) data chunk only earns the empty ACK.
-    agent = NewC2.provision_agent("dns-early", listener.id)
+    agent = Halite.provision_agent("dns-early", listener.id)
     body = implant_checkin_body(agent_id: agent.id, key: agent.key,
       os_info: JSON::Any.new({"hostname" => JSON::Any.new("x" * 200)}))
     stream = dns_b32_encode(body)
-    reply = NewC2.handle_datagram(dns_query("ea01", "0", stream[0, NewC2::DNS_CHUNK_MAX],
+    reply = Halite.handle_datagram(dns_query("ea01", "0", stream[0, Halite::DNS_CHUNK_MAX],
       "zone.example", tid), "10.1.0.4", listener.id).not_nil!
     dns_reply_txt(reply, tid).should eq ""
-    reply = NewC2.handle_datagram(dns_query("ea01", "f0", "", "zone.example", tid),
+    reply = Halite.handle_datagram(dns_query("ea01", "f0", "", "zone.example", tid),
       "10.1.0.4", listener.id).not_nil!
     dns_reply_txt(reply, tid).should eq ""
   end
@@ -584,7 +584,7 @@ describe "DNS transport" do
   it "answers real UDP datagrams on a dns listener" do
     client = api_client
     headers = auth_headers
-    port = NewC2::TEST_DNS_PORT
+    port = Halite::TEST_DNS_PORT
 
     # Creating the listener over the API binds its UDP socket; the whole
     # record (kind + domain) rides the response.
@@ -597,7 +597,7 @@ describe "DNS transport" do
     listener["domain"].as_s.should eq "udp.example"
     listener["listening"].as_bool.should be_true
 
-    agent = NewC2.provision_agent("dns-udp", listener_id)
+    agent = Halite.provision_agent("dns-udp", listener_id)
     body = implant_checkin_body(agent_id: agent.id, key: agent.key)
     stream = dns_b32_encode(body)
 
@@ -623,7 +623,7 @@ describe "DNS transport" do
   it "validates dns listener kind and domain" do
     client = api_client
     headers = auth_headers
-    port = NewC2::TEST_DNS_PORT2
+    port = Halite::TEST_DNS_PORT2
 
     # dns requires a domain; the charset is letters/digits/dot/dash.
     response = client.post("/api/v1/listeners", headers,
@@ -661,9 +661,9 @@ describe "DNS transport" do
 end
 
 def api_client
-  HTTP::Client.new("127.0.0.1", port: NewC2::TEST_PORT, tls: false)
+  HTTP::Client.new("127.0.0.1", port: Halite::TEST_PORT, tls: false)
 end
 
 def auth_headers
-  HTTP::Headers{"Authorization" => "Bearer #{NewC2::TEST_TOKEN}", "Content-Type" => "application/json"}
+  HTTP::Headers{"Authorization" => "Bearer #{Halite::TEST_TOKEN}", "Content-Type" => "application/json"}
 end

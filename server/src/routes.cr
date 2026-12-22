@@ -2,7 +2,7 @@ require "kemal"
 require "json"
 require "./models"
 
-module NewC2
+module Halite
   # Result of the transport-agnostic check-in core: a framed wire body
   # (KIND_RESPONSE, or RS_ERROR-only on failure) plus the human-readable
   # message for the transports that stash it (Kemal's 404 re-render).
@@ -26,7 +26,7 @@ module NewC2
     # Kemal raises its CustomException for any handler that leaves the status
     # at 404, discarding the buffered body and invoking the registered 404
     # handler (whose default is an HTML page).
-    env.set("newc2_error", message) if status == 404
+    env.set("halite_error", message) if status == 404
     json(env, status) do |b|
       b.object { b.field "error", message }
     end
@@ -101,9 +101,9 @@ module NewC2
   # message for routes that did not match at all.
   private def self.register_error_handlers
     error 404 do |env|
-      stored = env.get?("newc2_error")
+      stored = env.get?("halite_error")
       message = stored.is_a?(String) ? stored : "not found"
-      if env.get?("newc2_binary").is_a?(Bool)
+      if env.get?("halite_binary").is_a?(Bool)
         env.response.content_type = "application/octet-stream"
         env.response.write Wire.error_frame(message)
         String.new
@@ -130,15 +130,15 @@ module NewC2
       # .register_error_handlers): stash the message plus the binary flag so
       # the check-in's own RS_ERROR frame survives instead of being replaced.
       if reply.status == 404 && reply.error
-        env.set("newc2_error", reply.error)
-        env.set("newc2_binary", true)
+        env.set("halite_error", reply.error)
+        env.set("halite_binary", true)
       else
         # Pin the length (the 404 branch re-renders, so its length is set
         # when the error handler writes): without it Crystal's ResponseWriter
         # falls back to chunked encoding once the body crosses its 32 KiB
         # buffer, and the implant's one-shot HTTP client — which only
         # understands Content-Length — would see the chunk framing in the
-        # body and fail the NC2 magic check.
+        # body and fail the HLT magic check.
         env.response.content_length = reply.body.bytesize.to_i64
       end
       env.response.write reply.body
@@ -155,7 +155,7 @@ module NewC2
   # *task_byte_budget* caps the total serialized size of dispatched tasks
   # (DNS: keeps one response inside the transport's chunk caps); overflow
   # tasks stay queued for the next check-in. HTTP passes nil (unlimited).
-  # *body* is the raw NC2 frame (header + check-in TLV stream); the reply
+  # *body* is the raw Halite frame (header + check-in TLV stream); the reply
   # body is always a framed wire response.
   #
   # Beacon->beacon pivot (docs/protocol.md "Pivoting"): *relay_parent* is
@@ -851,7 +851,7 @@ module NewC2
 
     mode = h["mode"]?.try &.as_s?
     return "dotnet requires a mode (inline or subproc)" if mode.nil?
-    unless NewC2::DOTNET_MODES.includes?(mode)
+    unless Halite::DOTNET_MODES.includes?(mode)
       return "dotnet mode must be inline or subproc (got '#{mode}')"
     end
 
@@ -1611,10 +1611,10 @@ module NewC2
 
       if config.implant_dir.empty?
         next error(env, 503,
-          "payload builds disabled: set NEW_C2_IMPLANT_DIR (or --implant-dir) to the implant source tree")
+          "payload builds disabled: set HALITE_IMPLANT_DIR (or --implant-dir) to the implant source tree")
       end
       unless File.directory?(config.implant_dir)
-        next error(env, 400, "implant tree not found at #{config.implant_dir} (NEW_C2_IMPLANT_DIR)")
+        next error(env, 400, "implant tree not found at #{config.implant_dir} (HALITE_IMPLANT_DIR)")
       end
 
       artifact = body["artifact"]?.try &.as_s? || "exe"
@@ -1636,17 +1636,17 @@ module NewC2
 
       payload_name = body["name"]?.try &.as_s?
       # Artifact and default filename extension coincide (exe/ps1/bin).
-      default_name = "newc2.#{artifact}"
+      default_name = "geode.#{artifact}"
       payload_name = payload_name ? sanitize_payload_name(payload_name, default_name) : default_name
       payload_name = payload_name ? sanitize_payload_name(payload_name, default_name) : default_name
 
-      # Debug builds bake -DNEWC2_DEBUG in: the implant logs a detail line
+      # Debug builds bake -DHALITE_DEBUG in: the implant logs a detail line
       # per protocol step to stderr. Off by default.
       debug = body["debug"]?.try &.as_bool? || false
 
       # Optional kill date (ISO YYYY-MM-DD, year 2000-2100): validated here
       # so a bad date is a 400 before anything persists. The builder converts
-      # it to UTC-midnight epoch seconds and bakes -DNEWC2_KILL_EPOCH into
+      # it to UTC-midnight epoch seconds and bakes -DHALITE_KILL_EPOCH into
       # the implant, which exits cleanly on/after it. Blank/absent = none.
       kill_date = body["kill_date"]?.try &.as_s?.try &.strip
       begin

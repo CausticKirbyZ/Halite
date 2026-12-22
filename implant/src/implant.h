@@ -17,18 +17,18 @@
 typedef struct {
     char host[256];
     int  port;
-    /* Baked-in payload build id (NEWC2_PAYLOAD_ID). The FIRST check-in sends
+    /* Baked-in payload build id (HALITE_PAYLOAD_ID). The FIRST check-in sends
      * it instead of an identity and the server answers with the minted
      * agent_id/agent_key, which then ride every later check-in. 0 when the
      * binary was given an explicit agent_id/agent_key on the command line. */
     uint64_t payload_id;
     char agent_id[64];
     char agent_key[128];
-    /* DNS transport only (NEWC2_DNS_DOMAIN): the zone check-in queries are
+    /* DNS transport only (HALITE_DNS_DOMAIN): the zone check-in queries are
      * encoded under. host/port then name the nameserver to query directly
      * (typically port 53). */
     char dns_domain[128];
-    /* Kill date (NEWC2_KILL_EPOCH): UTC epoch seconds the implant exits at
+    /* Kill date (HALITE_KILL_EPOCH): UTC epoch seconds the implant exits at
      * (wall-clock check at startup and every beacon cycle; no farewell
      * check-in). 0 disables the check. */
     uint64_t kill_epoch;

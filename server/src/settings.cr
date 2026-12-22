@@ -1,7 +1,7 @@
 require "crypto/bcrypt/password"
 require "json"
 
-module NewC2
+module Halite
   # Server settings, persisted in the `settings` table as JSON documents
   # under dotted keys. The first section is `users`: operator accounts,
   # each holding a username, a bcrypt password hash and an API key. The

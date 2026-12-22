@@ -385,7 +385,7 @@ static int dns_progress_due(size_t done, size_t total)
 
 /*
  * Derives the expected total base32 char count of the response from the
- * chars accumulated so far. Chunk 0 carries the 9-byte NC2 frame header
+ * chars accumulated so far. Chunk 0 carries the 9-byte Halite frame header
  * (wire.h), whose u32 at offset 5 declares the body length - so the whole
  * frame is WIRE_HEADER_LEN + body_len bytes and base32-encodes to a known
  * char count. That lets the fetch phase report real "k/N packets" progress

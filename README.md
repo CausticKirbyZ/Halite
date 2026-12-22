@@ -1,16 +1,16 @@
-# new_c2
+# Halite
 
 A small command-and-control stack in three pieces:
 
 | Component | Language / stack | Role |
 |---|---|---|
 | [`server/`](server/) | Crystal + Kemal + SQLite3 | Task queue, agent registry, audit log, WebSocket event hub |
-| [`implant/`](implant/) | C (mingw-w64, Windows x64) | Beacon that polls the server and executes tasks |
+| [`implant/`](implant/) | C (mingw-w64, Windows x64) | Geode beacon that polls the server and executes tasks |
 | [`client/`](client/) | C++ / Qt6 Widgets | Operator UI over REST + WebSocket |
 
 The wire contracts are documented in [`docs/protocol.md`](docs/protocol.md):
 the operator API is JSON over HTTP/1.1 under `/api/v1`; the implant ↔ server
-check-in path speaks a binary NC2 TLV protocol (no JSON, no base64 on the
+check-in path speaks a binary Halite TLV protocol (no JSON, no base64 on the
 wire).
 
 ## Quick start
@@ -20,28 +20,28 @@ wire).
 cd server
 shards install
 mkdir -p bin
-crystal build src/new_c2.cr -o bin/new_c2
-NEW_C2_API_TOKEN=change-me ./bin/new_c2        # 127.0.0.1:3000 by default
-# equivalently: ./bin/new_c2 --token change-me [--bind HOST] [--port N]
+crystal build src/halite.cr -o bin/halite
+HALITE_API_TOKEN=change-me ./bin/halite        # 127.0.0.1:3000 by default
+# equivalently: ./bin/halite --token change-me [--bind HOST] [--port N]
 #               [--user admin --password secret]   # bootstrap login account
-# for server-side payload builds add: NEW_C2_IMPLANT_DIR=../implant
+# for server-side payload builds add: HALITE_IMPLANT_DIR=../implant
 # (and mingw-w64 on PATH); see docs/protocol.md "Payload builds"
 
 # 2. operator client (any machine that can reach the server)
 cd client
 cmake -B build && cmake --build build
-./build/new_c2_client                           # login box: server URL,
+./build/halite_client                           # login box: server URL,
 # username and password — the server hands back an API key and the
 # client connects with it
 
 # 3. implant (cross-compiled Windows binary)
 cd implant
-make                                            # build/newc2.exe
+make                                            # build/geode.exe
 # or skip the manual build: the client's Payloads tab compiles it
 # server-side (plain make, config baked in via -D defines — no environment
 # variables) with the listener endpoint and the payload's own id
 # on the Windows target:
-#   newc2.exe <host> <port> <agent_id> <agent_key> [payload_id]
+#   geode.exe <host> <port> <agent_id> <agent_key> [payload_id]
 ```
 
 Payload builds carry **no agent identity**: `POST

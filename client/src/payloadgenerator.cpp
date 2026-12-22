@@ -75,7 +75,7 @@ PayloadGeneratorDialog::PayloadGeneratorDialog(const QJsonArray &listeners,
 
     m_nameEdit = new QLineEdit;
     m_nameEdit->setPlaceholderText(
-        QStringLiteral("empty = newc2.exe / newc2.ps1 (download file name)"));
+        QStringLiteral("empty = geode.exe / geode.ps1 (download file name)"));
     form->addRow(QStringLiteral("File name"), m_nameEdit);
 
     m_killDateEdit = new QLineEdit;
@@ -181,8 +181,8 @@ void PayloadGeneratorDialog::onArtifactChanged(int index)
         m_archCombo->addItem(QStringLiteral("x86"), QStringLiteral("x86"));
     }
     m_nameEdit->setPlaceholderText(bin
-        ? QStringLiteral("empty = newc2.bin (download file name)")
-        : QStringLiteral("empty = newc2.exe / newc2.ps1 (download file name)"));
+        ? QStringLiteral("empty = geode.bin (download file name)")
+        : QStringLiteral("empty = geode.exe / geode.ps1 (download file name)"));
 }
 
 void PayloadGeneratorDialog::onGenerateClicked()

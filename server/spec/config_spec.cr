@@ -1,9 +1,9 @@
 require "./spec_helper"
 
 # Env keys .from_env / .from_cli read; listed so tests can force them unset.
-C2_ENV_KEYS = ["NEW_C2_BIND", "NEW_C2_PORT", "NEW_C2_DB", "NEW_C2_API_TOKEN",
-               "NEW_C2_TASK_LIMIT", "NEW_C2_MAX_RESULT", "NEW_C2_IMPLANT_DIR",
-               "NEW_C2_BUILD_DIR", "NEW_C2_CC", "NEW_C2_CONFIG"]
+C2_ENV_KEYS = ["HALITE_BIND", "HALITE_PORT", "HALITE_DB", "HALITE_API_TOKEN",
+               "HALITE_TASK_LIMIT", "HALITE_MAX_RESULT", "HALITE_IMPLANT_DIR",
+               "HALITE_BUILD_DIR", "HALITE_CC", "HALITE_CONFIG"]
 
 # Applies *vars* to the environment; a nil value means "make sure unset".
 def apply_env(vars : Hash(String, String?))
@@ -39,7 +39,7 @@ end
 # Writes *content* to a uniquely-named temp config file (the extension
 # decides the format) and yields the path; removed afterwards.
 def with_config(name, content)
-  path = File.tempname("new_c2_cfg_spec", File.extname(name))
+  path = File.tempname("halite_cfg_spec", File.extname(name))
   File.write(path, content)
   begin
     yield path
@@ -64,35 +64,35 @@ CFG_SPEC_YAML = <<-YAML
   cc: file-cc
   YAML
 
-describe NewC2::Config do
+describe Halite::Config do
   describe "defaults" do
     it "has safe built-in defaults" do
-      config = NewC2::Config.new
+      config = Halite::Config.new
       config.bind.should eq "127.0.0.1"
       config.port.should eq 3000
-      config.db_path.should eq "new_c2.db"
+      config.db_path.should eq "halite.db"
       config.checkin_task_limit.should eq 16
       config.max_result_bytes.should eq 1_048_576
       config.implant_dir.should eq ""
       config.cc.should eq ""
       # Payloads default to <dir of db>/payloads.
-      config.build_dir.should eq File.join(File.dirname(File.expand_path("new_c2.db")), "payloads")
+      config.build_dir.should eq File.join(File.dirname(File.expand_path("halite.db")), "payloads")
     end
 
     it "generates a random token when none is given" do
-      NewC2::Config.new.api_token.should match /^[0-9a-f]{32}$/
-      NewC2::Config.new(api_token: "").api_token.should match /^[0-9a-f]{32}$/
-      NewC2::Config.new(api_token: "explicit").api_token.should eq "explicit"
+      Halite::Config.new.api_token.should match /^[0-9a-f]{32}$/
+      Halite::Config.new(api_token: "").api_token.should match /^[0-9a-f]{32}$/
+      Halite::Config.new(api_token: "explicit").api_token.should eq "explicit"
     end
   end
 
   describe ".from_cli" do
     it "falls back to the environment, then to defaults, with no flags" do
       with_env(clean_c2_env) do
-        config = NewC2::Config.from_cli([] of String)
+        config = Halite::Config.from_cli([] of String)
         config.bind.should eq "127.0.0.1"
         config.port.should eq 3000
-        config.db_path.should eq "new_c2.db"
+        config.db_path.should eq "halite.db"
         config.checkin_task_limit.should eq 16
         config.max_result_bytes.should eq 1_048_576
       end
@@ -100,14 +100,14 @@ describe NewC2::Config do
 
     it "reads values from the environment when no flags are given" do
       with_env({
-        "NEW_C2_BIND"       => "10.0.0.5",
-        "NEW_C2_PORT"       => "39123",
-        "NEW_C2_DB"         => "/tmp/env-db.sqlite",
-        "NEW_C2_API_TOKEN"  => "env-token",
-        "NEW_C2_TASK_LIMIT" => "7",
-        "NEW_C2_MAX_RESULT" => "2048",
+        "HALITE_BIND"       => "10.0.0.5",
+        "HALITE_PORT"       => "39123",
+        "HALITE_DB"         => "/tmp/env-db.sqlite",
+        "HALITE_API_TOKEN"  => "env-token",
+        "HALITE_TASK_LIMIT" => "7",
+        "HALITE_MAX_RESULT" => "2048",
       }) do
-        config = NewC2::Config.from_cli([] of String)
+        config = Halite::Config.from_cli([] of String)
         config.bind.should eq "10.0.0.5"
         config.port.should eq 39123
         config.db_path.should eq "/tmp/env-db.sqlite"
@@ -119,14 +119,14 @@ describe NewC2::Config do
 
     it "lets flags override the environment" do
       with_env({
-        "NEW_C2_BIND"       => "10.0.0.5",
-        "NEW_C2_PORT"       => "39123",
-        "NEW_C2_DB"         => "/tmp/env-db.sqlite",
-        "NEW_C2_API_TOKEN"  => "env-token",
-        "NEW_C2_TASK_LIMIT" => "7",
-        "NEW_C2_MAX_RESULT" => "2048",
+        "HALITE_BIND"       => "10.0.0.5",
+        "HALITE_PORT"       => "39123",
+        "HALITE_DB"         => "/tmp/env-db.sqlite",
+        "HALITE_API_TOKEN"  => "env-token",
+        "HALITE_TASK_LIMIT" => "7",
+        "HALITE_MAX_RESULT" => "2048",
       }) do
-        config = NewC2::Config.from_cli([
+        config = Halite::Config.from_cli([
           "--bind", "0.0.0.0", "--port", "40000", "--db", "/tmp/cli.db",
           "--token", "cli-token", "--task-limit", "3", "--max-result", "4096",
         ])
@@ -141,13 +141,13 @@ describe NewC2::Config do
 
     it "accepts short flags and the --flag=value form" do
       with_env(clean_c2_env) do
-        config = NewC2::Config.from_cli(["-b", "127.0.0.2", "-p", "41000", "-d", "/tmp/short.db", "-t", "short"])
+        config = Halite::Config.from_cli(["-b", "127.0.0.2", "-p", "41000", "-d", "/tmp/short.db", "-t", "short"])
         config.bind.should eq "127.0.0.2"
         config.port.should eq 41000
         config.db_path.should eq "/tmp/short.db"
         config.api_token.should eq "short"
 
-        config = NewC2::Config.from_cli(["--bind=127.0.0.3", "--port=41001"])
+        config = Halite::Config.from_cli(["--bind=127.0.0.3", "--port=41001"])
         config.bind.should eq "127.0.0.3"
         config.port.should eq 41001
       end
@@ -155,51 +155,51 @@ describe NewC2::Config do
 
     it "generates a token when --token is empty" do
       with_env(clean_c2_env) do
-        NewC2::Config.from_cli(["--token", ""]).api_token.should match /^[0-9a-f]{32}$/
+        Halite::Config.from_cli(["--token", ""]).api_token.should match /^[0-9a-f]{32}$/
       end
     end
 
     it "validates values coming from the environment too" do
-      with_env({"NEW_C2_PORT" => "99999"}) do
+      with_env({"HALITE_PORT" => "99999"}) do
         expect_raises(ArgumentError, /out of range/) do
-          NewC2::Config.from_cli([] of String)
+          Halite::Config.from_cli([] of String)
         end
       end
     end
 
     it "rejects non-integer and out-of-range numbers" do
       expect_raises(ArgumentError, /invalid --port/) do
-        NewC2::Config.from_cli(["--port", "abc"])
+        Halite::Config.from_cli(["--port", "abc"])
       end
       expect_raises(ArgumentError, /out of range/) do
-        NewC2::Config.from_cli(["--port", "0"])
+        Halite::Config.from_cli(["--port", "0"])
       end
       expect_raises(ArgumentError, /out of range/) do
-        NewC2::Config.from_cli(["--port", "65536"])
+        Halite::Config.from_cli(["--port", "65536"])
       end
       expect_raises(ArgumentError, /invalid --task-limit/) do
-        NewC2::Config.from_cli(["--task-limit", "12x"])
+        Halite::Config.from_cli(["--task-limit", "12x"])
       end
       expect_raises(ArgumentError, /must be positive/) do
-        NewC2::Config.from_cli(["--task-limit", "0"])
+        Halite::Config.from_cli(["--task-limit", "0"])
       end
       expect_raises(ArgumentError, /must be positive/) do
-        NewC2::Config.from_cli(["--max-result", "0"])
+        Halite::Config.from_cli(["--max-result", "0"])
       end
     end
 
     it "reads payload build settings from the environment, with flag overrides" do
       with_env({
-        "NEW_C2_IMPLANT_DIR" => "/tmp/implant",
-        "NEW_C2_BUILD_DIR"   => "/tmp/builds",
-        "NEW_C2_CC"          => "env-cc",
+        "HALITE_IMPLANT_DIR" => "/tmp/implant",
+        "HALITE_BUILD_DIR"   => "/tmp/builds",
+        "HALITE_CC"          => "env-cc",
       }) do
-        config = NewC2::Config.from_cli([] of String)
+        config = Halite::Config.from_cli([] of String)
         config.implant_dir.should eq "/tmp/implant"
         config.build_dir.should eq "/tmp/builds"
         config.cc.should eq "env-cc"
 
-        config = NewC2::Config.from_cli(["--implant-dir", "/tmp/other", "--cc", "flag-cc"])
+        config = Halite::Config.from_cli(["--implant-dir", "/tmp/other", "--cc", "flag-cc"])
         config.implant_dir.should eq "/tmp/other"
         config.build_dir.should eq "/tmp/builds"
         config.cc.should eq "flag-cc"
@@ -208,26 +208,26 @@ describe NewC2::Config do
 
     it "rejects empty bind address and database path" do
       expect_raises(ArgumentError, /bind address must not be empty/) do
-        NewC2::Config.from_cli(["--bind", ""])
+        Halite::Config.from_cli(["--bind", ""])
       end
       expect_raises(ArgumentError, /database path must not be empty/) do
-        NewC2::Config.from_cli(["--db", ""])
+        Halite::Config.from_cli(["--db", ""])
       end
     end
 
     it "reports unknown options and missing values" do
       expect_raises(OptionParser::InvalidOption, /--nope/) do
-        NewC2::Config.from_cli(["--nope"])
+        Halite::Config.from_cli(["--nope"])
       end
       expect_raises(OptionParser::MissingOption) do
-        NewC2::Config.from_cli(["--bind"])
+        Halite::Config.from_cli(["--bind"])
       end
     end
 
     it "prints help for -h/--help" do
       ["-h", "--help"].each do |flag|
-        ex = expect_raises(NewC2::Config::InfoExit) { NewC2::Config.from_cli([flag]) }
-        ex.text.should contain "Usage: new_c2"
+        ex = expect_raises(Halite::Config::InfoExit) { Halite::Config.from_cli([flag]) }
+        ex.text.should contain "Usage: Halite"
         ex.text.should contain "--bind"
         ex.text.should contain "--task-limit"
       end
@@ -235,8 +235,8 @@ describe NewC2::Config do
 
     it "prints the version for -v/--version" do
       ["-v", "--version"].each do |flag|
-        ex = expect_raises(NewC2::Config::InfoExit) { NewC2::Config.from_cli([flag]) }
-        ex.text.should eq "new_c2 #{NewC2::VERSION}"
+        ex = expect_raises(Halite::Config::InfoExit) { Halite::Config.from_cli([flag]) }
+        ex.text.should eq "Halite #{Halite::VERSION}"
       end
     end
   end
@@ -245,7 +245,7 @@ describe NewC2::Config do
     it "loads scalar settings from a JSON config file" do
       with_config("x.json", CFG_SPEC_JSON) do |path|
         with_env(clean_c2_env) do
-          config = NewC2::Config.from_cli(["-c", path])
+          config = Halite::Config.from_cli(["-c", path])
           config.bind.should eq "10.5.5.5"
           config.port.should eq 39700
           config.db_path.should eq "/tmp/cfgspec.db"
@@ -265,7 +265,7 @@ describe NewC2::Config do
     it "loads scalar settings from a YAML config file (via --config=PATH too)" do
       with_config("x.yaml", CFG_SPEC_YAML) do |path|
         with_env(clean_c2_env) do
-          config = NewC2::Config.from_cli(["--config=#{path}"])
+          config = Halite::Config.from_cli(["--config=#{path}"])
           config.bind.should eq "10.5.5.5"
           config.port.should eq 39700
           config.checkin_task_limit.should eq 8
@@ -275,10 +275,10 @@ describe NewC2::Config do
 
     it "lets the environment override the file, and flags override both" do
       with_config("x.json", CFG_SPEC_JSON) do |path|
-        with_env({"NEW_C2_CONFIG" => nil, "NEW_C2_BIND" => "10.6.6.6",
-                  "NEW_C2_PORT" => "39701"}) do
+        with_env({"HALITE_CONFIG" => nil, "HALITE_BIND" => "10.6.6.6",
+                  "HALITE_PORT" => "39701"}) do
           # Env wins over the file.
-          config = NewC2::Config.from_cli(["-c", path])
+          config = Halite::Config.from_cli(["-c", path])
           config.bind.should eq "10.6.6.6"
           config.port.should eq 39701
           # ...but settings the env doesn't mention still come from the file.
@@ -286,17 +286,17 @@ describe NewC2::Config do
           config.checkin_task_limit.should eq 8
 
           # Flags win over everything.
-          config = NewC2::Config.from_cli(["-c", path, "--bind", "10.7.7.7", "--port", "39702"])
+          config = Halite::Config.from_cli(["-c", path, "--bind", "10.7.7.7", "--port", "39702"])
           config.bind.should eq "10.7.7.7"
           config.port.should eq 39702
         end
       end
     end
 
-    it "reads the file path from NEW_C2_CONFIG when no flag is given" do
+    it "reads the file path from HALITE_CONFIG when no flag is given" do
       with_config("x.json", CFG_SPEC_JSON) do |path|
-        with_env({"NEW_C2_CONFIG" => path}) do
-          config = NewC2::Config.from_cli([] of String)
+        with_env({"HALITE_CONFIG" => path}) do
+          config = Halite::Config.from_cli([] of String)
           config.bind.should eq "10.5.5.5"
           config.config_path.should eq path
         end
@@ -314,7 +314,7 @@ describe NewC2::Config do
             port: 39703
         YAML
         with_env(clean_c2_env) do
-          config = NewC2::Config.from_cli(["-c", path])
+          config = Halite::Config.from_cli(["-c", path])
           file = config.config_file.not_nil!
           file.users.map(&.username).should eq ["carol"]
           file.listeners.map(&.name).should eq ["cfg-spec-listener"]
@@ -326,14 +326,14 @@ describe NewC2::Config do
       with_config("bad.json", %({"port": 99999})) do |path|
         with_env(clean_c2_env) do
           expect_raises(ArgumentError, /out of range/) do
-            NewC2::Config.from_cli(["-c", path])
+            Halite::Config.from_cli(["-c", path])
           end
         end
       end
       with_config("bad.yaml", "users:\n  - username: dup\n    password: a\n  - username: dup\n    password: b\n") do |path|
         with_env(clean_c2_env) do
           expect_raises(ArgumentError, /duplicate username/) do
-            NewC2::Config.from_cli(["-c", path])
+            Halite::Config.from_cli(["-c", path])
           end
         end
       end
@@ -341,20 +341,20 @@ describe NewC2::Config do
         File.delete(path)
         with_env(clean_c2_env) do
           expect_raises(ArgumentError, /cannot read config file/) do
-            NewC2::Config.from_cli(["-c", path])
+            Halite::Config.from_cli(["-c", path])
           end
         end
       end
     end
 
     it "prints an example config for --example-config" do
-      ex = expect_raises(NewC2::Config::InfoExit) { NewC2::Config.from_cli(["--example-config"]) }
+      ex = expect_raises(Halite::Config::InfoExit) { Halite::Config.from_cli(["--example-config"]) }
       ex.text.should contain "users:"
       ex.text.should contain "listeners:"
 
-      ex = expect_raises(NewC2::Config::InfoExit) { NewC2::Config.from_cli(["--example-config", "json"]) }
+      ex = expect_raises(Halite::Config::InfoExit) { Halite::Config.from_cli(["--example-config", "json"]) }
       ex.text.should contain %("users")
-      NewC2::ServerConfigFile.from_json(ex.text).should_not be_nil
+      Halite::ServerConfigFile.from_json(ex.text).should_not be_nil
     end
   end
 end

@@ -1,7 +1,7 @@
 require "./spec_helper"
 require "./wire_frames"
 
-# Raw-tcp listener specs: the listener's socket speaks bare NC2 frames —
+# Raw-tcp listener specs: the listener's socket speaks bare Halite frames —
 # no HTTP parsing — so a check-in is one plain TCP connection carrying the
 # whole frame, header and all (the agent key rides in-frame as CI_KEY, like
 # the DNS path). Cross-checks RawTcpHandler (server/src/listener_manager.cr)
@@ -16,7 +16,7 @@ def tcp_exchange(port : Int, frame : Bytes) : Bytes
   begin
     tcp.write frame
     tcp.flush
-    header = Bytes.new(NewC2::Wire::HEADER_LEN)
+    header = Bytes.new(Halite::Wire::HEADER_LEN)
     tcp.read_fully(header)
     decl = IO::ByteFormat::LittleEndian.decode(UInt32, header[5, 4])
     body = Bytes.new(decl)
@@ -33,17 +33,17 @@ end
 # Parses an exchange reply: frame kind + the whole frame + ResponseInfo
 # (parse_checkin_reply takes the complete frame; the info's task slices
 # point into it, which the caller keeps alive).
-def tcp_exchange_parsed(port : Int, frame : Bytes) : Tuple(UInt8, Bytes, NewC2::Wire::ResponseInfo)
+def tcp_exchange_parsed(port : Int, frame : Bytes) : Tuple(UInt8, Bytes, Halite::Wire::ResponseInfo)
   full = tcp_exchange(port, frame)
-  kind, _ = NewC2::Wire.parse_frame(full)
-  {kind, full, NewC2::Wire.parse_checkin_reply(full)}
+  kind, _ = Halite::Wire.parse_frame(full)
+  {kind, full, Halite::Wire.parse_checkin_reply(full)}
 end
 
-describe "NewC2 raw tcp listener" do
+describe "Halite raw tcp listener" do
   it "answers raw-frame check-ins, dispatches tasks and gates foreign agents" do
     client = api_client
     headers = auth_headers
-    port = NewC2::TEST_TCP_PORT
+    port = Halite::TEST_TCP_PORT
 
     # Creating the listener over the API binds its raw accept loop; the
     # record (kind, no domain) rides the response.
@@ -59,7 +59,7 @@ describe "NewC2 raw tcp listener" do
     # An agent attributed to this listener checks in over the raw socket —
     # no headers, the key rides CI_KEY in the frame. The queued shell task
     # is dispatched by that very check-in.
-    agent = NewC2.provision_agent("tcp-raw", listener_id)
+    agent = Halite.provision_agent("tcp-raw", listener_id)
     response = client.post("/api/v1/agents/#{agent.id}/tasks", headers,
       %({"type":"shell","args":{"command":"whoami"}}))
     response.status_code.should eq 201
@@ -68,7 +68,7 @@ describe "NewC2 raw tcp listener" do
     body = implant_checkin_body(agent_id: agent.id, key: agent.key,
       os_info: JSON::Any.new({"hostname" => JSON::Any.new("tcp-host")}))
     kind, _, info = tcp_exchange_parsed(port, body)
-    kind.should eq NewC2::Wire::KIND_RESPONSE
+    kind.should eq Halite::Wire::KIND_RESPONSE
     info.error.should be_nil
     info.sleep.should eq agent.sleep # the agent's row, not the listener's
     info.jitter.should eq agent.jitter
@@ -81,8 +81,8 @@ describe "NewC2 raw tcp listener" do
     # Attribution: an agent belonging to ANOTHER listener is rejected with
     # an error frame on this socket (the raw transport has no HTTP status
     # to carry it, so the frame is the only channel).
-    other = NewC2.store.create_listener("spec-tcp-other", "127.0.0.1", 39_334)
-    foreign = NewC2.provision_agent("tcp-foreign", other.id)
+    other = Halite.store.create_listener("spec-tcp-other", "127.0.0.1", 39_334)
+    foreign = Halite.provision_agent("tcp-foreign", other.id)
     body = implant_checkin_body(agent_id: foreign.id, key: foreign.key)
     _, _, info = tcp_exchange_parsed(port, body)
     info.error.should eq "wrong listener"
@@ -97,9 +97,9 @@ describe "NewC2 raw tcp listener" do
 end
 
 def api_client
-  HTTP::Client.new("127.0.0.1", port: NewC2::TEST_PORT, tls: false)
+  HTTP::Client.new("127.0.0.1", port: Halite::TEST_PORT, tls: false)
 end
 
 def auth_headers
-  HTTP::Headers{"Authorization" => "Bearer #{NewC2::TEST_TOKEN}", "Content-Type" => "application/json"}
+  HTTP::Headers{"Authorization" => "Bearer #{Halite::TEST_TOKEN}", "Content-Type" => "application/json"}
 end

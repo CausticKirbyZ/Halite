@@ -1,10 +1,10 @@
 require "option_parser"
 require "./server_config"
 
-module NewC2
+module Halite
   # Runtime configuration. Precedence (highest first): command-line flags
   # (.from_cli), then environment variables (.from_env), then the optional
-  # config file (--config / NEW_C2_CONFIG), then built-in defaults. Specs
+  # config file (--config / HALITE_CONFIG), then built-in defaults. Specs
   # construct Config.new directly with an explicit config.
   struct Config
     getter bind : String
@@ -20,7 +20,7 @@ module NewC2
     getter cc : String
     # Parsed contents of the --config file, when one was given (its users
     # and listeners sections are seeded into the database at startup — see
-    # NewC2.setup). nil when no config file was passed.
+    # Halite.setup). nil when no config file was passed.
     getter config_file : ServerConfigFile?
     getter config_path : String?
 
@@ -33,7 +33,7 @@ module NewC2
       end
     end
 
-    def initialize(bind : String = "127.0.0.1", port : Int32 = 3000, db_path : String = "new_c2.db",
+    def initialize(bind : String = "127.0.0.1", port : Int32 = 3000, db_path : String = "halite.db",
                    api_token : String = "", admin_user : String = "", admin_password : String = "",
                    checkin_task_limit : Int32 = 16,
                    max_result_bytes : Int32 = 1_048_576, implant_dir : String = "",
@@ -58,27 +58,27 @@ module NewC2
     end
 
     # Environment-derived configuration. *file* (when given) sits between
-    # the built-in defaults and the environment: every NEW_C2_* variable
+    # the built-in defaults and the environment: every HALITE_* variable
     # still wins over a config-file value. *config_path* is only recorded
     # for logging when a file is present.
     def self.from_env(file : ServerConfigFile? = nil, config_path : String? = nil) : self
       # Numeric settings: env wins over the file, the file wins over the
       # default; a missing value anywhere falls through to the default.
-      port = ENV["NEW_C2_PORT"]? || file.try(&.port).try(&.to_s) || "3000"
-      task_limit = ENV["NEW_C2_TASK_LIMIT"]? || file.try(&.checkin_task_limit).try(&.to_s) || "16"
-      max_result = ENV["NEW_C2_MAX_RESULT"]? || file.try(&.max_result_bytes).try(&.to_s) || "1048576"
+      port = ENV["HALITE_PORT"]? || file.try(&.port).try(&.to_s) || "3000"
+      task_limit = ENV["HALITE_TASK_LIMIT"]? || file.try(&.checkin_task_limit).try(&.to_s) || "16"
+      max_result = ENV["HALITE_MAX_RESULT"]? || file.try(&.max_result_bytes).try(&.to_s) || "1048576"
       new(
-        bind: ENV["NEW_C2_BIND"]? || file.try(&.bind) || "127.0.0.1",
+        bind: ENV["HALITE_BIND"]? || file.try(&.bind) || "127.0.0.1",
         port: port.to_i,
-        db_path: ENV["NEW_C2_DB"]? || file.try(&.db_path) || "new_c2.db",
-        api_token: ENV["NEW_C2_API_TOKEN"]? || file.try(&.api_token) || "",
-        admin_user: ENV["NEW_C2_USER"]? || "",
-        admin_password: ENV["NEW_C2_PASSWORD"]? || "",
+        db_path: ENV["HALITE_DB"]? || file.try(&.db_path) || "halite.db",
+        api_token: ENV["HALITE_API_TOKEN"]? || file.try(&.api_token) || "",
+        admin_user: ENV["HALITE_USER"]? || "",
+        admin_password: ENV["HALITE_PASSWORD"]? || "",
         checkin_task_limit: task_limit.to_i,
         max_result_bytes: max_result.to_i,
-        implant_dir: ENV["NEW_C2_IMPLANT_DIR"]? || file.try(&.implant_dir) || "",
-        build_dir: ENV["NEW_C2_BUILD_DIR"]? || file.try(&.build_dir) || "",
-        cc: ENV["NEW_C2_CC"]? || file.try(&.cc) || "",
+        implant_dir: ENV["HALITE_IMPLANT_DIR"]? || file.try(&.implant_dir) || "",
+        build_dir: ENV["HALITE_BUILD_DIR"]? || file.try(&.build_dir) || "",
+        cc: ENV["HALITE_CC"]? || file.try(&.cc) || "",
         config_file: file,
         config_path: file ? config_path : nil,
       )
@@ -93,7 +93,7 @@ module NewC2
       # The config file has to be located before parsing (everything else
       # may come from it), so scan the raw args for the flag the way
       # OptionParser would; the environment variable is the fallback.
-      config_path = extract_config_path(args) || ENV["NEW_C2_CONFIG"]?
+      config_path = extract_config_path(args) || ENV["HALITE_CONFIG"]?
       file =
         if config_path
           parsed = ServerConfigFile.parse(config_path)
@@ -116,59 +116,59 @@ module NewC2
       cc = base.cc
 
       parser = OptionParser.new do |opts|
-        opts.banner = "Usage: new_c2 [options]"
+        opts.banner = "Usage: Halite [options]"
         opts.separator ""
-        opts.separator "Options (each overrides the matching NEW_C2_* environment variable;"
+        opts.separator "Options (each overrides the matching HALITE_* environment variable;"
         opts.separator "the config file sits between the defaults and the environment):"
         opts.separator ""
         opts.on("-c PATH", "--config PATH",
-                "config file to load (JSON or YAML; env NEW_C2_CONFIG)") do
+                "config file to load (JSON or YAML; env HALITE_CONFIG)") do
           # Already resolved by the pre-scan above (the scan mirrors the
           # parser's last-occurrence-wins resolution); the flag exists so a
           # value-less or unknown -c is still reported.
         end
         opts.on("-b HOST", "--bind HOST",
-                "address to bind (default: #{base.bind}; env NEW_C2_BIND)") do |value|
+                "address to bind (default: #{base.bind}; env HALITE_BIND)") do |value|
           bind = value
         end
         opts.on("-p PORT", "--port PORT",
-                "port to bind, 1-65535 (default: #{base.port}; env NEW_C2_PORT)") do |value|
+                "port to bind, 1-65535 (default: #{base.port}; env HALITE_PORT)") do |value|
           port = Config.parse_int(value, "--port")
         end
         opts.on("-d PATH", "--db PATH",
-                "SQLite database path (default: #{base.db_path}; env NEW_C2_DB)") do |value|
+                "SQLite database path (default: #{base.db_path}; env HALITE_DB)") do |value|
           db_path = value
         end
         opts.on("-t TOKEN", "--token TOKEN",
-                "operator API token (env NEW_C2_API_TOKEN; generated when empty)") do |value|
+                "operator API token (env HALITE_API_TOKEN; generated when empty)") do |value|
           api_token = value
         end
         opts.on("-u NAME", "--user NAME",
-                "bootstrap operator username (default: #{base.admin_user}; env NEW_C2_USER)") do |value|
+                "bootstrap operator username (default: #{base.admin_user}; env HALITE_USER)") do |value|
           admin_user = value
         end
         opts.on("--password PASS",
-                "bootstrap operator password (generated when empty; env NEW_C2_PASSWORD)") do |value|
+                "bootstrap operator password (generated when empty; env HALITE_PASSWORD)") do |value|
           admin_password = value
         end
         opts.on("--task-limit N",
-                "max tasks handed out per check-in (default: #{base.checkin_task_limit}; env NEW_C2_TASK_LIMIT)") do |value|
+                "max tasks handed out per check-in (default: #{base.checkin_task_limit}; env HALITE_TASK_LIMIT)") do |value|
           checkin_task_limit = Config.parse_int(value, "--task-limit")
         end
         opts.on("--max-result N",
-                "max result bytes before truncation (default: #{base.max_result_bytes}; env NEW_C2_MAX_RESULT)") do |value|
+                "max result bytes before truncation (default: #{base.max_result_bytes}; env HALITE_MAX_RESULT)") do |value|
           max_result_bytes = Config.parse_int(value, "--max-result")
         end
         opts.on("--implant-dir DIR",
-                "implant source tree used by payload builds (default: #{base.implant_dir}; env NEW_C2_IMPLANT_DIR)") do |value|
+                "implant source tree used by payload builds (default: #{base.implant_dir}; env HALITE_IMPLANT_DIR)") do |value|
           implant_dir = value
         end
         opts.on("--build-dir DIR",
-                "directory where built payloads are stored (default: <db dir>/payloads; env NEW_C2_BUILD_DIR)") do |value|
+                "directory where built payloads are stored (default: <db dir>/payloads; env HALITE_BUILD_DIR)") do |value|
           build_dir = value
         end
         opts.on("--cc COMPILER",
-                "mingw compiler for payload builds, overrides the per-arch default (default: #{base.cc}; env NEW_C2_CC)") do |value|
+                "mingw compiler for payload builds, overrides the per-arch default (default: #{base.cc}; env HALITE_CC)") do |value|
           cc = value
         end
         opts.separator ""
@@ -181,7 +181,7 @@ module NewC2
           raise InfoExit.new(String.build { |io| opts.to_s(io) })
         end
         opts.on("-v", "--version", "show version and exit") do
-          raise InfoExit.new("new_c2 #{VERSION}")
+          raise InfoExit.new("Halite #{VERSION}")
         end
       end
       parser.parse(args)

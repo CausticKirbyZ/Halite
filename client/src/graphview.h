@@ -76,7 +76,7 @@ public:
     // in graphview.cpp and have no friend relationship.
     void nodeMoved();
 
-    // Counts for the headless smoke hook (NEWC2_GRAPH in main.cpp).
+    // Counts for the headless smoke hook (HALITE_GRAPH in main.cpp).
     int agentNodeCount() const { return m_agentNodes.size(); }
     int listenerNodeCount() const { return m_listenerNodes.size(); }
     int edgeCount() const { return m_edges.size(); }

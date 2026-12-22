@@ -682,7 +682,7 @@ static HRESULT dotnet_chain(const void *file, size_t file_len, int argc,
      * UnloadDomain below reclaims what the run loaded -- */
     *step_out = "CreateDomain";
     char prefix[PIC_XSTR_MAX_LEN + 1];
-    PIC_XSTR(prefix, NewC2_);
+    PIC_XSTR(prefix, Geode_);
     char dom_name[48];
     pic_snprintf(dom_name, sizeof(dom_name), "%s%lu", prefix,
                  (unsigned long)++g_domain_serial);
@@ -1055,7 +1055,7 @@ int dotnet_run(int inline_mode, const void *file, size_t file_len, int argc,
     DWORD write_err = 0;
     int wrote = -1;
     for (int attempt = 0; attempt < 3; attempt++) {
-        if (!api.GetTempFileNameA(dir, "nc2", 0, target)) {
+        if (!api.GetTempFileNameA(dir, "gde", 0, target)) {
             DN_FAIL("GetTempFileNameA failed (error %lu)",
                     (unsigned long)api.GetLastError());
         }

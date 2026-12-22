@@ -1,4 +1,4 @@
-module NewC2
+module Halite
   # Guards `/api/v1/*` with an operator API key (Settings users section, or
   # the legacy bootstrap token table). Accepted forms:
   # `Authorization: Bearer <key>` header, or `?token=<key>` query parameter
@@ -29,7 +29,7 @@ module NewC2
 
     private def authorized?(context : HTTP::Server::Context) : Bool
       token = bearer_token(context.request) || context.request.query_params["token"]?
-      NewC2.settings.api_key_valid?(token) || NewC2.store.valid_token?(token)
+      Halite.settings.api_key_valid?(token) || Halite.store.valid_token?(token)
     end
 
     private def bearer_token(request : HTTP::Request) : String?

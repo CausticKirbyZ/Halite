@@ -3,13 +3,13 @@ require "base64"
 require "./models"
 require "./builder" # Builder.payload_file: inject tasks read their blob from disk
 
-module NewC2
+module Halite
   # Binary wire protocol v1 codec, server side — mirrors implant/src/wire.h
   # and implant/src/wire.c. Implant <-> server only; the REST/WS API stays
   # JSON. One frame per HTTP body / DNS query stream:
   #
   #   header (9 bytes, little-endian):
-  #     magic  "NC2"      3 bytes
+  #     magic  "HLT"      3 bytes
   #     version = 1       1 byte
   #     kind               1 byte  (1 = check-in, 2 = response)
   #     body length       u32 LE
@@ -61,7 +61,7 @@ module NewC2
     # ---- relay nested sub-tags (pivot; shared by CI_RELAY / RS_RELAY) -------
 
     REL_ID    = 0x01_u8 # u64: relay slot id (parent-assigned)
-    REL_FRAME = 0x02_u8 # raw: one COMPLETE nested NC2 frame (the 9-byte
+    REL_FRAME = 0x02_u8 # raw: one COMPLETE nested Halite frame (the 9-byte
     # header included), so either side can run its
     # ordinary frame parser on it
 
@@ -178,7 +178,7 @@ module NewC2
     # Error otherwise.
     def self.parse_frame(buf : Slice(UInt8)) : {UInt8, Slice(UInt8)}
       raise Error.new("frame too short") if buf.bytesize < HEADER_LEN
-      if buf[0]? != 'N'.ord.to_u8 || buf[1]? != 'C'.ord.to_u8 || buf[2]? != '2'.ord.to_u8
+      if buf[0]? != 'H'.ord.to_u8 || buf[1]? != 'L'.ord.to_u8 || buf[2]? != 'T'.ord.to_u8
         raise Error.new("bad magic")
       end
       raise Error.new("bad wire version #{buf[3]}") unless buf[3]? == VERSION
@@ -192,7 +192,7 @@ module NewC2
     # Wraps a body in a 9-byte frame header (mirrors wire_frame).
     def self.frame(kind : UInt8, body : Slice(UInt8)) : Bytes
       io = IO::Memory.new
-      io << "NC2"
+      io << "HLT"
       io.write_byte VERSION
       io.write_byte kind
       io.write_bytes body.bytesize.to_u32, IO::ByteFormat::LittleEndian
@@ -338,7 +338,7 @@ module NewC2
     record UploadAck, task_id : Int64, status : UInt8, received : Int64
 
     # One CI_RELAY / RS_RELAY nested record: *rel_id* is the parent-assigned
-    # relay slot id, *frame* is a COMPLETE nested NC2 frame (9-byte header
+    # relay slot id, *frame* is a COMPLETE nested Halite frame (9-byte header
     # included) — the child implant's check-in (CI_RELAY) or the child's
     # response frame the parent must write back (RS_RELAY).
     record RelayRecord, rel_id : Int64, frame : Bytes
@@ -639,7 +639,7 @@ module NewC2
           # fails the task gracefully rather than the whole response
           # frame. argv rides the repeated TK_ARG list.
           if (bof_id = args["bof_id"]?.try &.as_i?)
-            if (bytes = NewC2.store.bof_bytes(bof_id.to_i64))
+            if (bytes = Halite.store.bof_bytes(bof_id.to_i64))
               w.put_tlv TK_DATA, bytes.to_slice
             end
           elsif (b64 = args["data_b64"]?.try &.as_s?)
@@ -680,7 +680,7 @@ module NewC2
             w.put_str TK_PATH, mode
           end
           if (dotnet_id = args["dotnet_id"]?.try &.as_i?)
-            if (bytes = NewC2.store.dotnet_bytes(dotnet_id.to_i64))
+            if (bytes = Halite.store.dotnet_bytes(dotnet_id.to_i64))
               w.put_tlv TK_DATA, bytes.to_slice
             end
           elsif (b64 = args["data_b64"]?.try &.as_s?)

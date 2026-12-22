@@ -37,7 +37,7 @@ listeners:
 
 # Webhooks (Discord-style event POSTs): upserted by name on every startup,
 # the file is authoritative. Omitted events = every event kind; omitted
-# template = the Discord-compatible default {"content": "<newc2> ..."}.
+# template = the Discord-compatible default {"content": "<halite> ..."}.
 # Valid events: agent_registered, agent_checkin, task_complete, task_failed,
 # listener_bind_error, user_login, user_login_failed.
 
@@ -45,5 +45,5 @@ listeners:
 # - name: discord-ops
 #   url: https://discord.com/api/webhooks/000000/xxxxxxxxxxxxxxxx
 #   events: agent_registered,task_complete
-#   # template: '{"content": "<newc2> {event}: {summary}"}'
+#   # template: '{"content": "<halite> {event}: {summary}"}'
 #   enabled: false 

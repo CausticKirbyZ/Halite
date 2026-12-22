@@ -2,8 +2,8 @@ require "json"
 require "yaml"
 require "./models"
 
-module NewC2
-  # Contents of the optional server config file (--config / NEW_C2_CONFIG),
+module Halite
+  # Contents of the optional server config file (--config / HALITE_CONFIG),
   # parsed from JSON or YAML. One struct carries both serializers, so the
   # same shape round-trips in either format. Unknown keys are captured per
   # format instead of failing (the "unmapped" behaviour of
@@ -11,7 +11,7 @@ module NewC2
   # here because including both stock Unmapped modules on one type collides).
   #
   # Load-time precedence (see Config.from_cli): built-in defaults < config
-  # file < NEW_C2_* environment variables < command-line flags.
+  # file < HALITE_* environment variables < command-line flags.
   struct ServerConfigFile
     include JSON::Serializable
     include YAML::Serializable
@@ -247,19 +247,19 @@ module NewC2
       webhooks.each do |hook|
         name = hook.name.strip
         label = "config webhook #{name.inspect}"
-        if (err = NewC2.validate_webhook_name(hook.name))
+        if (err = Halite.validate_webhook_name(hook.name))
           raise ArgumentError.new("config webhooks: #{err}")
         end
         unless seen_webhooks.add?(name)
           raise ArgumentError.new("#{label}: duplicate webhook name")
         end
-        if (err = NewC2.validate_webhook_url(hook.url))
+        if (err = Halite.validate_webhook_url(hook.url))
           raise ArgumentError.new("#{label}: #{err}")
         end
-        if (err = NewC2.validate_webhook_events(hook.events))
+        if (err = Halite.validate_webhook_events(hook.events))
           raise ArgumentError.new("#{label}: #{err}")
         end
-        if (err = NewC2.validate_webhook_template(hook.template))
+        if (err = Halite.validate_webhook_template(hook.template))
           raise ArgumentError.new("#{label}: #{err}")
         end
       end

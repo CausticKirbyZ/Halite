@@ -5,7 +5,7 @@ require "uri"
 require "./db"
 require "./models"
 
-module NewC2
+module Halite
   # One event headed for webhook delivery. *kind* is one of WEBHOOK_EVENT_
   # KINDS; *agent_id*/*subject* are context for the {agent}/{name}
   # placeholders and the webhook_failed audit row (subject is the display
@@ -41,11 +41,11 @@ module NewC2
   class WebhookDispatcher
     QUEUE_CAPACITY  = 256
     WEBHOOK_TIMEOUT = 5.seconds
-    USER_AGENT      = "newc2-webhooks/1.0"
+    USER_AGENT      = "halite-webhooks/1.0"
 
     # Default body template (Discord-compatible): rendered through the same
     # placeholder machinery as custom templates.
-    DEFAULT_TEMPLATE = JSON.parse(%({"content": "<newc2> {event}: {summary}"}))
+    DEFAULT_TEMPLATE = JSON.parse(%({"content": "<halite> {event}: {summary}"}))
 
     # A {placeholder} inside template strings. {detail} additionally
     # inserts as a raw JSON value when it is the whole string (see
@@ -118,7 +118,7 @@ module NewC2
     def deliver_sample(webhook : Webhook) : NamedTuple(status: Int32?, error: String?)
       event = WebhookEvent.new(
         kind: "test",
-        subject: "newc2",
+        subject: "Halite",
         detail: JSON::Any.new({"test" => JSON::Any.new(true)}),
       )
       attempt(webhook.url, render_body(webhook, event, placeholder_values(event)))
@@ -234,7 +234,7 @@ module NewC2
       when "user_login_failed"
         "failed login for #{text.call("username")} from #{text.call("ip")}"
       when "test"
-        "sample delivery from newc2"
+        "sample delivery from Halite"
       else
         event.kind
       end

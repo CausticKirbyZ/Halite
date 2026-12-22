@@ -2629,7 +2629,7 @@ static void do_screenshot(const wire_task *task, size_t count, task_result *out)
         char temp_dir[MAX_PATH] = "";
         if (api.GetTempPathA(sizeof(temp_dir), temp_dir)) {
             char tmp[MAX_PATH];
-            if (api.GetTempFileNameA(temp_dir, "nc2", 0, tmp)) {
+            if (api.GetTempFileNameA(temp_dir, "gde", 0, tmp)) {
                 wchar_t tmp_w[MAX_PATH];
                 api.MultiByteToWideChar(CP_UTF8, 0, tmp, -1, tmp_w, MAX_PATH);
                 /* PNG ignores encoder params; JPEG takes the quality one. */
@@ -3046,7 +3046,7 @@ static int task_execute_impl(const wire_task *task, size_t count,
 /* Logging shim: entry/exit detail for debug builds, then the real work. */
 int task_execute(const wire_task *task, size_t count, task_result *out)
 {
-#ifdef NEWC2_DEBUG
+#ifdef HALITE_DEBUG
     {
         const char *name = wire_task_type_name(task->type);
         debug_log("tasks: executing task %llu '%s'",
@@ -3054,7 +3054,7 @@ int task_execute(const wire_task *task, size_t count, task_result *out)
     }
 #endif
     int rv = task_execute_impl(task, count, out);
-#ifdef NEWC2_DEBUG
+#ifdef HALITE_DEBUG
     {
         const char *name = wire_task_type_name(task->type);
         debug_log("tasks: task %llu '%s' finished (rv=%d status=%d exit=%d%s%s)",

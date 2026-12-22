@@ -1,6 +1,6 @@
 require "./server"
 
-module NewC2
+module Halite
   def self.run(args = ARGV)
     config =
       begin
@@ -9,16 +9,16 @@ module NewC2
         puts ex.text
         exit 0
       rescue ex : OptionParser::Exception
-        STDERR.puts "new_c2: #{ex.message}"
-        STDERR.puts "run 'new_c2 --help' for usage"
+        STDERR.puts "Halite: #{ex.message}"
+        STDERR.puts "run 'Halite --help' for usage"
         exit 2
       rescue ex : ArgumentError
-        STDERR.puts "new_c2: #{ex.message}"
+        STDERR.puts "Halite: #{ex.message}"
         exit 2
       end
 
     setup(config)
-    Log.info { "new_c2 #{VERSION} listening on #{config.bind}:#{config.port}" }
+    Log.info { "Halite #{VERSION} listening on #{config.bind}:#{config.port}" }
     Log.info { "database: #{config.db_path}" }
     Log.info { "config file: #{config.config_path}" } if config.config_path
     Log.info { "operator login: #{config.admin_user} (API token: #{config.api_token})" }
@@ -26,4 +26,4 @@ module NewC2
   end
 end
 
-NewC2.run
+Halite.run

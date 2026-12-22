@@ -2,7 +2,7 @@ require "spec"
 require "http/client"
 require "../src/server"
 
-module NewC2
+module Halite
   TEST_PORT = 39_321
   # Ports the specs hand to listeners (dedicated sockets next to the main
   # one). Kept clear of TEST_PORT so a leaked socket can't collide.
@@ -61,13 +61,13 @@ module NewC2
     return repo_implant if real
 
     @@stub_implant = true
-    implant_dir = temp_dir("new_c2_implant")
+    implant_dir = temp_dir("halite_implant")
     # Stub Makefile: fabricates the artifact, recording the compiler it was
     # given so specs can assert the arch -> compiler wiring. Mirrors the real
     # tree's two targets: the default (exe) and `pic` (the bin blob).
     makefile = String.build do |io|
-      io << "OUT ?= newc2.exe\n"
-      io << "PIC_OUT ?= newc2.bin\n"
+      io << "OUT ?= geode.exe\n"
+      io << "PIC_OUT ?= geode.bin\n"
       io << "$(OUT):\n"
       io << "\tmkdir -p $(dir $(OUT))\n"
       io << "\tprintf '%s' \"$(CC)\" > $(OUT)\n"
@@ -86,13 +86,13 @@ module NewC2
     config = Config.new(
       bind: "127.0.0.1",
       port: TEST_PORT,
-      db_path: File.tempname("new_c2_spec"),
+      db_path: File.tempname("halite_spec"),
       api_token: TEST_TOKEN,
       admin_user: TEST_ADMIN_USER,
       admin_password: TEST_ADMIN_PASSWORD,
       checkin_task_limit: 4,
       implant_dir: implant_tree_for_specs,
-      build_dir: temp_dir("new_c2_builds"),
+      build_dir: temp_dir("halite_builds"),
     )
     setup(config)
     spawn do
@@ -111,4 +111,4 @@ module NewC2
   end
 end
 
-NewC2.test_boot
+Halite.test_boot

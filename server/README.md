@@ -1,4 +1,4 @@
-# new_c2 server
+# Halite server
 
 Crystal + [Kemal](https://kemalcr.com) + SQLite3. Owns the agent registry,
 task queue, result store, audit log, and the WebSocket event hub that the
@@ -10,8 +10,8 @@ The wire contract lives in [`../docs/protocol.md`](../docs/protocol.md).
 
 ```sh
 shards install
-crystal build src/new_c2.cr -o bin/new_c2
-./bin/new_c2 --help
+crystal build src/halite.cr -o bin/halite
+./bin/halite --help
 ```
 
 Every setting can be given as a CLI flag, an environment variable, an entry
@@ -21,18 +21,18 @@ file wins over defaults:
 
 | flag | env var | config file key | default | meaning |
 |---|---|---|---|---|
-| `-c, --config PATH` | `NEW_C2_CONFIG` | — | *(none)* | config file to load (JSON or YAML); see below |
-| `-b, --bind HOST` | `NEW_C2_BIND` | `bind` | `127.0.0.1` | listen address |
-| `-p, --port PORT` | `NEW_C2_PORT` | `port` | `3000` | listen port (1-65535) |
-| `-d, --db PATH` | `NEW_C2_DB` | `db_path` | `new_c2.db` | SQLite file path |
-| `-t, --token TOKEN` | `NEW_C2_API_TOKEN` | `api_token` | generated | API key of the bootstrap operator account; if empty, one is generated and logged to stdout |
-| `-u, --user NAME` | `NEW_C2_USER` | — | `admin` | bootstrap operator username |
-| `--password PASS` | `NEW_C2_PASSWORD` | — | generated | bootstrap operator password; empty generates one (logged) |
-| `--task-limit N` | `NEW_C2_TASK_LIMIT` | `checkin_task_limit` | `16` | max tasks handed out per check-in |
-| `--max-result N` | `NEW_C2_MAX_RESULT` | `max_result_bytes` | `1048576` | max result bytes before truncation |
-| `--implant-dir DIR` | `NEW_C2_IMPLANT_DIR` | `implant_dir` | *(empty)* | implant source tree for payload builds; empty disables the feature |
-| `--build-dir DIR` | `NEW_C2_BUILD_DIR` | `build_dir` | `<db dir>/payloads` | where built payload artifacts are stored |
-| `--cc COMPILER` | `NEW_C2_CC` | `cc` | *(per-arch)* | overrides the mingw compiler (`x86_64-w64-mingw32-gcc` / `i686-w64-mingw32-gcc`) |
+| `-c, --config PATH` | `HALITE_CONFIG` | — | *(none)* | config file to load (JSON or YAML); see below |
+| `-b, --bind HOST` | `HALITE_BIND` | `bind` | `127.0.0.1` | listen address |
+| `-p, --port PORT` | `HALITE_PORT` | `port` | `3000` | listen port (1-65535) |
+| `-d, --db PATH` | `HALITE_DB` | `db_path` | `halite.db` | SQLite file path |
+| `-t, --token TOKEN` | `HALITE_API_TOKEN` | `api_token` | generated | API key of the bootstrap operator account; if empty, one is generated and logged to stdout |
+| `-u, --user NAME` | `HALITE_USER` | — | `admin` | bootstrap operator username |
+| `--password PASS` | `HALITE_PASSWORD` | — | generated | bootstrap operator password; empty generates one (logged) |
+| `--task-limit N` | `HALITE_TASK_LIMIT` | `checkin_task_limit` | `16` | max tasks handed out per check-in |
+| `--max-result N` | `HALITE_MAX_RESULT` | `max_result_bytes` | `1048576` | max result bytes before truncation |
+| `--implant-dir DIR` | `HALITE_IMPLANT_DIR` | `implant_dir` | *(empty)* | implant source tree for payload builds; empty disables the feature |
+| `--build-dir DIR` | `HALITE_BUILD_DIR` | `build_dir` | `<db dir>/payloads` | where built payload artifacts are stored |
+| `--cc COMPILER` | `HALITE_CC` | `cc` | *(per-arch)* | overrides the mingw compiler (`x86_64-w64-mingw32-gcc` / `i686-w64-mingw32-gcc`) |
 
 `-h/--help` prints usage, `-v/--version` prints the version, and
 `--example-config [json|yaml]` prints a ready-to-edit example file (all exit
@@ -43,7 +43,7 @@ The database schema is created/migrated automatically on startup.
 
 ### Config file
 
-`--config PATH` (or `NEW_C2_CONFIG`) loads a JSON or YAML file — the
+`--config PATH` (or `HALITE_CONFIG`) loads a JSON or YAML file — the
 extension picks the format, anything else is tried as JSON first, then YAML.
 Unknown keys are preserved, not rejected, so a file survives upgrades. On
 top of the scalar keys above it carries three sections that are applied to
@@ -83,12 +83,12 @@ reported on the event hub instead of aborting startup. Full rules in
 
 ## Payload builds
 
-With `NEW_C2_IMPLANT_DIR` pointed at the implant tree (e.g. `../implant`) and
+With `HALITE_IMPLANT_DIR` pointed at the implant tree (e.g. `../implant`) and
 mingw-w64 on the server's `PATH`, `POST /api/v1/listeners/:id/payloads`
-compiles the implant with the agent config baked in (`-DNEWC2_HOST=…` etc.,
+compiles the implant with the agent config baked in (`-DHALITE_HOST=…` etc.,
 sourced from the listener). An optional `kill_date` (ISO `YYYY-MM-DD`) is
 converted to UTC-midnight epoch seconds and baked in as
-`-DNEWC2_KILL_EPOCH=…`: the implant exits cleanly once the wall clock
+`-DHALITE_KILL_EPOCH=…`: the implant exits cleanly once the wall clock
 reaches it. Builds run asynchronously, one at a time, and report back on the
 WebSocket hub as `payload_ready` / `payload_failed`; artifacts are served
 from `GET /api/v1/payloads/:id/download`. See
@@ -134,13 +134,13 @@ chunked uploads through a parent).
 ## Layout
 
 ```
-src/new_c2.cr       entry point
+src/halite.cr       entry point
 src/config.cr       runtime configuration (CLI flags + env vars)
 src/server.cr       Kemal wiring (routes, WS hub, CORS)
 src/db.cr           SQLite store: schema, migrations, queries
 src/settings.cr     settings store: users section (username/bcrypt hash/API key)
-src/routes.cr       REST + implant endpoints (check-in path: binary NC2 frames)
-src/wire.cr         NC2 binary codec + TLV↔JSON mappers (implant ↔ server only)
+src/routes.cr       REST + implant endpoints (check-in path: binary Halite frames)
+src/wire.cr         Halite binary codec + TLV↔JSON mappers (implant ↔ server only)
 src/dns.cr          DNS transport: chunked TXT-query check-in/response exchange
 src/models.cr       JSON (de)serialization for Agent/Task/Result/Event/Payload/Listener/Webhook
 src/listener_manager.cr  per-listener raw sockets (bind errors, enable/disable, stop)

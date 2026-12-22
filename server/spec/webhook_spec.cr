@@ -74,17 +74,17 @@ class WebhookStub
 end
 
 def wh_client
-  HTTP::Client.new("127.0.0.1", port: NewC2::TEST_PORT, tls: false)
+  HTTP::Client.new("127.0.0.1", port: Halite::TEST_PORT, tls: false)
 end
 
 def wh_headers
-  HTTP::Headers{"Authorization" => "Bearer #{NewC2::TEST_TOKEN}", "Content-Type" => "application/json"}
+  HTTP::Headers{"Authorization" => "Bearer #{Halite::TEST_TOKEN}", "Content-Type" => "application/json"}
 end
 
 # Logs in through the public route (fires the user_login webhook hook).
 def trigger_login(client : HTTP::Client)
   client.post("/api/v1/auth/login", wh_headers,
-    %({"username":"#{NewC2::TEST_ADMIN_USER}","password":"#{NewC2::TEST_ADMIN_PASSWORD}"}))
+    %({"username":"#{Halite::TEST_ADMIN_USER}","password":"#{Halite::TEST_ADMIN_PASSWORD}"}))
 end
 
 # Polls GET /api/v1/events until a webhook_failed row for *webhook_name*
@@ -366,8 +366,8 @@ describe "webhook delivery" do
       ids << JSON.parse(response.body)["webhook"]["id"].as_i64
 
       # A first check-in with a fresh payload registers the agent.
-      payload = NewC2.store.create_payload("exe", "x64", "127.0.0.1",
-        NewC2::TEST_PORT, 30, 20, "hook-reg")
+      payload = Halite.store.create_payload("exe", "x64", "127.0.0.1",
+        Halite::TEST_PORT, 30, 20, "hook-reg")
       os_info = JSON.parse(%({"hostname": "HOOK-REG-PC", "username": "op", "os": "Windows 10"}))
       response = client.post("/api/v1/implant/checkin", implant_headers("reg"),
         implant_checkin_body(payload_id: payload.id, os_info: os_info))
@@ -376,7 +376,7 @@ describe "webhook delivery" do
       requests = stub.wait_for(1)
       body = JSON.parse(requests[0].body)
       content = body["content"].as_s
-      content.should start_with "<newc2> agent_registered:"
+      content.should start_with "<halite> agent_registered:"
       content.should contain "HOOK-REG-PC"
     ensure
       ids.each { |id| client.delete("/api/v1/settings/webhooks/#{id}", headers) }
@@ -406,7 +406,7 @@ describe "webhook delivery" do
       response.status_code.should eq 201
       ids << JSON.parse(response.body)["webhook"]["id"].as_i64
 
-      agent = NewC2.provision_agent("hook-task-agent")
+      agent = Halite.provision_agent("hook-task-agent")
       key = agent.key
 
       # A completed task.
@@ -481,7 +481,7 @@ describe "webhook delivery" do
       response.status_code.should eq 201
       ids << JSON.parse(response.body)["webhook"]["id"].as_i64
 
-      agent = NewC2.provision_agent("hook-filter-agent")
+      agent = Halite.provision_agent("hook-filter-agent")
       key = agent.key
       # A plain check-in (no results): fires agent_checkin only.
       response = client.post("/api/v1/implant/checkin", implant_headers(key),

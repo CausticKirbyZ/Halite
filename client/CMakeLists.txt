@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.19)
-project(new_c2_client LANGUAGES CXX)
+project(halite_client LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -7,7 +7,7 @@ set(CMAKE_AUTOMOC ON)
 
 find_package(Qt6 REQUIRED COMPONENTS Widgets Network WebSockets)
 
-qt_add_executable(new_c2_client
+qt_add_executable(halite_client
     src/main.cpp
     src/apiclient.cpp
     src/apiclient.h
@@ -36,21 +36,21 @@ qt_add_executable(new_c2_client
     src/theme.h
 )
 
-qt_add_resources(new_c2_client icons
+qt_add_resources(halite_client icons
     PREFIX "/"
-    FILES assets/new_c2_client.svg
+    FILES assets/halite_client.svg
           assets/beacon_computer.svg
           assets/beacon_computer_privileged.svg
 )
 
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     include(GNUInstallDirs)
-    install(TARGETS new_c2_client RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
-    install(FILES assets/new_c2_client.desktop DESTINATION ${CMAKE_INSTALL_DATADIR}/applications)
-    install(FILES assets/new_c2_client.svg DESTINATION ${CMAKE_INSTALL_DATADIR}/icons/hicolor/scalable/apps)
+    install(TARGETS halite_client RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
+    install(FILES assets/halite_client.desktop DESTINATION ${CMAKE_INSTALL_DATADIR}/applications)
+    install(FILES assets/halite_client.svg DESTINATION ${CMAKE_INSTALL_DATADIR}/icons/hicolor/scalable/apps)
 endif()
 
-target_link_libraries(new_c2_client PRIVATE
+target_link_libraries(halite_client PRIVATE
     Qt6::Widgets
     Qt6::Network
     Qt6::WebSockets

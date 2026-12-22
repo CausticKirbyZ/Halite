@@ -1,4 +1,4 @@
-module NewC2
+module Halite
   # DNS beacon transport, server side (docs/protocol.md "Transports").
   #
   # A DNS check-in is one *exchange* of chunked TXT queries against the
@@ -102,7 +102,7 @@ module NewC2
   # too — the counters are protocol, not debug output.
   private def self.broadcast_dns_progress(agent_id : String, direction : String,
                                           done : Int64, total : Int64) : Nil
-    NewC2.hub.broadcast do |b|
+    Halite.hub.broadcast do |b|
       b.object do
         b.field "type", "dns_progress"
         b.field "agent_id", agent_id

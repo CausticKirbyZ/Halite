@@ -252,12 +252,12 @@ int pic_tolower(int c)
 /* mingw's <ctype.h> declares tolower with _CRTIMP (dllimport), so calls
  * compile to the import spelling even in plain C. Neither Windows build
  * links an import library (-nostdlib), so define it here; the native test
- * rig (no NEWC2_NO_CRT) keeps libc's. The object-level spelling is
+ * rig (no HALITE_NO_CRT) keeps libc's. The object-level spelling is
  * arch-specific: x86-64 wants __imp_tolower; on i386 the dllimport
  * machinery calls __imp__tolower directly (and i386 prepends an
  * underscore to every C symbol, so a plain __imp_tolower definition
  * would land at ___imp_tolower and not match). */
-#ifdef NEWC2_NO_CRT
+#ifdef HALITE_NO_CRT
 int tolower(int c) { return pic_tolower(c); }
 /* The __imp_ spellings are IAT SLOTS, not call targets: dllimport code
  * loads the pointer from them ("mov __imp_tolower(%rip),%rdi; call *%rdi"),

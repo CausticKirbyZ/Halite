@@ -28,8 +28,8 @@ clean:
 	$(MAKE) -C client clean
 	$(MAKE) -C implant clean
 	if [ -d ./payloads ]; then rm -rf ./payloads; fi 
-	if [ -f new_c2.exe ]; then rm new_c2.exe; fi 
-	if [ -f newc2.exe ]; then rm newc2.exe; fi 
-	if [ -f new_c2.db ]; then rm new_c2.db; fi 
-	if [ -f new_c2.db-wal ]; then rm new_c2.db-wal; fi 
-	if [ -f new_c2.db-shm ]; then rm new_c2.db-shm; fi 
+	if [ -f halite.exe ]; then rm halite.exe; fi 
+	if [ -f geode.exe ]; then rm geode.exe; fi 
+	if [ -f halite.db ]; then rm halite.db; fi 
+	if [ -f halite.db-wal ]; then rm halite.db-wal; fi 
+	if [ -f halite.db-shm ]; then rm halite.db-shm; fi 
