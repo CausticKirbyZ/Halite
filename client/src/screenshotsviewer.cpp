@@ -1,11 +1,14 @@
 #include "screenshotsviewer.h"
+#include "savefilehelper.h"
 
 #include <QByteArray>
+#include <QBuffer>
 #include <QDialog>
 #include <QFileDialog>
 #include <QGridLayout>
 #include <QHBoxLayout>
 #include <QLabel>
+#include <QMessageBox>
 #include <QPushButton>
 #include <QResizeEvent>
 #include <QScrollArea>
@@ -31,6 +34,15 @@ QString shortTimestamp(const QString &rfc3339)
     QString out = rfc3339.left(16);
     out.replace(QLatin1Char('T'), QLatin1Char(' '));
     return out;
+}
+
+// The implant handle for labels and empty states: the display name when
+// it has one, otherwise the id — an unnamed implant still needs a
+// recognizable handle, never the "no agent selected" label. Kept
+// identical to the Downloads viewer's copy until Phase 2 shares one.
+QString agentNameOrId(const QString &agentId, const QString &displayName)
+{
+    return displayName.isEmpty() ? agentId : displayName;
 }
 
 } // namespace
@@ -74,23 +86,26 @@ ScreenshotsViewer::ScreenshotsViewer(QWidget *parent) : QWidget(parent)
 void ScreenshotsViewer::setAgent(const QString &agentId,
                                  const QString &displayName)
 {
-    if (agentId != m_agentId) {
+    const bool switched = agentId != m_agentId;
+    if (switched) {
         m_agentId = agentId;
         // Swap in the cached gallery (empty when the implant has no
         // captures yet); the freshness refetch replaces it when it lands.
         m_shots = m_galleries.value(agentId);
-        rebuild();
     }
+    // Assign the name BEFORE any rebuild: the empty state names the
+    // implant, so rebuilding first would leak the previous agent's name
+    // into the new one's hint.
     m_agentName = displayName;
-    m_agentLabel->setText(
-        displayName.isEmpty()
-            ? (agentId.isEmpty() ? QStringLiteral("no agent selected")
-                                 : agentId)
-            : displayName);
+    m_agentLabel->setText(agentId.isEmpty()
+                              ? QStringLiteral("no agent selected")
+                              : agentNameOrId(agentId, displayName));
     m_refreshButton->setEnabled(!agentId.isEmpty());
-    // The empty-state label names the agent: refresh it when the gallery
-    // is empty (a populated grid ignores the name).
-    if (m_shots.isEmpty()) {
+    // Rebuild when the selected implant changed (the grid itself, or its
+    // empty state), and while the empty state is showing because its text
+    // names the implant — that also covers a display name arriving for
+    // the implant already on screen. A populated grid ignores the name.
+    if (switched || m_shots.isEmpty()) {
         rebuild();
     }
 }
@@ -177,12 +192,14 @@ void ScreenshotsViewer::rebuild()
     m_columns = columns;
 
     if (m_shots.isEmpty()) {
+        // No-selection keys off the id alone: an implant without a display
+        // name still gets its id in the hint, never "no agent selected".
         auto *empty = new QLabel(
-            m_agentName.isEmpty()
+            m_agentId.isEmpty()
                 ? QStringLiteral("no agent selected")
                 : QStringLiteral("no screenshots for %1 yet — "
                                  "run the screenshot task on it")
-                      .arg(m_agentName));
+                      .arg(agentNameOrId(m_agentId, m_agentName)));
         empty->setAlignment(Qt::AlignCenter);
         empty->setObjectName(QStringLiteral("screenshotsEmptyLabel"));
         auto *layout = new QVBoxLayout(m_canvas);
@@ -273,8 +290,25 @@ void ScreenshotsViewer::openFullSize(int index)
             QStringLiteral("screenshot-%1.%2")
                 .arg(shot.taskId)
                 .arg(ext));
-        if (!path.isEmpty()) {
-            shot.image.save(path);
+        if (path.isEmpty()) {
+            return;
+        }
+        // Encode first, then write through the same checked QSaveFile
+        // helper the raw downloads use: a failed save must never pass as
+        // success, and the atomic rename keeps the target file intact.
+        QByteArray bytes;
+        QBuffer buffer{&bytes};
+        buffer.open(QIODevice::WriteOnly);
+        if (!shot.image.save(&buffer, shot.jpeg ? "JPG" : "PNG")) {
+            QMessageBox::warning(dialog, QStringLiteral("Save screenshot"),
+                                 QStringLiteral("could not encode screenshot "
+                                                "for task %1")
+                                     .arg(shot.taskId));
+            return;
+        }
+        QString error;
+        if (!saveBytesToFile(path, bytes, &error)) {
+            QMessageBox::warning(dialog, QStringLiteral("Save screenshot"), error);
         }
     });
     connect(closeButton, &QPushButton::clicked, dialog, &QDialog::accept);

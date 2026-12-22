@@ -1,8 +1,8 @@
 #include "apiclient.h"
+#include "savefilehelper.h"
 
 #include <QNetworkReply>
 #include <QNetworkRequest>
-#include <QSaveFile>
 #include <QUrl>
 
 ApiClient::ApiClient(QObject *parent)
@@ -136,11 +136,11 @@ void ApiClient::deleteAgent(const QString &agentId)
 {
     QNetworkReply *reply =
         send(QStringLiteral("DELETE"), QStringLiteral("/api/v1/agents/%1").arg(agentId));
-    handle(reply, [this, agentId](int status, const QJsonDocument &, const QByteArray &) {
+    handle(reply, [this, agentId](int status, const QJsonDocument &doc, const QByteArray &) {
         if (status / 100 == 2) {
             emit agentDeleted(agentId);
         } else {
-            emit apiError(QStringLiteral("HTTP %1").arg(status));
+            emit apiError(describeFailure(status, doc));
         }
     });
 }
@@ -270,11 +270,11 @@ void ApiClient::deleteLoop(qint64 loopId)
 {
     QNetworkReply *reply =
         send(QStringLiteral("DELETE"), QStringLiteral("/api/v1/loops/%1").arg(loopId));
-    handle(reply, [this, loopId](int status, const QJsonDocument &, const QByteArray &) {
+    handle(reply, [this, loopId](int status, const QJsonDocument &doc, const QByteArray &) {
         if (status / 100 == 2) {
             emit loopDeleted(loopId);
         } else {
-            emit apiError(QStringLiteral("HTTP %1").arg(status));
+            emit apiError(describeFailure(status, doc));
         }
     });
 }
@@ -340,11 +340,11 @@ void ApiClient::deleteListener(const QString &listenerId)
 {
     QNetworkReply *reply =
         send(QStringLiteral("DELETE"), QStringLiteral("/api/v1/listeners/%1").arg(listenerId));
-    handle(reply, [this, listenerId](int status, const QJsonDocument &, const QByteArray &) {
+    handle(reply, [this, listenerId](int status, const QJsonDocument &doc, const QByteArray &) {
         if (status / 100 == 2) {
             emit listenerDeleted(listenerId);
         } else {
-            emit apiError(QStringLiteral("HTTP %1").arg(status));
+            emit apiError(describeFailure(status, doc));
         }
     });
 }
@@ -398,11 +398,11 @@ void ApiClient::deletePayload(qint64 payloadId)
 {
     QNetworkReply *reply =
         send(QStringLiteral("DELETE"), QStringLiteral("/api/v1/payloads/%1").arg(payloadId));
-    handle(reply, [this, payloadId](int status, const QJsonDocument &, const QByteArray &) {
+    handle(reply, [this, payloadId](int status, const QJsonDocument &doc, const QByteArray &) {
         if (status / 100 == 2) {
             emit payloadDeleted(payloadId);
         } else {
-            emit apiError(QStringLiteral("HTTP %1").arg(status));
+            emit apiError(describeFailure(status, doc));
         }
     });
 }
@@ -418,10 +418,12 @@ void ApiClient::downloadPayload(qint64 payloadId, const QString &savePath)
             emit apiError(describeFailure(status, doc));
             return;
         }
-        QSaveFile file{savePath};
-        if (!file.open(QIODevice::WriteOnly) || file.write(raw) != raw.size() ||
-            !file.commit()) {
-            emit apiError(QStringLiteral("could not write %1").arg(savePath));
+        // One checked write for every raw artifact (savefilehelper.h):
+        // the helper names the failing step, so a partial file never
+        // rides a success signal.
+        QString error;
+        if (!saveBytesToFile(savePath, raw, &error)) {
+            emit apiError(error);
             return;
         }
         emit payloadDownloaded(savePath);
@@ -439,10 +441,10 @@ void ApiClient::downloadFile(qint64 downloadId, const QString &savePath)
             emit apiError(describeFailure(status, doc));
             return;
         }
-        QSaveFile file{savePath};
-        if (!file.open(QIODevice::WriteOnly) || file.write(raw) != raw.size() ||
-            !file.commit()) {
-            emit apiError(QStringLiteral("could not write %1").arg(savePath));
+        // Same checked write as downloadPayload() — see savefilehelper.h.
+        QString error;
+        if (!saveBytesToFile(savePath, raw, &error)) {
+            emit apiError(error);
             return;
         }
         emit fileSaved(savePath);
@@ -481,11 +483,11 @@ void ApiClient::deleteBof(qint64 bofId)
 {
     QNetworkReply *reply =
         send(QStringLiteral("DELETE"), QStringLiteral("/api/v1/bofs/%1").arg(bofId));
-    handle(reply, [this, bofId](int status, const QJsonDocument &, const QByteArray &) {
+    handle(reply, [this, bofId](int status, const QJsonDocument &doc, const QByteArray &) {
         if (status / 100 == 2) {
             emit bofDeleted(bofId);
         } else {
-            emit apiError(QStringLiteral("HTTP %1").arg(status));
+            emit apiError(describeFailure(status, doc));
         }
     });
 }
@@ -524,11 +526,11 @@ void ApiClient::deleteDotnet(qint64 dotnetId)
 {
     QNetworkReply *reply =
         send(QStringLiteral("DELETE"), QStringLiteral("/api/v1/dotnets/%1").arg(dotnetId));
-    handle(reply, [this, dotnetId](int status, const QJsonDocument &, const QByteArray &) {
+    handle(reply, [this, dotnetId](int status, const QJsonDocument &doc, const QByteArray &) {
         if (status / 100 == 2) {
             emit dotnetDeleted(dotnetId);
         } else {
-            emit apiError(QStringLiteral("HTTP %1").arg(status));
+            emit apiError(describeFailure(status, doc));
         }
     });
 }

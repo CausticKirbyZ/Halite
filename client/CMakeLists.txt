@@ -36,6 +36,8 @@ qt_add_executable(halite_client
     src/windowframe.cpp
     src/theme.cpp
     src/theme.h
+    src/savefilehelper.cpp
+    src/savefilehelper.h
 )
 
 qt_add_resources(halite_client icons

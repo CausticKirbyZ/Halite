@@ -43,6 +43,15 @@ QString humanSize(qint64 bytes)
         .arg(QLatin1String(units[unit]));
 }
 
+// The implant handle for labels and empty states: the display name when
+// it has one, otherwise the id — an unnamed implant still needs a
+// recognizable handle, never the "no agent selected" label. Kept
+// identical to the Screenshots viewer's copy until Phase 2 shares one.
+QString agentNameOrId(const QString &agentId, const QString &displayName)
+{
+    return displayName.isEmpty() ? agentId : displayName;
+}
+
 } // namespace
 
 DownloadsViewer::DownloadsViewer(QWidget *parent) : QWidget(parent)
@@ -103,20 +112,27 @@ DownloadsViewer::DownloadsViewer(QWidget *parent) : QWidget(parent)
 void DownloadsViewer::setAgent(const QString &agentId,
                                const QString &displayName)
 {
-    if (agentId != m_agentId) {
+    const bool switched = agentId != m_agentId;
+    if (switched) {
         m_agentId = agentId;
         // Swap in the cached list (empty when the implant has no
         // downloads yet); the freshness refetch replaces it when it lands.
         m_entries = m_caches.value(agentId);
+    }
+    // Assign the name BEFORE any rebuild: the empty-state hint names the
+    // implant, so rebuilding first would leak the previous agent's name
+    // into the new one's hint.
+    m_agentName = displayName;
+    m_agentLabel->setText(agentId.isEmpty()
+                              ? QStringLiteral("no agent selected")
+                              : agentNameOrId(agentId, displayName));
+    m_refreshButton->setEnabled(!agentId.isEmpty());
+    // Rebuild when the selected implant changed, and while the hint is
+    // showing because it names the implant — that also covers a display
+    // name arriving for the implant already on screen.
+    if (switched || m_entries.isEmpty()) {
         rebuild();
     }
-    m_agentName = displayName;
-    m_agentLabel->setText(
-        displayName.isEmpty()
-            ? (agentId.isEmpty() ? QStringLiteral("no agent selected")
-                                 : agentId)
-            : displayName);
-    m_refreshButton->setEnabled(!agentId.isEmpty());
 }
 
 void DownloadsViewer::dropAgent(const QString &agentId)
@@ -179,13 +195,14 @@ void DownloadsViewer::rebuild()
     if (m_entries.isEmpty()) {
         // Empty-state hint as a single spanning row (the table keeps its
         // frame; the hint names the implant when one is selected).
-        const QString who = m_agentName.isEmpty() ? m_agentId : m_agentName;
+        // No-selection keys off the id alone: an implant without a display
+        // name still gets its id in the hint, never "no agent selected".
         auto *hint = new QTableWidgetItem(
             m_agentId.isEmpty()
                 ? QStringLiteral("no agent selected")
                 : QStringLiteral("no downloads for %1 yet — run the download "
                                  "task on it")
-                      .arg(who));
+                      .arg(agentNameOrId(m_agentId, m_agentName)));
         hint->setFlags(Qt::ItemIsEnabled); // not selectable, not editable
         hint->setTextAlignment(Qt::AlignCenter);
         m_table->setRowCount(1);
