@@ -532,3 +532,30 @@ void ApiClient::deleteDotnet(qint64 dotnetId)
         }
     });
 }
+
+void ApiClient::fetchHosting()
+{
+    QNetworkReply *reply =
+        send(QStringLiteral("GET"), QStringLiteral("/api/v1/settings/hosting"));
+    handle(reply, [this](int status, const QJsonDocument &doc, const QByteArray &) {
+        if (status / 100 == 2 && doc.isObject()) {
+            emit hostingReceived(doc.object().value(QStringLiteral("hosting")).toObject());
+        } else {
+            emit apiError(describeFailure(status, doc));
+        }
+    });
+}
+
+void ApiClient::updateHosting(const QJsonObject &fields)
+{
+    QJsonDocument doc{fields};
+    QNetworkReply *reply =
+        send(QStringLiteral("PATCH"), QStringLiteral("/api/v1/settings/hosting"), doc);
+    handle(reply, [this](int status, const QJsonDocument &doc, const QByteArray &) {
+        if (status / 100 == 2 && doc.isObject()) {
+            emit hostingReceived(doc.object().value(QStringLiteral("hosting")).toObject());
+        } else {
+            emit apiError(describeFailure(status, doc));
+        }
+    });
+}

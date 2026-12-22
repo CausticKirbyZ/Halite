@@ -1538,6 +1538,80 @@ describe "Halite HTTP API" do
     response.status_code.should eq 200
   end
 
+  it "accepts sleep obfuscation choices on payload builds" do
+    client = api_client
+    headers = auth_headers
+
+    response = client.post("/api/v1/listeners", headers,
+      %({"name":"spec-sleepobf","host":"10.0.0.6","port":4444}))
+    response.status_code.should eq 201
+    listener_id = JSON.parse(response.body)["listener"]["id"].as_s
+
+    # Non-default techniques/masks are accepted and ride the record ...
+    response = client.post("/api/v1/listeners/#{listener_id}/payloads", headers,
+      %({"sleep_tech":"ekko","sleep_mask":"rc4"}))
+    response.status_code.should eq 202
+    payload = JSON.parse(response.body)["payload"]
+    payload["sleep_tech"].as_s.should eq "ekko"
+    payload["sleep_mask"].as_s.should eq "rc4"
+    payload_id = payload["id"].as_i64
+
+    # ... persist (the record survives the build kickoff) ...
+    response = client.get("/api/v1/payloads/#{payload_id}", headers)
+    persisted = JSON.parse(response.body)["payload"]
+    persisted["sleep_tech"].as_s.should eq "ekko"
+    persisted["sleep_mask"].as_s.should eq "rc4"
+
+    # ... and the builder renders them as -D defines (pinned directly: the
+    # stub tree's Makefile ignores defines, like the kill-date spec above).
+    record = Halite.store.payload(payload_id).not_nil!
+    defines = Halite.builder.defines_for(record)
+    defines.should contain %(-DHALITE_SLEEP_TECH='"ekko"')
+    defines.should contain %(-DHALITE_SLEEP_MASK='"rc4"')
+
+    # The in-image cipher masks are accepted too, and bake their defines
+    # (the ciphers themselves are KAT-verified in sleep_cipher_spec.cr).
+    ["aes", "chacha20", "salsa20"].each do |mask|
+      response = client.post("/api/v1/listeners/#{listener_id}/payloads", headers,
+        %({"sleep_mask":#{mask.to_json}}))
+      response.status_code.should eq 202
+      payload = JSON.parse(response.body)["payload"]
+      payload["sleep_mask"].as_s.should eq mask
+      mask_record = Halite.store.payload(payload["id"].as_i64).not_nil!
+      mask_defines = Halite.builder.defines_for(mask_record)
+      mask_defines.should contain %(-DHALITE_SLEEP_MASK='"#{mask}"')
+      wait_for_payload(client, headers, payload["id"].as_i64)
+    end
+
+    # Defaults (win32/none) persist as such and bake NO defines.
+    response = client.post("/api/v1/listeners/#{listener_id}/payloads", headers, %({}))
+    response.status_code.should eq 202
+    plain = JSON.parse(response.body)["payload"]
+    plain["sleep_tech"].as_s.should eq "win32"
+    plain["sleep_mask"].as_s.should eq "none"
+    plain_record = Halite.store.payload(plain["id"].as_i64).not_nil!
+    plain_defines = Halite.builder.defines_for(plain_record)
+    plain_defines.should_not contain "HALITE_SLEEP_TECH"
+    plain_defines.should_not contain "HALITE_SLEEP_MASK"
+
+    # Both builds complete (the stub tree ignores the defines).
+    wait_for_payload(client, headers, payload_id)
+    wait_for_payload(client, headers, plain["id"].as_i64)
+
+    # Unknown techniques/masks are rejected with a 400.
+    [%({"sleep_tech":"sleepex"}), %({"sleep_tech":"foliage ","sleep_mask":"rc4"}),
+     %({"sleep_mask":"des"}),      %({"sleep_mask":""})
+    ].each do |body|
+      response = client.post("/api/v1/listeners/#{listener_id}/payloads", headers, body)
+      response.status_code.should eq 400
+      JSON.parse(response.body)["error"].as_s.should_not be_empty
+    end
+
+    # Cleanup.
+    response = client.delete("/api/v1/listeners/#{listener_id}", headers)
+    response.status_code.should eq 200
+  end
+
   it "registers agents when implants check in with a payload" do
     client = api_client
     headers = auth_headers

@@ -53,15 +53,15 @@ QLabel {
 }
 
 /* Status-bar connection indicator: the "user - server:port" string on
- * the status bar's permanent (right) side — same line as the agent-count
- * messages, but permanent so a transient message can't hide it. Green
+ * the status bar's left-anchored line beside the collection counts, but
+ * permanent so a transient message can't hide it. Green
  * while the event hub is connected, red once it drops — the colour rides
  * the dynamic "connected" property (mainwindow.cpp re-polishes the label
  * on every change). Grey = never connected yet. */
 QLabel#connStatus {
     color: #666b8d;
     background: transparent;
-    padding: 0 6px;
+    padding: 0;
 }
 
 QLabel#connStatus[connected="true"] {
@@ -70,6 +70,25 @@ QLabel#connStatus[connected="true"] {
 
 QLabel#connStatus[connected="false"] {
     color: #e05555;
+}
+
+/* Status-bar collection counts, kept on one line so the separators stay
+ * aligned as each cached collection refreshes. */
+QLabel#statusCounts {
+    color: #e6e8f5;
+    background: transparent;
+    padding: 0;
+}
+
+/* Status-bar payload-hosting indicator, right next to the connection
+ * label: "| PldSrv: On" while the second HTTP surface serves (hidden
+ * when it's off — mainwindow.cpp). Cyan, the palette's primary accent:
+ * one step off the connection label's green so the two read as siblings
+ * without shouting. */
+QLabel#hostingServer {
+    color: #00e5ff;
+    background: transparent;
+    padding: 0;
 }
 
 /* Login failure text — the one red in the palette. */

@@ -28,6 +28,7 @@ class QLineEdit;
 class QMouseEvent;
 class QPlainTextEdit;
 class QPoint;
+class QResizeEvent;
 class QPushButton;
 class QTabWidget;
 class QTableWidget;
@@ -106,6 +107,16 @@ private slots:
     // local path and stream the stored bytes into it.
     void saveDownload(qint64 downloadId, const QString &suggestedName);
     void onPayloadRowChanged(int row, int column);
+    // Right-click quick actions on the payloads table: "Show full details"
+    // (the complete build record) plus Download/Delete on the row.
+    void showPayloadsMenu(const QPoint &pos);
+    // Payload hosting (docs/protocol.md "Payload hosting"): the settings
+    // dialog for the second HTTP surface, the context menu's URL copy,
+    // and the shared cache updater (the REST confirmation arrives via
+    // the hostingReceived signal).
+    void configureHosting();
+    void copyHostingUrl();
+    void onHostingUpdated(const QJsonObject &hosting);
     void refreshBofs();
     void onBofsReceived(const QJsonArray &bofs);
     void uploadBof();
@@ -216,11 +227,23 @@ private:
     static QString taskArgsSummary(const QJsonObject &args);
     static QStringList tokenizeArgs(const QString &text);
     bool eventFilter(QObject *watched, QEvent *event) override;
+    void resizeEvent(QResizeEvent *event) override;
     QString selectedAgentId() const;
     QString selectedTaskId() const;
     QString selectedListenerId() const;
     QJsonObject selectedListener() const;
     QJsonObject selectedPayload() const;
+    // Modal dialog with the payload's complete build record (everything
+    // the table's columns elide: sleep technique/mask, transport, debug,
+    // kill date, build log, ...).
+    void showPayloadDetails(const QJsonObject &payload);
+    // Hosting cache upkeep: applies one update (announce = say it in the
+    // console; the ws echo skips that — the Event log row already
+    // covers it) and refreshes the Payloads-tab status label.
+    void applyHostingUpdate(const QJsonObject &hosting, bool announce);
+    void updateStatusCounts();
+    void updateStatusMessageLayout();
+    void updateHostingStatusLabel();
     QJsonObject selectedBof() const;
     QJsonObject selectedDotnet() const;
     void scheduleAgentRefresh();
@@ -238,13 +261,15 @@ private:
     // the Files/Processes/Screenshots/Downloads tabs' per-agent state).
     void forgetAgent(const QString &agentId);
 
-    // Status line (left-anchored, plain widgets): the agent count and
-    // the connection string, plus the transient-message label every
-    // showStatusMessage() call routes through (QStatusBar::showMessage
-    // would hide the other two while a message is up).
-    QLabel *m_agentsCountLabel = nullptr; // "N agent(s)", updated in place
+    // Status line (left-anchored, plain widgets): cached collection counts,
+    // the connection string, payload-hosting state, plus the transient-message
+    // label every showStatusMessage() call routes through (QStatusBar::showMessage
+    // would hide the other labels while a message is up).
+    QLabel *m_countsLabel = nullptr; // "Listeners: N | Agents: N | Bofs: N | .Net: N | Payloads: N"
     QLabel *m_connLabel = nullptr;
+    QLabel *m_hostingServerLabel = nullptr; // "| PldSrv: On", shown while hosting serves
     QLabel *m_statusMessage = nullptr;    // transient messages, left-anchored
+    QString m_statusMessageText;          // untruncated text for resize elision
     QTimer m_statusClearTimer;            // hides the message label after its timeout
     QString m_host; // login URL's host, empty until the first login
     int m_port = 0;
@@ -348,6 +373,13 @@ private:
     QPushButton *m_generatePayloadButton = nullptr;
     QPushButton *m_downloadPayloadButton = nullptr;
     QPushButton *m_deletePayloadButton = nullptr;
+    // Payload hosting (docs/protocol.md "Payload hosting"): the settings
+    // button + at-a-glance status label on the payloads tab, and the
+    // cached settings object (enabled/port/path/token plus the live
+    // listening/bind_error) the URL actions build from.
+    QPushButton *m_hostingButton = nullptr;
+    QLabel *m_hostingStatusLabel = nullptr;
+    QJsonObject m_hosting;
 
     // bofs tab (stored COFF objects; run on the selected implant)
     QTableWidget *m_bofsTable = nullptr;

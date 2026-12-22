@@ -30,7 +30,8 @@ payload builder uses (defaults in parentheses):
 
 ```
 -DHALITE_TRANSPORT='"http"'|'"tcp"'|'"dns"'   (http)
--DHALITE_SLEEP_TECH='"win32"'|'"nt"'|'"sys"'   (win32)
+-DHALITE_SLEEP_TECH='"win32"'|'"nt"'|'"sys"'|'"ekko"'|'"zilean"'|'"foliage"'   (win32)
+-DHALITE_SLEEP_MASK='"none"'|'"xor"'|'"rc4"'|'"aes"'|'"chacha20"'|'"salsa20"'   (none)
 -DHALITE_DEBUG                        (debug logging to the console)
 ```
 
@@ -41,6 +42,24 @@ payload builder uses (defaults in parentheses):
   `dns_domain`; needs a DNS listener on the server side.
 - `win32` — `Sleep()`; `nt` — `NtDelayExecution` (ntdll); `sys` —
   `RtlGenSystemSleep`/`SystemSleepEx` (advapi32).
+- `ekko`/`zilean`/`foliage` — ROP sleep techniques (ports of Havoc's
+  TimerObf/FoliageObf and Cracked5pider's Ekko): the wait moves off the
+  beacon thread onto a delivery thread (timer queue / registered wait /
+  user APCs) and runs through forged `NtContinue` chains. x64 only — an
+  x86 build falls back to the win32 wait.
+- `HALITE_SLEEP_MASK` — orthogonal mask axis: `xor` (single-byte), `rc4`
+  (`SystemFunction032`), `aes` (AES-256-CTR, tiny runtime-generated S-box),
+  `chacha20` (RFC 8439) or `salsa20` (256-bit key) encrypt the WHOLE
+  implant image in memory around the wait, so a memory dump taken during
+  the sleep shows an opaque blob. Every mode uses a fresh random key per
+  sleep. `win32`/`nt`/`sys` wrap the wait in the mask engine (sleep_mask.c);
+  the ROP techniques carry their own in-chain cipher of the same mode
+  (sleep_cipher.c: `rc4` is the external SystemFunction032, the rest run
+  an in-image cipher pass with an exclusion hole around the cipher's own
+  code). Masking is skipped while a pivot listener or keylog session is
+  running (their threads execute image code). The ciphers are verified
+  against external vectors by `server/spec/sleep_cipher_spec.cr`, which
+  compiles and runs `implant/tools/ciphertest.c` natively.
 
 ## Usage
 

@@ -1,6 +1,7 @@
 require "json"
 require "uri"
 require "yaml"
+require "db"
 
 module Halite
   # Task types understood by the implant (see docs/protocol.md).
@@ -13,6 +14,28 @@ module Halite
   INJECT_METHODS = Set.new(%w[createremotethread apc processhollowing
     threadhijack])
 
+  # DB::Serializable converters for columns that store JSON as TEXT. The
+  # converter is called with the ResultSet positioned at the field's column
+  # and must consume exactly that one column (see DB::Field(converter:)).
+  module OsInfoConverter
+    def self.from_rs(rs : DB::ResultSet) : JSON::Any?
+      Agent.parse_os_info(rs.read(String?))
+    end
+  end
+
+  # Shared by Task#args and Loop#args.
+  module ArgsConverter
+    def self.from_rs(rs : DB::ResultSet) : JSON::Any
+      Task.parse_args(rs.read(String))
+    end
+  end
+
+  module EventPayloadConverter
+    def self.from_rs(rs : DB::ResultSet) : JSON::Any
+      Event.parse_payload(rs.read(String))
+    end
+  end
+
   # A row of `listeners` — a named callback endpoint implants check into.
   # Each enabled listener owns a dedicated socket on the server (see
   # ListenerManager); payloads are generated against a listener and inherit
@@ -20,13 +43,14 @@ module Halite
   # time, so history survives later listener edits).
   #
   # JSON::Serializable / YAML::Serializable are mixed in so a listener can
-  # round-trip through the JSON/YAML forms the API and config file speak
-  # (from_rs stays the row-based constructor). Nullable fields emit null
-  # like the wire format always did; to_json(json, &) additionally lets
-  # callers append runtime fields (socket status) inside the object.
+  # round-trip through the JSON/YAML forms the API and config file speak;
+  # DB::Serializable maps the listeners row by column name. Nullable fields
+  # emit null like the wire format always did; to_json(json, &) additionally
+  # lets callers append runtime fields (socket status) inside the object.
   struct Listener
     include JSON::Serializable
     include YAML::Serializable
+    include DB::Serializable
 
     getter id : String
     getter name : String
@@ -50,24 +74,6 @@ module Halite
     def initialize(@id, @name, @host, @port, @sleep, @jitter, @enabled, @notes,
                    @created_at, @agent_count = 0, @payload_count = 0,
                    @kind = "http", @domain = nil)
-    end
-
-    def self.from_rs(rs)
-      new(
-        id: rs.read(String),
-        name: rs.read(String),
-        host: rs.read(String),
-        port: rs.read(Int32),
-        sleep: rs.read(Int32),
-        jitter: rs.read(Int32),
-        enabled: rs.read(Int32) != 0,
-        notes: rs.read(String),
-        created_at: rs.read(String),
-        kind: rs.read(String),
-        domain: rs.read(String?),
-        agent_count: rs.read(Int64).to_i,
-        payload_count: rs.read(Int64).to_i,
-      )
     end
 
     def endpoint : String
@@ -101,12 +107,14 @@ module Halite
   #
   # JSON::Serializable / YAML::Serializable are mixed in for the same
   # round-tripping reason as Listener (os_info is JSON-only: JSON::Any has
-  # no YAML constructor). The hand-written to_json below stays the wire
-  # format — it takes precedence over the macro's overloads — because the
-  # API exposes *key* selectively.
+  # no YAML constructor); DB::Serializable maps the agents row, with os_info
+  # read through OsInfoConverter. The hand-written to_json below stays the
+  # wire format — it takes precedence over the macro's overloads — because
+  # the API exposes *key* selectively.
   struct Agent
     include JSON::Serializable
     include YAML::Serializable
+    include DB::Serializable
 
     getter id : String
     getter name : String
@@ -125,6 +133,7 @@ module Halite
     getter ip : String?
     @[JSON::Field(emit_null: true)]
     @[YAML::Field(ignore: true)]
+    @[DB::Field(converter: Halite::OsInfoConverter)]
     getter os_info : JSON::Any?
     # NULL until the agent's first check-in initializes the record.
     @[JSON::Field(emit_null: true)]
@@ -149,28 +158,6 @@ module Halite
     def initialize(@id, @name, @key, @status, @tags, @notes, @hostname, @username, @ip,
                    @os_info, @first_seen, @last_seen, @sleep, @jitter,
                    @listener_id = nil, @parent_agent_id = nil, @pending_tasks = 0)
-    end
-
-    def self.from_rs(rs)
-      new(
-        id: rs.read(String),
-        name: rs.read(String),
-        key: rs.read(String),
-        status: rs.read(String),
-        tags: rs.read(String),
-        notes: rs.read(String),
-        hostname: rs.read(String?),
-        username: rs.read(String?),
-        ip: rs.read(String?),
-        os_info: parse_os_info(rs.read(String?)),
-        first_seen: rs.read(String?),
-        last_seen: rs.read(String?),
-        sleep: rs.read(Int32),
-        jitter: rs.read(Int32),
-        listener_id: rs.read(String?),
-        parent_agent_id: rs.read(String?),
-        pending_tasks: rs.read(Int64).to_i,
-      )
     end
 
     def self.parse_os_info(raw : String?) : JSON::Any?
@@ -237,6 +224,8 @@ module Halite
   # check-in, and *agent_id* is set then to the agent that registered — NULL
   # until (unless) some implant checks in with this payload.
   struct Payload
+    include DB::Serializable
+
     getter id : Int64
     getter agent_id : String?
     getter listener_id : String?
@@ -262,34 +251,16 @@ module Halite
     # midnight epoch seconds and bakes -DHALITE_KILL_EPOCH in; the implant
     # exits cleanly on/after it. NULL when the build had no kill date.
     getter kill_date : String?
+    # Sleep obfuscation, baked in as -DHALITE_SLEEP_TECH / -DHALITE_SLEEP_MASK
+    # (implant/src/sleep.h): the wait primitive (win32/nt/sys/ekko/zilean/
+    # foliage) and the in-memory mask axis (none/xor/rc4).
+    getter sleep_tech : String
+    getter sleep_mask : String
 
     def initialize(@id, @agent_id, @listener_id, @artifact, @arch, @host, @port, @sleep,
                    @jitter, @name, @status, @size, @log, @created_at,
                    @transport = "http", @dns_domain = nil, @debug = false,
-                   @kill_date = nil)
-    end
-
-    def self.from_rs(rs)
-      new(
-        id: rs.read(Int64),
-        agent_id: rs.read(String?),
-        listener_id: rs.read(String?),
-        artifact: rs.read(String),
-        arch: rs.read(String),
-        host: rs.read(String),
-        port: rs.read(Int32),
-        sleep: rs.read(Int32),
-        jitter: rs.read(Int32),
-        name: rs.read(String),
-        status: rs.read(String),
-        size: rs.read(Int64),
-        log: rs.read(String),
-        created_at: rs.read(String),
-        transport: rs.read(String),
-        dns_domain: rs.read(String?),
-        debug: rs.read(Int32) != 0,
-        kill_date: rs.read(String?),
-      )
+                   @kill_date = nil, @sleep_tech = "win32", @sleep_mask = "none")
     end
 
     def to_json(json : JSON::Builder)
@@ -312,15 +283,20 @@ module Halite
         json.field "dns_domain", dns_domain
         json.field "debug", debug
         json.field "kill_date", kill_date
+        json.field "sleep_tech", sleep_tech
+        json.field "sleep_mask", sleep_mask
       end
     end
   end
 
   # A row of `tasks`.
   struct Task
+    include DB::Serializable
+
     getter id : Int64
     getter agent_id : String
     getter type : String
+    @[DB::Field(converter: Halite::ArgsConverter)]
     getter args : JSON::Any
     getter status : String
     getter created_at : String
@@ -328,19 +304,6 @@ module Halite
     getter completed_at : String?
 
     def initialize(@id, @agent_id, @type, @args, @status, @created_at, @dispatched_at, @completed_at)
-    end
-
-    def self.from_rs(rs)
-      new(
-        id: rs.read(Int64),
-        agent_id: rs.read(String),
-        type: rs.read(String),
-        args: parse_args(rs.read(String)),
-        status: rs.read(String),
-        created_at: rs.read(String),
-        dispatched_at: rs.read(String?),
-        completed_at: rs.read(String?),
-      )
     end
 
     def self.parse_args(raw : String) : JSON::Any
@@ -365,6 +328,8 @@ module Halite
 
   # A row of `task_results`, looked up by task.
   struct TaskResult
+    include DB::Serializable
+
     getter task_id : Int64
     getter agent_id : String
     getter exit_code : Int32?
@@ -374,18 +339,6 @@ module Halite
     getter created_at : String
 
     def initialize(@task_id, @agent_id, @exit_code, @stdout, @stderr, @data_b64, @created_at)
-    end
-
-    def self.from_rs(rs)
-      new(
-        task_id: rs.read(Int64),
-        agent_id: rs.read(String),
-        exit_code: rs.read(Int32?),
-        stdout: rs.read(String),
-        stderr: rs.read(String),
-        data_b64: rs.read(String?),
-        created_at: rs.read(String),
-      )
     end
 
     def to_json(json : JSON::Builder)
@@ -410,9 +363,12 @@ module Halite
   # stopped. Iterations are ordinary tasks, so dispatch, results, the Jobs
   # table, the session transcript and webhooks all work unchanged.
   struct Loop
+    include DB::Serializable
+
     getter id : Int64
     getter agent_id : String
     getter type : String
+    @[DB::Field(converter: Halite::ArgsConverter)]
     getter args : JSON::Any
     getter count : Int64
     getter interval_sec : Int64
@@ -423,21 +379,6 @@ module Halite
 
     def initialize(@id, @agent_id, @type, @args, @count, @interval_sec,
                    @iteration, @status, @created_at, @next_run_at)
-    end
-
-    def self.from_rs(rs)
-      new(
-        id: rs.read(Int64),
-        agent_id: rs.read(String),
-        type: rs.read(String),
-        args: Task.parse_args(rs.read(String)),
-        count: rs.read(Int64),
-        interval_sec: rs.read(Int64),
-        iteration: rs.read(Int64),
-        status: rs.read(String),
-        created_at: rs.read(String),
-        next_run_at: rs.read(String),
-      )
     end
 
     def to_json(json : JSON::Builder)
@@ -458,23 +399,16 @@ module Halite
 
   # A row of `events` (audit log).
   struct Event
+    include DB::Serializable
+
     getter id : Int64
     getter agent_id : String?
     getter kind : String
+    @[DB::Field(converter: Halite::EventPayloadConverter)]
     getter payload : JSON::Any
     getter created_at : String
 
     def initialize(@id, @agent_id, @kind, @payload, @created_at)
-    end
-
-    def self.from_rs(rs)
-      new(
-        id: rs.read(Int64),
-        agent_id: rs.read(String?),
-        kind: rs.read(String),
-        payload: parse_payload(rs.read(String)),
-        created_at: rs.read(String),
-      )
     end
 
     def self.parse_payload(raw : String) : JSON::Any
@@ -500,6 +434,8 @@ module Halite
   # transcript (docs/protocol.md "Session state"). *level* matches the
   # client's log levels (0 = debug, 1 = info).
   struct ConsoleLine
+    include DB::Serializable
+
     getter id : Int64
     getter agent_id : String
     getter level : Int32
@@ -509,35 +445,19 @@ module Halite
     def initialize(@id, @agent_id, @level, @text, @created_at)
     end
 
-    def self.from_rs(rs)
-      new(
-        id: rs.read(Int64),
-        agent_id: rs.read(String),
-        level: rs.read(Int32),
-        text: rs.read(String),
-        created_at: rs.read(String),
-      )
-    end
   end
 
   # The newest `ps` snapshot of `agent_processes` — one completed process
   # listing, raw stdout. Reconstruction just takes the newest row.
   struct ProcessSnapshot
+    include DB::Serializable
+
     getter task_id : Int64
     getter executed_at : String
     getter retrieved_at : String
     getter stdout : String
 
     def initialize(@task_id, @executed_at, @retrieved_at, @stdout)
-    end
-
-    def self.from_rs(rs)
-      new(
-        task_id: rs.read(Int64),
-        executed_at: rs.read(String),
-        retrieved_at: rs.read(String),
-        stdout: rs.read(String),
-      )
     end
 
     def to_json(json : JSON::Builder)
@@ -554,6 +474,8 @@ module Halite
   # session replay applies rows oldest-first, so a folder listed twice
   # ends up with the newest data.
   struct DirListing
+    include DB::Serializable
+
     getter task_id : Int64
     getter path : String
     getter executed_at : String
@@ -561,16 +483,6 @@ module Halite
     getter listing : String
 
     def initialize(@task_id, @path, @executed_at, @retrieved_at, @listing)
-    end
-
-    def self.from_rs(rs)
-      new(
-        task_id: rs.read(Int64),
-        path: rs.read(String),
-        executed_at: rs.read(String),
-        retrieved_at: rs.read(String),
-        listing: rs.read(String),
-      )
     end
 
     def to_json(json : JSON::Builder)
@@ -647,6 +559,7 @@ module Halite
   struct Webhook
     include JSON::Serializable
     include YAML::Serializable
+    include DB::Serializable
 
     getter id : Int64
     getter name : String
@@ -659,18 +572,6 @@ module Halite
     getter created_at : String
 
     def initialize(@id, @name, @url, @events, @template, @enabled, @created_at)
-    end
-
-    def self.from_rs(rs)
-      new(
-        id: rs.read(Int64),
-        name: rs.read(String),
-        url: rs.read(String),
-        events: rs.read(String?),
-        template: rs.read(String?),
-        enabled: rs.read(Int32) != 0,
-        created_at: rs.read(String),
-      )
     end
 
     def to_json(json : JSON::Builder)
@@ -692,6 +593,8 @@ module Halite
   # dispatch time (Store#bof_bytes) and never ride JSON. *sha256* is
   # computed server-side at insert over exactly the stored bytes.
   struct Bof
+    include DB::Serializable
+
     getter id : Int64
     getter name : String
     getter sha256 : String
@@ -699,16 +602,6 @@ module Halite
     getter created_at : String
 
     def initialize(@id, @name, @sha256, @size, @created_at)
-    end
-
-    def self.from_rs(rs)
-      new(
-        id: rs.read(Int64),
-        name: rs.read(String),
-        sha256: rs.read(String),
-        size: rs.read(Int64),
-        created_at: rs.read(String),
-      )
     end
 
     def to_json(json : JSON::Builder)
@@ -729,6 +622,8 @@ module Halite
   # task dispatch time (Store#dotnet_bytes) and never ride JSON. *sha256*
   # is computed server-side at insert over exactly the stored bytes.
   struct Dotnet
+    include DB::Serializable
+
     getter id : Int64
     getter name : String
     getter sha256 : String
@@ -736,16 +631,6 @@ module Halite
     getter created_at : String
 
     def initialize(@id, @name, @sha256, @size, @created_at)
-    end
-
-    def self.from_rs(rs)
-      new(
-        id: rs.read(Int64),
-        name: rs.read(String),
-        sha256: rs.read(String),
-        size: rs.read(Int64),
-        created_at: rs.read(String),
-      )
     end
 
     def to_json(json : JSON::Builder)
@@ -766,6 +651,8 @@ module Halite
   # stored bytes (bofs precedent); *filename* is the basename of *path*,
   # the save-dialog / Content-Disposition suggestion.
   struct Download
+    include DB::Serializable
+
     getter id : Int64
     getter agent_id : String
     getter task_id : Int64
@@ -776,19 +663,6 @@ module Halite
     getter created_at : String
 
     def initialize(@id, @agent_id, @task_id, @path, @filename, @size, @sha256, @created_at)
-    end
-
-    def self.from_rs(rs)
-      new(
-        id: rs.read(Int64),
-        agent_id: rs.read(String),
-        task_id: rs.read(Int64),
-        path: rs.read(String),
-        filename: rs.read(String),
-        size: rs.read(Int64),
-        sha256: rs.read(String),
-        created_at: rs.read(String),
-      )
     end
 
     def to_json(json : JSON::Builder)
@@ -896,4 +770,33 @@ module Halite
   # inline = .NET Framework hosting in the implant process, subproc = a
   # spawned process). Mode is REQUIRED in the task args.
   DOTNET_MODES = Set.new(%w[inline subproc])
+
+  # ------------------------------------------------------ hosting validation
+
+  # The payload-hosting URL path (docs/protocol.md "Payload hosting"):
+  # must start with "/", letters/digits/dot/dash/underscore/slash only,
+  # max 128 characters. Shared by the config parser (config.cr /
+  # server_config.cr) and the hosting settings API (api.cr). Returns an
+  # error message, or nil when the value is acceptable.
+  def self.validate_hosting_path(path : String) : String?
+    path = path.strip
+    return "path is required" if path.empty?
+    return "path must start with /" unless path.starts_with?('/')
+    return "path too long (max 128 characters)" if path.size > 128
+    unless path.matches?(/^[A-Za-z0-9._\/-]+$/)
+      return "path may only contain letters, digits, dot, slash, dash, underscore"
+    end
+    nil
+  end
+
+  # Normalizes a hosting path for storage and matching: trailing slashes
+  # are stripped (the leading "/" stays). "/" remains "/". The hosting
+  # handler compares request paths against the normalized value, so
+  # "/payloads/" and "/payloads" behave identically.
+  def self.normalize_hosting_path(path : String) : String
+    path = path.strip
+    return "/" if path == "/"
+    trimmed = path.rstrip('/')
+    trimmed.empty? ? "/" : trimmed
+  end
 end

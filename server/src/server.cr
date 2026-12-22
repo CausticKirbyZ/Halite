@@ -10,6 +10,7 @@ require "./loop_scheduler"
 require "./wire"
 require "./dns"
 require "./listener_manager"
+require "./payload_hosting"
 
 # Wires config, storage, event hub and HTTP surface together. `Halite.run`
 # (entry point in halite.cr) sets everything up from the environment and
@@ -25,6 +26,7 @@ module Halite
   @@listener_manager : ListenerManager?
   @@webhooks : WebhookDispatcher?
   @@loop_scheduler : LoopScheduler?
+  @@payload_hosting : PayloadHostingServer?
   @@registered = false
 
   def self.config : Config
@@ -59,6 +61,10 @@ module Halite
     @@loop_scheduler.not_nil!
   end
 
+  def self.payload_hosting : PayloadHostingServer
+    @@payload_hosting.not_nil!
+  end
+
   def self.setup(config : Config) : Nil
     store = Store.new(config.db_path)
     @@config = config
@@ -73,6 +79,7 @@ module Halite
     @@loop_scheduler = LoopScheduler.new(store)
     manager = ListenerManager.new
     @@listener_manager = manager
+    @@payload_hosting = PayloadHostingServer.new
     store.ensure_token(config.api_token)
     # The optional config file seeds the database: operator accounts
     # (upsert), listeners (create or re-apply) and webhooks (upsert by
@@ -107,6 +114,20 @@ module Halite
       }))
     }
     manager.start_all
+    # Payload hosting: seed the settings row from the config on the first
+    # run (afterwards the row is authoritative — the client edits it via
+    # the API), then bind the socket when the persisted settings say it
+    # was on. Bind failures are recorded, not fatal (same story as the
+    # listeners): the operator sees them via listening/bind_error.
+    unless settings.hosting
+      settings.save_hosting(Settings::Hosting.new(
+        enabled: false, bind: config.hosting_bind, port: config.hosting_port,
+        path: Halite.normalize_hosting_path(config.hosting_path),
+        token: config.hosting_token))
+    end
+    if (hosting = settings.hosting) && hosting.enabled
+      payload_hosting.start_and_log(hosting)
+    end
   end
 
   # Routes and middleware are global in Kemal; register them exactly once.
@@ -114,6 +135,24 @@ module Halite
     return if @@registered
     @@registered = true
     use AuthHandler.new
+    # The MCP endpoint (config `mcp: true`, see mcp_tools.cr) lives under
+    # /api/v1, so AuthHandler's operator API-key check guards it before the
+    # MCP handler ever sees a request. allowed_hosts is wide for the same
+    # reason the WebSocket origins are: the server is commonly bound to
+    # 0.0.0.0 and reached by address, and every call still needs a key.
+    if config.mcp
+      use MCP::HTTPHandler.new(
+        mcp_server,
+        path: MCP_PATH,
+        allowed_hosts: ["*"],
+        # Identity for the tool context: the account whose API key the
+        # request presented (AuthHandler already verified it).
+        principal: ->(request : HTTP::Request) {
+          key = Halite.request_api_key(request)
+          key && Halite.settings.user_for_api_key(key).try(&.username)
+        },
+      )
+    end
     register_routes
   end
 
@@ -159,3 +198,4 @@ end
 
 require "./auth_handler"
 require "./routes"
+require "./mcp_tools"

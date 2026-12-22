@@ -4,6 +4,7 @@
 #include "filesbrowser.h"
 #include "downloadsviewer.h"
 #include "graphview.h"
+#include "hostingdialog.h"
 #include "listenerdialog.h"
 #include "payloadgenerator.h"
 #include "processtree.h"
@@ -20,6 +21,7 @@
 #include <QCheckBox>
 #include <QFile>
 #include <QFileDialog>
+#include <QFont>
 #include <QFontMetrics>
 #include <QFileInfo>
 #include <QFormLayout>
@@ -28,6 +30,7 @@
 #include <QHeaderView>
 #include <QIcon>
 #include <QLabel>
+#include <QLayout>
 #include <QLineEdit>
 #include <QJsonArray>
 #include <QJsonDocument>
@@ -72,10 +75,9 @@ MainWindow::MainWindow(QWidget *parent)
     // (showStatusMessage); a re-shown message simply restarts it.
     m_statusClearTimer.setSingleShot(true);
     connect(&m_statusClearTimer, &QTimer::timeout, this, [this]() {
-        if (!m_statusMessage->text().isEmpty()) {
-            m_statusMessage->setText(QString());
-            m_statusMessage->setToolTip(QString());
-        }
+        m_statusMessageText.clear();
+        m_statusMessage->setText(QString());
+        m_statusMessage->setToolTip(QString());
     });
 
     m_taskRefreshTimer.setSingleShot(true);
@@ -123,6 +125,7 @@ MainWindow::MainWindow(QWidget *parent)
             &MainWindow::refreshPayloads);
     connect(m_generatePayloadButton, &QPushButton::clicked, this,
             [this]() { generatePayload(QString()); });
+    connect(m_hostingButton, &QPushButton::clicked, this, &MainWindow::configureHosting);
     connect(m_downloadPayloadButton, &QPushButton::clicked, this,
             &MainWindow::downloadPayload);
     connect(m_deletePayloadButton, &QPushButton::clicked, this, &MainWindow::deletePayload);
@@ -373,6 +376,7 @@ MainWindow::MainWindow(QWidget *parent)
         appendConsole(QStringLiteral("dotnet %1 deleted").arg(dotnetId));
         scheduleDotnetRefresh();
     });
+    connect(&m_api, &ApiClient::hostingReceived, this, &MainWindow::onHostingUpdated);
 
     connect(&m_api, &ApiClient::eventsReceived, this, &MainWindow::onEventsReceived);
 
@@ -604,10 +608,17 @@ void MainWindow::buildUi()
     auto *payloadButtons = new QHBoxLayout;
     m_refreshPayloadsButton = new QPushButton(QStringLiteral("Refresh"));
     m_generatePayloadButton = new QPushButton(QStringLiteral("Generate payload..."));
+    m_hostingButton = new QPushButton(QStringLiteral("Payload hosting..."));
     m_downloadPayloadButton = new QPushButton(QStringLiteral("Download"));
     m_deletePayloadButton = new QPushButton(QStringLiteral("Delete"));
     payloadButtons->addWidget(m_refreshPayloadsButton);
     payloadButtons->addWidget(m_generatePayloadButton);
+    payloadButtons->addWidget(m_hostingButton);
+    // At-a-glance hosting state (off / on with the endpoint / bind
+    // error); the full URL with a payload id rides the context menu's
+    // "Copy hosting URL".
+    m_hostingStatusLabel = new QLabel;
+    payloadButtons->addWidget(m_hostingStatusLabel);
     payloadButtons->addStretch(1);
     payloadButtons->addWidget(m_downloadPayloadButton);
     payloadButtons->addWidget(m_deletePayloadButton);
@@ -627,6 +638,12 @@ void MainWindow::buildUi()
     m_payloadsTable->setEditTriggers(QAbstractItemView::NoEditTriggers);
     m_payloadsTable->horizontalHeader()->setStretchLastSection(true);
     m_payloadsTable->verticalHeader()->setVisible(false);
+    // Right-click quick actions on the payloads table — "Show full
+    // details" opens the record's complete build config (sleep mask /
+    // technique, transport, kill date, build log, ...).
+    m_payloadsTable->setContextMenuPolicy(Qt::CustomContextMenu);
+    connect(m_payloadsTable, &QTableWidget::customContextMenuRequested, this,
+            &MainWindow::showPayloadsMenu);
     payloadsLayout->addWidget(m_payloadsTable);
 
     m_rightTabs->addTab(payloadsTab, QStringLiteral("Payloads"));
@@ -952,21 +969,23 @@ void MainWindow::buildUi()
 
     setCentralWidget(central);
 
-    // ---- status line, LEFT-anchored: agent count, connection state,
-    // then transient messages — all plain addWidget() widgets laid out
-    // left-to-right, never QStatusBar::showMessage. Qt hides every
-    // non-permanent widget while a temporary showMessage() is up
-    // (hideOrShow), which both flashed the count and would hide these
-    // labels behind "connect first"-style notices; routing messages
-    // through the message label below keeps everything visible at all
-    // times. The count is a permanent-style in-place label (setText,
-    // no show/hide cycle): "0 agent(s)" from startup, updated by
-    // onAgentsReceived as the list re-fetches.
-    m_agentsCountLabel = new QLabel(QStringLiteral("0 agent(s)"));
-    m_agentsCountLabel->setObjectName(QStringLiteral("agentsCount"));
-    m_agentsCountLabel->setToolTip(
-        QStringLiteral("Implants currently reporting to this server"));
-    statusBar()->addWidget(m_agentsCountLabel);
+    // One spacing value for every status-bar item keeps the counts, server
+    // identity, optional hosting state, and transient messages aligned.
+    statusBar()->layout()->setSpacing(6);
+
+    // ---- status line, LEFT-anchored: cached collection counts, connection
+    // state, payload-hosting state, then transient messages — all plain
+    // addWidget() widgets laid out left-to-right, never QStatusBar::showMessage.
+    // Qt hides every non-permanent widget while a temporary showMessage() is up
+    // (hideOrShow), which would hide these labels behind "connect first"-style
+    // notices; routing messages through the message label below keeps everything
+    // visible at all times. The counts label is updated in place as each cached
+    // collection arrives, without a show/hide cycle.
+    m_countsLabel = new QLabel;
+    m_countsLabel->setObjectName(QStringLiteral("statusCounts"));
+    m_countsLabel->setToolTip(QStringLiteral("Cached server collection counts"));
+    statusBar()->addWidget(m_countsLabel);
+    updateStatusCounts();
 
     // The connection string ("user - server:port", filled in at login
     // — the old host/port/token connection bar is gone, the login
@@ -982,6 +1001,17 @@ void MainWindow::buildUi()
         "green: event hub connected · red: disconnected "
         "(the WebSocket reconnects automatically)"));
     statusBar()->addWidget(m_connLabel);
+
+    // Payload hosting indicator, sitting right next to the connection
+    // label: "| PldSrv: On" while the second HTTP surface is serving,
+    // hidden when it's off (cyan per the QSS — one accent step off the
+    // connection label's green so the two read as siblings). The full
+    // endpoint is in the tooltip; visibility is driven by
+    // updateHostingStatusLabel.
+    m_hostingServerLabel = new QLabel;
+    m_hostingServerLabel->setObjectName(QStringLiteral("hostingServer"));
+    m_hostingServerLabel->hide();
+    statusBar()->addWidget(m_hostingServerLabel);
 
     // Transient messages land HERE (left of nothing, right of the
     // labels): a stretch-1 widget so the pair above keeps a fixed
@@ -1284,6 +1314,7 @@ void MainWindow::applyLogin(const QUrl &url, const QString &username,
     m_connLabel->setText(QStringLiteral("%1 - %2:%3")
                              .arg(username, m_host)
                              .arg(m_port));
+    updateStatusMessageLayout();
     connectToServer();
 }
 
@@ -1319,6 +1350,9 @@ void MainWindow::connectToServer()
     refreshPayloads();
     refreshBofs();
     refreshDotnets();
+    // Payload hosting settings (the Payloads tab's status label + the
+    // context menu's URL copy build from them).
+    m_api.fetchHosting();
     // Seed the Event log tab with the server's persisted audit history
     // (logins, task completions); live events stream in over the hub.
     m_api.listEvents(QString(), 200);
@@ -1593,24 +1627,8 @@ void MainWindow::updateAgentsSeenAges()
 
 void MainWindow::showStatusMessage(const QString &message, int timeoutMs)
 {
-    // Left-anchored replacement for QStatusBar::showMessage: a plain
-    // status-bar widget (see buildUi), so the agent-count and
-    // connection labels next to it are never hidden behind it. The
-    // stretch factor keeps them pinned left while this truncates.
-    // QLabel's minimum width follows its text, so a long path in a
-    // narrow window would bloat the whole status line: display an
-    // elided middle-truncated form (keeps both ends legible) and put
-    // the full text in the tooltip.
-    QString display = message;
-    const QFontMetrics fm(m_statusMessage->font());
-    const int maxWidth = qMax(200, width() - 360); // leave the left labels room
-    if (fm.horizontalAdvance(message) > maxWidth) {
-        display = fm.elidedText(message, Qt::ElideMiddle, maxWidth);
-    }
-    if (m_statusMessage->text() != display) {
-        m_statusMessage->setText(display);
-    }
-    m_statusMessage->setToolTip(display.isEmpty() ? QString() : message);
+    m_statusMessageText = message;
+    updateStatusMessageLayout();
     if (timeoutMs > 0) {
         m_statusClearTimer.start(timeoutMs);
     } else {
@@ -1618,20 +1636,82 @@ void MainWindow::showStatusMessage(const QString &message, int timeoutMs)
     }
 }
 
+void MainWindow::updateStatusMessageLayout()
+{
+    if (!m_statusMessage) {
+        return;
+    }
+    // Left-anchored replacement for QStatusBar::showMessage: a plain
+    // status-bar widget (see buildUi), so the fixed labels next to it are
+    // never hidden behind it. The stretch factor keeps them pinned left
+    // while this truncates.
+    // QLabel's minimum width follows its text, so a long path in a
+    // narrow window would bloat the whole status line: display an
+    // elided middle-truncated form (keeps both ends legible) and put
+    // the full text in the tooltip.
+    const QString &message = m_statusMessageText;
+    const QFontMetrics fm(m_statusMessage->font());
+    const QLayout *layout = statusBar()->layout();
+    int reservedWidth = layout->contentsMargins().left()
+        + layout->contentsMargins().right();
+    int fixedLabelCount = 0;
+    const auto reserveLabel = [&reservedWidth, &fixedLabelCount](const QLabel *label) {
+        // isHidden(), rather than isVisible(), also works before the main
+        // window has been shown for the first time.
+        if (label && !label->isHidden()) {
+            reservedWidth += label->sizeHint().width();
+            ++fixedLabelCount;
+        }
+    };
+    reserveLabel(m_countsLabel);
+    reserveLabel(m_connLabel);
+    reserveLabel(m_hostingServerLabel);
+    // Reserve the gaps between the fixed labels and the final gap before
+    // the message label.
+    reservedWidth += fixedLabelCount * layout->spacing();
+    const int maxWidth = qMax(
+        0, statusBar()->contentsRect().width() - reservedWidth);
+    const QString display = fm.horizontalAdvance(message) > maxWidth
+        ? fm.elidedText(message, Qt::ElideMiddle, maxWidth)
+        : message;
+    if (m_statusMessage->text() != display) {
+        m_statusMessage->setText(display);
+    }
+    m_statusMessage->setToolTip(message.isEmpty() ? QString() : message);
+}
+
+void MainWindow::resizeEvent(QResizeEvent *event)
+{
+    QMainWindow::resizeEvent(event);
+    updateStatusMessageLayout();
+}
+
+void MainWindow::updateStatusCounts()
+{
+    if (!m_countsLabel) {
+        return;
+    }
+    const QString counts =
+        QStringLiteral("Listeners: %1 | Agents: %2 | Bofs: %3 | .Net: %4 | Payloads: %5")
+            .arg(m_listeners.size())
+            .arg(m_agents.size())
+            .arg(m_bofs.size())
+            .arg(m_dotnets.size())
+            .arg(m_payloads.size());
+    // In-place update avoids the show/hide flashes caused by transient
+    // status messages, and the guard skips repaints when nothing changed.
+    if (m_countsLabel->text() != counts) {
+        m_countsLabel->setText(counts);
+        updateStatusMessageLayout();
+    }
+}
+
 void MainWindow::onAgentsReceived(const QJsonArray &agents)
 {
     m_agents = agents; // cached so a later listener refresh can re-resolve
+    updateStatusCounts();
     populateAgentsTable(agents);
     m_graphView->setAgents(agents);
-    // In-place update of the left-anchored status-bar label (see
-    // buildUi — a transient showMessage() here flashed on/off between
-    // refreshes). The setText guard skips repaints when the count is
-    // unchanged, like updateAgentsSeenAges does for the table cells.
-    const QString count =
-        QStringLiteral("%1 agent(s)").arg(agents.size());
-    if (m_agentsCountLabel->text() != count) {
-        m_agentsCountLabel->setText(count);
-    }
 }
 
 void MainWindow::onAgentRowChanged(int row, int)
@@ -1753,6 +1833,7 @@ void MainWindow::scheduleListenerRefresh()
 void MainWindow::onListenersReceived(const QJsonArray &listeners)
 {
     m_listeners = listeners;
+    updateStatusCounts();
     populateListenersTable(listeners);
     // The graph's egress edges resolve listener names/ids from this feed;
     // re-sync so edges appear even when the listener list lands after the
@@ -1764,7 +1845,6 @@ void MainWindow::onListenersReceived(const QJsonArray &listeners)
     if (!m_agents.isEmpty()) {
         populateAgentsTable(m_agents);
     }
-    showStatusMessage(QStringLiteral("%1 listener(s)").arg(listeners.size()), 3000);
 }
 
 void MainWindow::populateListenersTable(const QJsonArray &listeners)
@@ -3834,8 +3914,8 @@ void MainWindow::refreshPayloads()
 void MainWindow::onPayloadsReceived(const QJsonArray &payloads)
 {
     m_payloads = payloads; // cached for the inject dialog's payload picker
+    updateStatusCounts();
     populatePayloadsTable(payloads);
-    showStatusMessage(QStringLiteral("%1 payload(s)").arg(payloads.size()), 3000);
 }
 
 void MainWindow::populatePayloadsTable(const QJsonArray &payloads)
@@ -3971,6 +4051,182 @@ void MainWindow::deletePayload()
     }
 }
 
+// ---------------------------------------------------------------- hosting
+//
+// Payload hosting (docs/protocol.md "Payload hosting"): a second HTTP
+// surface on the server that serves built artifacts by id. The settings
+// (enabled/bind/port/path/token + the live socket state) arrive via the
+// settings API and the hosting_updated hub event; both feed the same
+// cache, which the status label and the URL actions read.
+
+// The host a payload fetch would actually connect to: a concrete bind
+// address is reachable as-is; a wildcard bind (0.0.0.0 / ::) means "any
+// interface", so the host this client connected to is the best guess.
+static QString hostingReachableHost(const QJsonObject &hosting, const QString &connectedHost)
+{
+    const QString bind = hosting.value(QStringLiteral("bind")).toString().trimmed();
+    if (bind.isEmpty() || bind == QLatin1String("0.0.0.0") || bind == QLatin1String("::")) {
+        return connectedHost.isEmpty() ? QStringLiteral("server") : connectedHost;
+    }
+    return bind;
+}
+
+void MainWindow::configureHosting()
+{
+    if (!m_api.isConfigured()) {
+        showStatusMessage(QStringLiteral("connect first"), 3000);
+        return;
+    }
+    HostingDialog dialog(this);
+    dialog.setHosting(m_hosting, m_host);
+    if (dialog.exec() == QDialog::Accepted) {
+        m_api.updateHosting(dialog.fields());
+    }
+}
+
+void MainWindow::copyHostingUrl()
+{
+    const QJsonObject payload = selectedPayload();
+    if (payload.isEmpty()) {
+        showStatusMessage(QStringLiteral("select a payload first"), 3000);
+        return;
+    }
+    if (m_hosting.isEmpty()) {
+        // Settings not loaded yet (fetch in flight or failed): pull them
+        // so the retry works once the status label fills in.
+        m_api.fetchHosting();
+        showStatusMessage(QStringLiteral("hosting settings not loaded — refetching"), 4000);
+        return;
+    }
+    QString url = QStringLiteral("http://%1:%2%3?payload_id=%4")
+                      .arg(hostingReachableHost(m_hosting, m_host))
+                      .arg(m_hosting.value(QStringLiteral("port")).toInt())
+                      .arg(m_hosting.value(QStringLiteral("path")).toString())
+                      .arg(QString::number(payload.value(QStringLiteral("id")).toDouble(),
+                                           'f', 0));
+    const QString token = m_hosting.value(QStringLiteral("token")).toString();
+    if (!token.isEmpty()) {
+        url += QStringLiteral("&token=") + token;
+    }
+    QApplication::clipboard()->setText(url);
+    appendConsole(QStringLiteral("hosting URL copied: %1").arg(url));
+    showStatusMessage(QStringLiteral("hosting URL copied"), 4000);
+}
+
+void MainWindow::onHostingUpdated(const QJsonObject &hosting)
+{
+    applyHostingUpdate(hosting, true);
+}
+
+void MainWindow::applyHostingUpdate(const QJsonObject &hosting, bool announce)
+{
+    if (hosting.isEmpty()) {
+        return;
+    }
+    m_hosting = hosting;
+    updateHostingStatusLabel();
+    if (!announce) {
+        return;
+    }
+    // Log lines name the endpoint the socket is/was bound to (the fetch
+    // URL lives in the status label tooltip / Copy hosting URL); an
+    // empty bind falls back to the connected host.
+    const QString bind = hosting.value(QStringLiteral("bind")).toString().trimmed();
+    const QString endpoint = bind.isEmpty() ? hostingReachableHost(hosting, m_host) : bind;
+    const int port = hosting.value(QStringLiteral("port")).toInt();
+
+    const QString bindError = hosting.value(QStringLiteral("bind_error")).toString();
+    if (!bindError.isEmpty()) {
+        appendConsole(QStringLiteral("payload hosting bind error on %1:%2: %3")
+                          .arg(endpoint)
+                          .arg(port)
+                          .arg(bindError));
+        showStatusMessage(QStringLiteral("hosting bind error: %1").arg(bindError), 6000);
+        return;
+    }
+    if (hosting.value(QStringLiteral("enabled")).toBool()) {
+        appendConsole(QStringLiteral("payload hosting on — %1:%2%3")
+                          .arg(endpoint)
+                          .arg(port)
+                          .arg(hosting.value(QStringLiteral("path")).toString()));
+    } else {
+        appendConsole(QStringLiteral("payload hosting off — was bound to %1:%2")
+                          .arg(endpoint)
+                          .arg(port));
+    }
+}
+
+void MainWindow::updateHostingStatusLabel()
+{
+    // Status-bar twin: "| PldSrv: On" next to the connection label.
+    // Shown only while hosting is actually serving — a bind failure is
+    // reported through the Payloads-tab label below. The full endpoint
+    // remains available in the tooltip.
+    if (m_hostingServerLabel) {
+        // The enabled setting only describes the desired state. The
+        // server's listening flag is the live socket state: bound and
+        // accepting requests.
+        const bool serving = !m_hosting.isEmpty()
+            && m_hosting.value(QStringLiteral("listening")).toBool();
+        if (serving) {
+            const int port = m_hosting.value(QStringLiteral("port")).toInt();
+            const QString path = m_hosting.value(QStringLiteral("path")).toString();
+            m_hostingServerLabel->setText(QStringLiteral("| PldSrv: On"));
+            m_hostingServerLabel->setToolTip(
+                QStringLiteral("Payload hosting: http://%1:%2%3?payload_id=<id>")
+                    .arg(hostingReachableHost(m_hosting, m_host))
+                    .arg(port)
+                    .arg(path));
+            m_hostingServerLabel->show();
+        } else {
+            m_hostingServerLabel->hide();
+            m_hostingServerLabel->setToolTip(QString());
+        }
+        updateStatusMessageLayout();
+    }
+    if (!m_hostingStatusLabel) {
+        return;
+    }
+    if (m_hosting.isEmpty()) {
+        m_hostingStatusLabel->setText(QString());
+        m_hostingStatusLabel->setToolTip(QString());
+        return;
+    }
+    const QString bindError = m_hosting.value(QStringLiteral("bind_error")).toString();
+    if (!bindError.isEmpty()) {
+        m_hostingStatusLabel->setText(QStringLiteral("hosting: bind error"));
+        m_hostingStatusLabel->setToolTip(bindError);
+        return;
+    }
+    if (m_hosting.value(QStringLiteral("enabled")).toBool()) {
+        const int port = m_hosting.value(QStringLiteral("port")).toInt();
+        const QString path = m_hosting.value(QStringLiteral("path")).toString();
+        // The label shows the configured bind address so a change is
+        // visible at a glance; the tooltip carries the URL a fetch
+        // would actually use (wildcard binds fall back to the
+        // connected host — see hostingReachableHost).
+        const QString bind = m_hosting.value(QStringLiteral("bind")).toString().trimmed();
+        const QString labelHost = bind.isEmpty()
+            ? (m_host.isEmpty() ? QStringLiteral("server") : m_host)
+            : bind;
+        m_hostingStatusLabel->setText(
+            QStringLiteral("hosting: on — %1:%2%3").arg(labelHost).arg(port).arg(path));
+        QString tip = QStringLiteral("http://%1:%2%3?payload_id=<id>")
+                          .arg(hostingReachableHost(m_hosting, m_host))
+                          .arg(port)
+                          .arg(path);
+        const QString token = m_hosting.value(QStringLiteral("token")).toString();
+        if (!token.isEmpty()) {
+            tip += QStringLiteral("&token=") + token;
+        }
+        m_hostingStatusLabel->setToolTip(tip);
+    } else {
+        m_hostingStatusLabel->setText(QStringLiteral("hosting: off"));
+        m_hostingStatusLabel->setToolTip(
+            QStringLiteral("payload hosting is off (Payload hosting...)"));
+    }
+}
+
 QJsonObject MainWindow::selectedPayload() const
 {
     if (!m_payloadsTable || m_payloadsTable->currentRow() < 0) {
@@ -4010,6 +4266,205 @@ void MainWindow::onPayloadRowChanged(int row, int)
     }
 }
 
+// Right-click menu on the payloads table. Cobalt Strike style: the menu
+// applies to the row under the cursor — select it first, then offer the
+// full-details dialog plus Download/Delete (the toolbar buttons' actions).
+void MainWindow::showPayloadsMenu(const QPoint &pos)
+{
+    QTableWidgetItem *item = m_payloadsTable->itemAt(pos);
+    if (!item) {
+        return;
+    }
+    m_payloadsTable->setCurrentCell(item->row(), 0);
+
+    QMenu menu(this);
+    auto *detailsAction = menu.addAction(QStringLiteral("Show full details"));
+    detailsAction->setToolTip(QStringLiteral(
+        "The complete build record: sleep technique/mask, transport, "
+        "kill date, debug flag, build log..."));
+    connect(detailsAction, &QAction::triggered, this,
+            [this]() { showPayloadDetails(selectedPayload()); });
+    menu.addSeparator();
+    auto *downloadAction = menu.addAction(QStringLiteral("Download"));
+    connect(downloadAction, &QAction::triggered, this,
+            &MainWindow::downloadPayload);
+    auto *hostingUrlAction = menu.addAction(QStringLiteral("Copy hosting URL"));
+    hostingUrlAction->setToolTip(QStringLiteral(
+        "The payload-hosting URL for this payload (the server's second "
+        "HTTP surface — see the Payload hosting... button)"));
+    connect(hostingUrlAction, &QAction::triggered, this,
+            &MainWindow::copyHostingUrl);
+    auto *deleteAction = menu.addAction(QStringLiteral("Delete"));
+    connect(deleteAction, &QAction::triggered, this,
+            &MainWindow::deletePayload);
+    menu.exec(m_payloadsTable->viewport()->mapToGlobal(pos));
+}
+
+// The "Show full details" dialog: the payload's complete record. The
+// table shows only the ten most useful columns, so everything else the
+// build carries — sleep technique/mask, transport snapshot, debug flag,
+// kill date, the failed build's compiler log — surfaces here.
+void MainWindow::showPayloadDetails(const QJsonObject &payload)
+{
+    if (payload.isEmpty()) {
+        showStatusMessage(QStringLiteral("select a payload first"), 3000);
+        return;
+    }
+    const qint64 id = payload.value(QStringLiteral("id")).toVariant().toLongLong();
+
+    QDialog dialog(this);
+    dialog.setWindowTitle(QStringLiteral("Payload %1 — full details").arg(id));
+    applyWindowFrame(&dialog);
+
+    // Descriptions mirroring the Generate dialog's combo labels, so the
+    // details read the same way the build options were picked.
+    static const QHash<QString, QString> kSleepTechLabels = {
+        {QStringLiteral("win32"), QStringLiteral("win32 — Sleep()")},
+        {QStringLiteral("nt"), QStringLiteral("nt — NtDelayExecution (ntdll)")},
+        {QStringLiteral("sys"), QStringLiteral("sys — RtlGenSystemSleep (advapi32)")},
+        {QStringLiteral("ekko"), QStringLiteral("ekko — ROP on a timer queue (x64)")},
+        {QStringLiteral("zilean"), QStringLiteral("zilean — ROP on registered waits (x64)")},
+        {QStringLiteral("foliage"), QStringLiteral("foliage — ROP on queued APCs (x64)")},
+    };
+    static const QHash<QString, QString> kSleepMaskLabels = {
+        {QStringLiteral("none"), QStringLiteral("none — image stays readable")},
+        {QStringLiteral("xor"), QStringLiteral("xor — single-byte XOR")},
+        {QStringLiteral("rc4"), QStringLiteral("rc4 — SystemFunction032, fresh key per sleep")},
+        {QStringLiteral("aes"), QStringLiteral("aes — AES-256-CTR, fresh key per sleep")},
+        {QStringLiteral("chacha20"), QStringLiteral("chacha20 — RFC 8439 stream, fresh key per sleep")},
+        {QStringLiteral("salsa20"), QStringLiteral("salsa20 — 256-bit key stream, fresh key per sleep")},
+    };
+    // Human-readable size (the Downloads tab's formatting); the exact
+    // byte count follows in parentheses.
+    const auto humanSize = [](qint64 bytes) {
+        if (bytes < 1024) {
+            return QStringLiteral("%1 B").arg(bytes);
+        }
+        double value = double(bytes);
+        static const char *const units[] = {"KiB", "MiB", "GiB", "TiB"};
+        int unit = -1;
+        while (value >= 1024.0 && unit < 3) {
+            value /= 1024.0;
+            ++unit;
+        }
+        return QStringLiteral("%1 %2")
+            .arg(value, 0, 'f', 1)
+            .arg(QLatin1String(units[unit]));
+    };
+
+    // Listener name from the cached listener rows (the server nulls
+    // listener_id when the listener is deleted, so a null here just
+    // means "unattributed"; a missing cache entry shows the raw id).
+    QString listenerText;
+    const QJsonValue listenerIdValue = payload.value(QStringLiteral("listener_id"));
+    if (listenerIdValue.isNull() || listenerIdValue.isUndefined()) {
+        listenerText = QStringLiteral("- (unattributed)");
+    } else {
+        const QString listenerId = listenerIdValue.toString();
+        bool found = false;
+        for (const QJsonValue &value : m_listeners) {
+            const QJsonObject listener = value.toObject();
+            if (listener.value(QStringLiteral("id")).toString() == listenerId) {
+                listenerText = QStringLiteral("%1 (%2)")
+                                   .arg(listener.value(QStringLiteral("name")).toString())
+                                   .arg(listenerId);
+                found = true;
+                break;
+            }
+        }
+        if (!found) {
+            listenerText = QStringLiteral("%1 (no longer in cache)").arg(listenerId);
+        }
+    }
+
+    const QString agentId = payload.value(QStringLiteral("agent_id")).toString();
+    const QString name = payload.value(QStringLiteral("name")).toString();
+    const QString transport = payload.value(QStringLiteral("transport")).toString();
+    const QString dnsDomain = payload.value(QStringLiteral("dns_domain")).toString();
+    const QString sleepTech = payload.value(QStringLiteral("sleep_tech")).toString();
+    const QString sleepMask = payload.value(QStringLiteral("sleep_mask")).toString();
+    const QString killDate = payload.value(QStringLiteral("kill_date")).toString();
+    const qint64 size = payload.value(QStringLiteral("size")).toVariant().toLongLong();
+
+    auto *form = new QFormLayout;
+    // One selectable, word-wrapped label per field so any value can be
+    // copied out of the dialog.
+    const auto addField = [form](const QString &field, const QString &value) {
+        auto *label = new QLabel(value);
+        label->setTextInteractionFlags(Qt::TextSelectableByMouse);
+        label->setWordWrap(true);
+        form->addRow(field, label);
+    };
+    const auto addSection = [form](const QString &title) {
+        auto *label = new QLabel(title);
+        QFont font = label->font();
+        font.setBold(true);
+        label->setFont(font);
+        form->addRow(label); // single-widget row: spans the form
+    };
+
+    addSection(QStringLiteral("Record"));
+    addField(QStringLiteral("ID"), QString::number(id));
+    addField(QStringLiteral("Status"), payload.value(QStringLiteral("status")).toString());
+    addField(QStringLiteral("Listener"), listenerText);
+    addField(QStringLiteral("Agent"),
+             agentId.isEmpty() ? QStringLiteral("- (no check-in yet)") : agentId);
+    addField(QStringLiteral("File name"),
+             name.isEmpty() ? QStringLiteral("- (server default)") : name);
+    addField(QStringLiteral("Artifact"), payload.value(QStringLiteral("artifact")).toString());
+    addField(QStringLiteral("Architecture"), payload.value(QStringLiteral("arch")).toString());
+    addField(QStringLiteral("Size"),
+             QStringLiteral("%1 (%2 bytes)").arg(humanSize(size)).arg(size));
+    addField(QStringLiteral("Created"), payload.value(QStringLiteral("created_at")).toString());
+
+    addSection(QStringLiteral("Build config"));
+    addField(QStringLiteral("Callback"),
+             QStringLiteral("%1:%2")
+                 .arg(payload.value(QStringLiteral("host")).toString())
+                 .arg(QString::number(payload.value(QStringLiteral("port")).toDouble(),
+                                      'f', 0)));
+    addField(QStringLiteral("Transport"),
+             dnsDomain.isEmpty() ? transport
+                                 : QStringLiteral("%1 (zone: %2)").arg(transport, dnsDomain));
+    addField(QStringLiteral("Sleep"),
+             QStringLiteral("%1 s").arg(payload.value(QStringLiteral("sleep")).toInt()));
+    addField(QStringLiteral("Jitter"),
+             QStringLiteral("%1 %").arg(payload.value(QStringLiteral("jitter")).toInt()));
+    addField(QStringLiteral("Sleep technique"),
+             kSleepTechLabels.value(sleepTech, sleepTech));
+    addField(QStringLiteral("Sleep mask"), kSleepMaskLabels.value(sleepMask, sleepMask));
+    addField(QStringLiteral("Debug build"),
+             payload.value(QStringLiteral("debug")).toBool()
+                 ? QStringLiteral("yes — verbose stderr logging baked in")
+                 : QStringLiteral("no"));
+    addField(QStringLiteral("Kill date"),
+             killDate.isEmpty() ? QStringLiteral("-") : killDate);
+
+    // The compiler output tail (populated for failed builds; the row
+    // selection already dumps it to the console).
+    const QString log = payload.value(QStringLiteral("log")).toString();
+    if (!log.isEmpty()) {
+        addSection(QStringLiteral("Build log"));
+        auto *logEdit = new QPlainTextEdit(log);
+        logEdit->setReadOnly(true);
+        logEdit->setMinimumHeight(140);
+        logEdit->setMaximumHeight(220);
+        form->addRow(logEdit); // full-width row under the "Build log" header
+    }
+
+    auto *buttons = new QDialogButtonBox(QDialogButtonBox::Close);
+    buttons->button(QDialogButtonBox::Close)->setDefault(true);
+    // The Close button carries the reject role; either way the dialog
+    // just goes away.
+    connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::accept);
+
+    auto *root = new QVBoxLayout(&dialog);
+    root->addLayout(form);
+    root->addWidget(buttons);
+
+    dialog.exec();
+}
+
 // -------------------------------------------------------------------- bofs
 //
 // Stored COFF objects (docs/protocol.md "BOFs"). Upload manages the
@@ -4028,8 +4483,8 @@ void MainWindow::refreshBofs()
 void MainWindow::onBofsReceived(const QJsonArray &bofs)
 {
     m_bofs = bofs; // cached for the `bof <name>` command resolution
+    updateStatusCounts();
     populateBofsTable(bofs);
-    showStatusMessage(QStringLiteral("%1 bof(s)").arg(bofs.size()), 3000);
 }
 
 void MainWindow::populateBofsTable(const QJsonArray &bofs)
@@ -4181,8 +4636,8 @@ void MainWindow::refreshDotnets()
 void MainWindow::onDotnetsReceived(const QJsonArray &dotnets)
 {
     m_dotnets = dotnets; // cached for the `dotnet <mode> <name>` resolution
+    updateStatusCounts();
     populateDotnetsTable(dotnets);
-    showStatusMessage(QStringLiteral("%1 dotnet(s)").arg(dotnets.size()), 3000);
 }
 
 void MainWindow::populateDotnetsTable(const QJsonArray &dotnets)
@@ -4572,6 +5027,13 @@ void MainWindow::onWsEvent(const QJsonObject &event)
         appendConsole(QStringLiteral("event: payload %1 deleted").arg(payloadId),
                       kLogDebug);
         schedulePayloadRefresh();
+    } else if (type == QLatin1String("hosting_updated")) {
+        // Live echo of a hosting settings change (possibly made by
+        // another client): same object the REST confirmation carries, so
+        // the shared cache updater refreshes the status label — without
+        // its console line, the Event log row covers the echo.
+        applyHostingUpdate(event.value(QStringLiteral("hosting")).toObject(), false);
+        appendConsole(QStringLiteral("event: %1").arg(type), kLogDebug);
     }
 }
 
@@ -4766,6 +5228,34 @@ void MainWindow::recordServerEvent(const QJsonObject &event)
         details = QStringLiteral("payload %1 removed")
                       .arg(QString::number(
                           event.value(QStringLiteral("payload_id")).toDouble(), 'f', 0));
+    } else if (type == QLatin1String("hosting_updated")) {
+        category = QStringLiteral("payloads");
+        label = QStringLiteral("payload hosting updated");
+        const QJsonObject hosting = event.value(QStringLiteral("hosting")).toObject();
+        const QString bindError = hosting.value(QStringLiteral("bind_error")).toString();
+        // Name the endpoint the socket is/was bound to (an empty bind
+        // falls back to the connected host) — same form as the console.
+        const QString bind = hosting.value(QStringLiteral("bind")).toString().trimmed();
+        const QString endpoint = bind.isEmpty()
+            ? hostingReachableHost(hosting, m_host)
+            : bind;
+        const int port = hosting.value(QStringLiteral("port")).toInt();
+        if (!bindError.isEmpty()) {
+            bad = true;
+            details = QStringLiteral("hosting bind error on %1:%2: %3")
+                          .arg(endpoint)
+                          .arg(port)
+                          .arg(bindError);
+        } else if (hosting.value(QStringLiteral("enabled")).toBool()) {
+            details = QStringLiteral("serving on %1:%2 at %3")
+                          .arg(endpoint)
+                          .arg(port)
+                          .arg(hosting.value(QStringLiteral("path")).toString());
+        } else {
+            details = QStringLiteral("hosting off (was bound to %1:%2)")
+                          .arg(endpoint)
+                          .arg(port);
+        }
     } else if (type == QLatin1String("user_login")) {
         category = QStringLiteral("auth");
         label = QStringLiteral("user login");

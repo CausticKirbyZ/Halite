@@ -15,6 +15,8 @@ qt_add_executable(halite_client
     src/filesbrowser.h
     src/graphview.cpp
     src/graphview.h
+    src/hostingdialog.cpp
+    src/hostingdialog.h
     src/wsclient.cpp
     src/wsclient.h
     src/listenerdialog.cpp

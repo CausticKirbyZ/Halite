@@ -16,8 +16,16 @@ module Halite
     getter checkin_task_limit : Int32
     getter max_result_bytes : Int32
     getter implant_dir : String
-    getter build_dir : String
     getter cc : String
+    getter mcp : Bool
+    # Payload hosting (docs/protocol.md "Payload hosting"): the INITIAL
+    # values of the second HTTP surface that serves built payloads by id.
+    # The settings table's `hosting` row is authoritative once it exists
+    # (the client edits it); these seed it on the first run.
+    getter hosting_bind : String
+    getter hosting_port : Int32
+    getter hosting_path : String
+    getter hosting_token : String
     # Parsed contents of the --config file, when one was given (its users
     # and listeners sections are seeded into the database at startup — see
     # Halite.setup). nil when no config file was passed.
@@ -37,7 +45,9 @@ module Halite
                    api_token : String = "", admin_user : String = "", admin_password : String = "",
                    checkin_task_limit : Int32 = 16,
                    max_result_bytes : Int32 = 1_048_576, implant_dir : String = "",
-                   build_dir : String = "", cc : String = "",
+                   build_dir : String = "", cc : String = "", mcp : Bool = false,
+                   hosting_bind : String = "127.0.0.1", hosting_port : Int32 = 8080,
+                   hosting_path : String = "/payloads", hosting_token : String = "",
                    config_file : ServerConfigFile? = nil, config_path : String? = nil)
       @bind = bind
       @port = port
@@ -50,11 +60,40 @@ module Halite
       @checkin_task_limit = checkin_task_limit
       @max_result_bytes = max_result_bytes
       @implant_dir = implant_dir
-      # Built payloads live under <db dir>/payloads unless told otherwise.
-      @build_dir = build_dir.empty? ? File.join(File.dirname(File.expand_path(db_path)), "payloads") : build_dir
+      # Stored raw; #build_dir computes the <db dir>/payloads default on
+      # read so it tracks the final db_path (see .from_cli).
+      @build_dir = build_dir
       @cc = cc
+      # MCP endpoint at /api/v1/mcp (see mcp_tools.cr): operator API-key
+      # authenticated, off unless a config file / env / flag turns it on.
+      @mcp = mcp
+      # Payload hosting seeds (see PayloadHostingServer): the settings
+      # table's `hosting` row wins once it exists.
+      @hosting_bind = hosting_bind
+      @hosting_port = hosting_port
+      @hosting_path = hosting_path
+      @hosting_token = hosting_token
       @config_file = config_file
       @config_path = config_path
+    end
+
+    # Built payloads live under <dir of db>/payloads unless told otherwise.
+    # Computed on every read rather than materialized in #initialize:
+    # .from_cli layers --db over a base Config built from env/file defaults,
+    # and that base's placeholder db path ("halite.db") must not pin the
+    # default before the flag gets a chance to move the database.
+    def build_dir : String
+      return @build_dir unless @build_dir.empty?
+      File.join(File.dirname(File.expand_path(@db_path)), "payloads")
+    end
+
+    # The configured value BEFORE the default is applied. .from_cli layers
+    # it over the base Config so an unset build_dir stays unset there (and
+    # the final Config derives it from the final db_path — see #build_dir).
+    # Public only because class methods cannot call private instance
+    # methods; not part of the normal configuration surface.
+    def raw_build_dir : String
+      @build_dir
     end
 
     # Environment-derived configuration. *file* (when given) sits between
@@ -67,6 +106,17 @@ module Halite
       port = ENV["HALITE_PORT"]? || file.try(&.port).try(&.to_s) || "3000"
       task_limit = ENV["HALITE_TASK_LIMIT"]? || file.try(&.checkin_task_limit).try(&.to_s) || "16"
       max_result = ENV["HALITE_MAX_RESULT"]? || file.try(&.max_result_bytes).try(&.to_s) || "1048576"
+      hosting_port = ENV["HALITE_HOSTING_PORT"]? || file.try(&.hosting_port).try(&.to_s) || "8080"
+      # Boolean settings: the config file already carries a parsed Bool, the
+      # environment string goes through the strict parse.
+      mcp =
+        if (raw = ENV["HALITE_MCP"]?)
+          parse_bool(raw, "HALITE_MCP")
+        elsif (v = file.try(&.mcp))
+          v
+        else
+          false
+        end
       new(
         bind: ENV["HALITE_BIND"]? || file.try(&.bind) || "127.0.0.1",
         port: port.to_i,
@@ -79,6 +129,11 @@ module Halite
         implant_dir: ENV["HALITE_IMPLANT_DIR"]? || file.try(&.implant_dir) || "",
         build_dir: ENV["HALITE_BUILD_DIR"]? || file.try(&.build_dir) || "",
         cc: ENV["HALITE_CC"]? || file.try(&.cc) || "",
+        mcp: mcp,
+        hosting_bind: ENV["HALITE_HOSTING_BIND"]? || file.try(&.hosting_bind) || "127.0.0.1",
+        hosting_port: hosting_port.to_i,
+        hosting_path: ENV["HALITE_HOSTING_PATH"]? || file.try(&.hosting_path) || "/payloads",
+        hosting_token: ENV["HALITE_HOSTING_TOKEN"]? || file.try(&.hosting_token) || "",
         config_file: file,
         config_path: file ? config_path : nil,
       )
@@ -112,8 +167,16 @@ module Halite
       checkin_task_limit = base.checkin_task_limit
       max_result_bytes = base.max_result_bytes
       implant_dir = base.implant_dir
-      build_dir = base.build_dir
+      # Raw (pre-default) value: base.build_dir would already carry the
+      # <db dir>/payloads default computed from the base's placeholder db
+      # path, pinning it even when --db below moves the database.
+      build_dir = base.raw_build_dir
       cc = base.cc
+      mcp = base.mcp
+      hosting_bind = base.hosting_bind
+      hosting_port = base.hosting_port
+      hosting_path = base.hosting_path
+      hosting_token = base.hosting_token
 
       parser = OptionParser.new do |opts|
         opts.banner = "Usage: Halite [options]"
@@ -171,6 +234,31 @@ module Halite
                 "mingw compiler for payload builds, overrides the per-arch default (default: #{base.cc}; env HALITE_CC)") do |value|
           cc = value
         end
+        opts.on("--mcp",
+                "serve the MCP endpoint at /api/v1/mcp (default: #{base.mcp}; env HALITE_MCP)") do
+          mcp = true
+        end
+        opts.on("--no-mcp",
+                "disable the MCP endpoint (overrides HALITE_MCP)") do
+          mcp = false
+        end
+        opts.separator ""
+        opts.on("--hosting-bind HOST",
+                "payload hosting bind address (default: #{base.hosting_bind}; env HALITE_HOSTING_BIND)") do |value|
+          hosting_bind = value
+        end
+        opts.on("--hosting-port PORT",
+                "payload hosting port, 1-65535 (default: #{base.hosting_port}; env HALITE_HOSTING_PORT)") do |value|
+          hosting_port = Config.parse_int(value, "--hosting-port")
+        end
+        opts.on("--hosting-path PATH",
+                "payload hosting URL path (default: #{base.hosting_path}; env HALITE_HOSTING_PATH)") do |value|
+          hosting_path = value
+        end
+        opts.on("--hosting-token TOKEN",
+                "payload hosting ?token= value, empty = open (env HALITE_HOSTING_TOKEN)") do |value|
+          hosting_token = value
+        end
         opts.separator ""
         opts.on("--example-config [FORMAT]",
                 "print an example config file and exit (FORMAT: json|yaml, default: yaml)") do |format|
@@ -198,6 +286,11 @@ module Halite
         implant_dir: implant_dir,
         build_dir: build_dir,
         cc: cc,
+        mcp: mcp,
+        hosting_bind: hosting_bind,
+        hosting_port: hosting_port,
+        hosting_path: hosting_path,
+        hosting_token: hosting_token,
         config_file: file,
         config_path: file ? config_path : nil,
       )
@@ -232,6 +325,18 @@ module Halite
       parsed
     end
 
+    # Strict boolean parse for an env-sourced value: "true"/"false" only
+    # (no truthy/falsy variants — a typo should not silently flip a
+    # feature on). Config-file values are already typed Bools.
+    def self.parse_bool(value : String, name : String) : Bool
+      case value
+      when "true"  then true
+      when "false" then false
+      else
+        raise ArgumentError.new("invalid #{name}: #{value.inspect} (expected true or false)")
+      end
+    end
+
     def validate! : Nil
       raise ArgumentError.new("bind address must not be empty") if bind.empty?
       unless (1..65_535).includes?(port)
@@ -244,6 +349,13 @@ module Halite
       end
       if max_result_bytes < 1
         raise ArgumentError.new("max result bytes must be positive (got #{max_result_bytes})")
+      end
+      raise ArgumentError.new("hosting bind must not be empty") if hosting_bind.empty?
+      unless (1..65_535).includes?(hosting_port)
+        raise ArgumentError.new("hosting port #{hosting_port} out of range (must be 1-65535)")
+      end
+      if (err = Halite.validate_hosting_path(hosting_path))
+        raise ArgumentError.new("hosting path: #{err}")
       end
     end
   end

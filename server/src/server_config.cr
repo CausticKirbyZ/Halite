@@ -28,6 +28,18 @@ module Halite
     property build_dir : String?
     property cc : String?
 
+    # Serve the MCP endpoint (Streamable HTTP) at /api/v1/mcp, guarded by
+    # the operator API keys (see mcp_tools.cr). nil = off.
+    property mcp : Bool?
+
+    # Payload hosting seeds (docs/protocol.md "Payload hosting"): the
+    # settings table's `hosting` row is authoritative once it exists;
+    # these seed it on the first run. nil = built-in default.
+    property hosting_bind : String?
+    property hosting_port : Int32?
+    property hosting_path : String?
+    property hosting_token : String?
+
     # Operator accounts seeded into the settings users section. Passwords
     # are bcrypt-hashed on load; an existing username has its password
     # (and api_key, when given) re-applied (see Settings#upsert_user).
@@ -57,7 +69,9 @@ module Halite
     def initialize(
       @bind = nil, @port = nil, @db_path = nil, @api_token = nil,
       @checkin_task_limit = nil, @max_result_bytes = nil,
-      @implant_dir = nil, @build_dir = nil, @cc = nil,
+      @implant_dir = nil, @build_dir = nil, @cc = nil, @mcp = nil,
+      @hosting_bind = nil, @hosting_port = nil, @hosting_path = nil,
+      @hosting_token = nil,
       @users = [] of UserEntry, @listeners = [] of ListenerEntry,
       @webhooks = [] of WebhookEntry,
     )
@@ -170,6 +184,10 @@ module Halite
       new(
         bind: "127.0.0.1",
         port: 3000,
+        mcp: true,
+        hosting_bind: "127.0.0.1",
+        hosting_port: 8080,
+        hosting_path: "/payloads",
         users: [
           UserEntry.new(username: "admin", password: "change-me"),
           UserEntry.new(username: "ops", password: "another-change-me", api_key: "fixed-api-key-here"),
@@ -262,6 +280,16 @@ module Halite
         if (err = Halite.validate_webhook_template(hook.template))
           raise ArgumentError.new("#{label}: #{err}")
         end
+      end
+
+      if (bind = hosting_bind) && bind.strip.empty?
+        raise ArgumentError.new("config hosting: bind must not be empty")
+      end
+      if (port = hosting_port) && !(1..65_535).includes?(port)
+        raise ArgumentError.new("config hosting: port #{port} out of range (must be 1-65535)")
+      end
+      if (path = hosting_path) && (err = Halite.validate_hosting_path(path))
+        raise ArgumentError.new("config hosting: #{err}")
       end
     end
 

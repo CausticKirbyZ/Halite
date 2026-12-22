@@ -27,4 +27,6 @@ dependencies:
     version: ~> 0.1.1
   crystal-argon2:
     github: sushichain/crystal-argon2
-    
+  mcp:
+    github: threez/mcp.cr
+    version: ~> 1.0

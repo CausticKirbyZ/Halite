@@ -29,7 +29,9 @@ BUILD ?= build
 OUT   ?= $(BUILD)/geode.exe
 
 SRC = src/main.c src/util.c src/wire.c src/pic_api.c src/pic_alloc.c src/pic_fmt.c \
-      src/pic_mem.c src/sleep.c src/transport.c src/http.c src/tcp.c src/dns.c \
+      src/pic_mem.c src/sleep.c src/sleep_mask.c src/sleep_cipher.c src/sleep_rop.c \
+      src/transport.c \
+      src/http.c src/tcp.c src/dns.c \
       src/tasks.c src/keylog.c src/pivot.c src/bof.c src/dotnet.c src/token.c
 OBJ = $(SRC:src/%.c=$(BUILD)/%.o)
 
@@ -164,7 +166,10 @@ $(BUILD)/pic_alloc.o $(PIC_BUILD)/pic_alloc.o: src/pic_alloc.c src/pic_alloc.h s
 $(BUILD)/wire.o $(PIC_BUILD)/wire.o: src/wire.c src/wire.h
 $(BUILD)/pic_fmt.o $(PIC_BUILD)/pic_fmt.o: src/pic_fmt.c src/pic_fmt.h
 $(BUILD)/pic_mem.o $(PIC_BUILD)/pic_mem.o: src/pic_mem.c src/pic_mem.h src/pic_alloc.h src/pic_fmt.h
-$(BUILD)/sleep.o $(PIC_BUILD)/sleep.o: src/sleep.c src/sleep.h src/pic_api.h
+$(BUILD)/sleep.o $(PIC_BUILD)/sleep.o: src/sleep.c src/sleep.h src/pic_api.h src/sleep_mask.h src/sleep_modes.h src/sleep_rop.h
+$(BUILD)/sleep_mask.o $(PIC_BUILD)/sleep_mask.o: src/sleep_mask.c src/sleep_mask.h src/sleep_modes.h src/sleep_cipher.h src/keylog.h src/pivot.h src/pic_api.h
+$(BUILD)/sleep_cipher.o $(PIC_BUILD)/sleep_cipher.o: src/sleep_cipher.c src/sleep_cipher.h src/sleep_modes.h
+$(BUILD)/sleep_rop.o $(PIC_BUILD)/sleep_rop.o: src/sleep_rop.c src/sleep_rop.h src/pic_api.h src/sleep_mask.h src/sleep_modes.h src/sleep_cipher.h
 $(BUILD)/transport.o $(PIC_BUILD)/transport.o: src/transport.c src/implant.h src/transport.h src/wire.h src/http.h src/tcp.h src/dns.h src/pic_api.h
 $(BUILD)/http.o $(PIC_BUILD)/http.o: src/http.c src/implant.h src/util.h src/transport.h src/wire.h src/http.h src/pic_api.h
 $(BUILD)/tcp.o $(PIC_BUILD)/tcp.o: src/tcp.c src/implant.h src/util.h src/transport.h src/wire.h src/tcp.h src/pic_api.h

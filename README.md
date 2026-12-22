@@ -11,7 +11,9 @@ A small command-and-control stack in three pieces:
 The wire contracts are documented in [`docs/protocol.md`](docs/protocol.md):
 the operator API is JSON over HTTP/1.1 under `/api/v1`; the implant ↔ server
 check-in path speaks a binary Halite TLV protocol (no JSON, no base64 on the
-wire).
+wire). An optional MCP endpoint (`mcp: true`, docs/protocol.md "MCP
+endpoint") mirrors the operator API onto MCP tools at `/api/v1/mcp`,
+authenticated by the same operator API keys.
 
 ## Quick start
 

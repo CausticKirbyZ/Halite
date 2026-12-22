@@ -15,6 +15,10 @@ module Halite
   TEST_TCP_PORT = 39_326
   # Dedicated port for the pivot relay spec (same raw-tcp socket shape).
   TEST_TCP_PORT2 = 39_327
+  # Ports for the payload-hosting specs (the second HTTP surface): the
+  # seeded/default one and the rebind target.
+  TEST_HOSTING_PORT  = 39_328
+  TEST_HOSTING_PORT2 = 39_329
   TEST_TOKEN = "test-token"
   # The users-section bootstrap account of the spec server (see
   # Settings#ensure_bootstrap). Credentials are fixed so login specs can
@@ -93,6 +97,11 @@ module Halite
       checkin_task_limit: 4,
       implant_dir: implant_tree_for_specs,
       build_dir: temp_dir("halite_builds"),
+      mcp: true,
+      # The hosting settings row seeds from this on the first run, so the
+      # specs get their own port instead of the production default.
+      hosting_bind: "127.0.0.1",
+      hosting_port: TEST_HOSTING_PORT,
     )
     setup(config)
     spawn do

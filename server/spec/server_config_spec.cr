@@ -14,6 +14,7 @@ def with_config_file(name : String, content : String)
 end
 
 SAMPLE_JSON = %({"bind": "10.1.2.3", "port": 39610, "db_path": "/tmp/cfg.db",
+  "mcp": true,
   "users": [
     {"username": "alice", "password": "pw-alice"},
     {"username": "bob", "password": "pw-bob", "api_key": "bob-key"}
@@ -29,6 +30,7 @@ SAMPLE_YAML = <<-YAML
   bind: 10.1.2.3
   port: 39610
   db_path: /tmp/cfg.db
+  mcp: true
   users:
     - username: alice
       password: pw-alice
@@ -68,6 +70,7 @@ describe Halite::ServerConfigFile do
       file.bind.should eq "10.1.2.3"
       file.port.should eq 39610
       file.db_path.should eq "/tmp/cfg.db"
+      file.mcp.should eq true
       file.users.map(&.username).should eq ["alice", "bob"]
       file.users[1].api_key.should eq "bob-key"
       file.users[0].api_key.should be_nil
@@ -87,9 +90,25 @@ describe Halite::ServerConfigFile do
       file = Halite::ServerConfigFile.parse(path)
       file.bind.should eq "10.1.2.3"
       file.port.should eq 39610
+      file.mcp.should eq true
       file.users.map(&.username).should eq ["alice", "bob"]
       file.listeners[1].domain.should eq "cfg.example"
       file.validate!
+    end
+  end
+
+  it "reads the mcp switch from both formats (omitted = nil)" do
+    with_config_file("mcp-on.json", %({"mcp": true})) do |path|
+      Halite::ServerConfigFile.parse(path).mcp.should eq true
+    end
+    with_config_file("mcp-off.json", %({"mcp": false})) do |path|
+      Halite::ServerConfigFile.parse(path).mcp.should eq false
+    end
+    with_config_file("mcp-off.yaml", "mcp: false\n") do |path|
+      Halite::ServerConfigFile.parse(path).mcp.should eq false
+    end
+    with_config_file("mcp-absent.json", %({"bind": "127.0.0.1"})) do |path|
+      Halite::ServerConfigFile.parse(path).mcp.should be_nil
     end
   end
 
@@ -326,6 +345,7 @@ describe Halite::ServerConfigFile do
 
       yaml = example.render("yaml")
       yaml.should contain "users:"
+      yaml.should contain "mcp: true"
       Halite::ServerConfigFile.from_yaml(yaml).users.size.should eq 2
       # The example carries a webhook entry too (round-trips in YAML).
       yaml_hooks = Halite::ServerConfigFile.from_yaml(yaml).webhooks
@@ -334,6 +354,7 @@ describe Halite::ServerConfigFile do
 
       json = example.render("json")
       json.should contain %("users")
+      json.should contain %("mcp")
       Halite::ServerConfigFile.from_json(json).listeners.size.should eq 2
       Halite::ServerConfigFile.from_json(json).webhooks.size.should eq 1
 

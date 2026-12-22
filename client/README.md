@@ -20,12 +20,14 @@ cmake --build build -j
    and the **password** — the server exchanges them for an operator API
    key and the client connects (REST + event hub) right away. The last
    URL and username are remembered via QSettings.
-2. The status bar carries the connection string (**user - server:port**)
-   on the same line as the transient "N agent(s)" messages (permanent
-   side, so a message never hides it): **green** while the event hub is
-   connected, **red** once it drops (the WebSocket reconnects on its own
-   with exponential backoff). File ▸ **Connect** re-runs the connection
-   with the login credentials.
+2. The status bar carries the cached counts (**Listeners: # | Agents: # |
+   Bofs: # | .Net: # | Payloads: #**) alongside the connection string
+   (**user - host:port**) and, while payload hosting is serving,
+   **PldSrv: On**. Transient messages share the line without hiding those
+   labels. The connection is **green** while the event hub is connected and
+   **red** once it drops (the WebSocket reconnects on its own with
+   exponential backoff). File ▸ **Connect** re-runs the connection with the
+   login credentials.
 3. **Agents** tab (the first tab) — the implant list. Everything about an
    agent lives in its row: ID, name, status, hostname, user, IP, last
    seen, sleep, pending tasks. Select a row and the command bar pops up
@@ -196,7 +198,7 @@ HALITE_SHOT=/tmp/shot.png QT_QPA_PLATFORM=offscreen ./build/halite_client
 
 ```
 src/main.cpp           application entry
-src/mainwindow.*       operator UI: menu bar (File/Edit/View with per-tab toggles), Agents/Event log/Jobs/Listeners/Payloads/BOFs/Dotnet/Graph tabs, bottom tab pane (Console/Files/Processes/Screenshots/Downloads), command bar, agent quick actions, status-bar connection indicator (green/red)
+src/mainwindow.*       operator UI: menu bar (File/Edit/View with per-tab toggles), Agents/Event log/Jobs/Listeners/Payloads/BOFs/Dotnet/Graph tabs, bottom tab pane (Console/Files/Processes/Screenshots/Downloads), command bar, agent quick actions, status-bar collection counts + connection/hosting indicators
 src/filesbrowser.*     Files tab: lazy enum_dir directory browser (greyed unknown folders) + sortable file list + path box
 src/processtree.*      Processes tab: ps output parsed into a nested process tree
 src/screenshotsviewer.* Bottom-pane Screenshots tab: thumbnail gallery of an agent's screenshot captures + full-size view

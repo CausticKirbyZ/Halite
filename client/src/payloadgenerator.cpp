@@ -73,6 +73,50 @@ PayloadGeneratorDialog::PayloadGeneratorDialog(const QJsonArray &listeners,
     m_jitterEdit->setToolTip(QStringLiteral("jitter percent, 0-100"));
     form->addRow(QStringLiteral("Jitter (%)"), m_jitterEdit);
 
+    m_sleepTechCombo = new QComboBox;
+    m_sleepTechCombo->addItem(QStringLiteral("win32 — Sleep()"),
+                              QStringLiteral("win32"));
+    m_sleepTechCombo->addItem(QStringLiteral("nt — NtDelayExecution (ntdll)"),
+                              QStringLiteral("nt"));
+    m_sleepTechCombo->addItem(QStringLiteral("sys — RtlGenSystemSleep (advapi32)"),
+                              QStringLiteral("sys"));
+    m_sleepTechCombo->addItem(QStringLiteral("ekko — ROP on a timer queue (x64)"),
+                              QStringLiteral("ekko"));
+    m_sleepTechCombo->addItem(QStringLiteral("zilean — ROP on registered waits (x64)"),
+                              QStringLiteral("zilean"));
+    m_sleepTechCombo->addItem(QStringLiteral("foliage — ROP on queued APCs (x64)"),
+                              QStringLiteral("foliage"));
+    m_sleepTechCombo->setToolTip(QStringLiteral(
+        "Windows primitive the beacon sleeps through.\n"
+        "win32/nt/sys are direct waits; ekko/zilean/foliage move the wait\n"
+        "onto a delivery thread and run it through forged ROP chains that\n"
+        "optionally encrypt the image while it waits (x64 only - x86 falls\n"
+        "back to win32). Every technique degrades to Sleep() if its\n"
+        "primitives are unavailable."));
+    form->addRow(QStringLiteral("Sleep technique"), m_sleepTechCombo);
+
+    m_sleepMaskCombo = new QComboBox;
+    m_sleepMaskCombo->addItem(QStringLiteral("none — image stays readable"),
+                              QStringLiteral("none"));
+    m_sleepMaskCombo->addItem(QStringLiteral("xor — single-byte XOR"),
+                              QStringLiteral("xor"));
+    m_sleepMaskCombo->addItem(QStringLiteral("rc4 — SystemFunction032, fresh key per sleep"),
+                              QStringLiteral("rc4"));
+    m_sleepMaskCombo->addItem(QStringLiteral("aes — AES-256-CTR, fresh key per sleep"),
+                              QStringLiteral("aes"));
+    m_sleepMaskCombo->addItem(QStringLiteral("chacha20 — RFC 8439 stream, fresh key per sleep"),
+                              QStringLiteral("chacha20"));
+    m_sleepMaskCombo->addItem(QStringLiteral("salsa20 — 256-bit key stream, fresh key per sleep"),
+                              QStringLiteral("salsa20"));
+    m_sleepMaskCombo->setToolTip(QStringLiteral(
+        "Encrypts the implant image in memory while it sleeps, so a memory\n"
+        "dump taken mid-sleep shows an opaque blob (Havoc-style). The ROP\n"
+        "techniques carry their own in-chain cipher of the same mode\n"
+        "(rc4 runs the external SystemFunction032; the rest run an\n"
+        "in-image cipher pass). Masking is skipped while a pivot listener\n"
+        "or keylog session is running."));
+    form->addRow(QStringLiteral("Sleep mask"), m_sleepMaskCombo);
+
     m_nameEdit = new QLineEdit;
     m_nameEdit->setPlaceholderText(
         QStringLiteral("empty = geode.exe / geode.ps1 (download file name)"));
@@ -265,6 +309,14 @@ QJsonObject PayloadGeneratorDialog::options() const
     const QString killDate = m_killDateEdit->text().trimmed();
     if (!killDate.isEmpty()) {
         options.insert(QStringLiteral("kill_date"), killDate);
+    }
+    const QString sleepTech = m_sleepTechCombo->currentData().toString();
+    if (sleepTech != QLatin1String("win32")) {
+        options.insert(QStringLiteral("sleep_tech"), sleepTech);
+    }
+    const QString sleepMask = m_sleepMaskCombo->currentData().toString();
+    if (sleepMask != QLatin1String("none")) {
+        options.insert(QStringLiteral("sleep_mask"), sleepMask);
     }
     if (m_debugCheck->isChecked()) {
         options.insert(QStringLiteral("debug"), true);

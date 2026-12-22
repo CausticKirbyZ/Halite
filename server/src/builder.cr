@@ -221,6 +221,16 @@ module Halite
           # dns: TXT queries to a nameserver) are baked in explicitly.
           io << " -DHALITE_TRANSPORT='\"" << payload.transport << "\"'"
         end
+        unless payload.sleep_tech == "win32"
+          # Sleep obfuscation (implant/src/sleep.h): non-default wait
+          # primitive (nt/sys/ekko/zilean/foliage) baked in explicitly.
+          io << " -DHALITE_SLEEP_TECH='\"" << payload.sleep_tech << "\"'"
+        end
+        unless payload.sleep_mask == "none"
+          # In-memory mask axis (xor/rc4) around the sleep window; the ROP
+          # techniques carry their own in-chain RC4 when this is non-none.
+          io << " -DHALITE_SLEEP_MASK='\"" << payload.sleep_mask << "\"'"
+        end
         if payload.transport == "dns"
           # DNS payloads talk TXT queries to the nameserver: the zone
           # domain rides along as a define.

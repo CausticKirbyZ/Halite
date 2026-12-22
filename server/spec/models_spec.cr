@@ -3,7 +3,8 @@ require "../src/models"
 
 # Listener/Agent mix in JSON::Serializable / YAML::Serializable so rows
 # round-trip through the JSON/YAML forms the API and config file speak;
-# from_rs stays the row-based constructor. These specs pin both directions.
+# DB::Serializable maps their database rows by column name. These specs pin
+# both directions.
 def build_listener(kind : String = "http", domain : String? = nil,
                    sleep : Int32 = 30, jitter : Int32 = 20)
   Halite::Listener.new(

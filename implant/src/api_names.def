@@ -46,9 +46,21 @@ HALITE_API(CreateEventA)
 HALITE_API(SetEvent)
 HALITE_API(ResetEvent)
 HALITE_API(CloseHandle)
+/* sleep_mask/sleep_rop: sleep-time memory encryption + the ROP sleep
+ * techniques. CreateTimerQueue* delivers the ekko chain, ExitThread is
+ * the foliage chain's terminal step. Position is load-bearing: implant_api
+ * in pic_api.h mirrors this list field-for-field. */
+HALITE_API(CreateTimerQueue)
+HALITE_API(CreateTimerQueueTimer)
+HALITE_API(DeleteTimerQueueEx)
+HALITE_API(ExitThread)
 HALITE_API(CreateProcessA)
 HALITE_API(OpenProcess)
 HALITE_API(TerminateProcess)
+/* sleep_rop (foliage): kills the chain thread when APC queuing fails
+ * half-way. Position is load-bearing: implant_api in pic_api.h mirrors
+ * this list field-for-field. */
+HALITE_API(TerminateThread)
 HALITE_API(GetExitCodeProcess)
 HALITE_API(GetCurrentProcessId)
 HALITE_API(GetCurrentProcess)
@@ -85,6 +97,7 @@ HALITE_API(GetNativeSystemInfo)
 HALITE_API(VirtualAlloc)
 HALITE_API(VirtualFree)
 HALITE_API(VirtualAllocEx)
+HALITE_API(VirtualProtect)
 HALITE_API(WriteProcessMemory)
 HALITE_API(MultiByteToWideChar)
 HALITE_API(WideCharToMultiByte)
@@ -116,11 +129,29 @@ HALITE_API_MOD(LookupAccountSidA, advapi32)
 HALITE_API_MOD(GetSidSubAuthority, advapi32)
 HALITE_API_MOD(GetSidSubAuthorityCount, advapi32)
 HALITE_API_MOD(RtlGenSystemSleep, advapi32)
+/* sleep_mask/sleep_rop: advapi32's undocumented RC4 (SystemFunction032 /
+ * Rc4Encrypt) - the whole-image cipher for sleep obfuscation. */
+HALITE_API_MOD(SystemFunction032, advapi32)
 
 /* ---- ntdll.dll ---- */
 HALITE_API_MOD(NtDelayExecution, ntdll)
 HALITE_API_MOD(NtUnmapViewOfSection, ntdll)
 HALITE_API_MOD(NtQueryInformationProcess, ntdll)
+/* sleep_rop: the ROP sleep chains deliver forged CONTEXTs through
+ * NtContinue - as a timer callback (ekko), a registered wait callback
+ * (zilean) or a queued user APC (foliage, propagated step-to-step via
+ * NtTestAlert). NtSignalAndWaitForSingleObject parks the beacon thread
+ * atomically (signal the chain's gate + wait for the chain thread).
+ * Position is load-bearing: implant_api in pic_api.h mirrors this list
+ * field-for-field. */
+HALITE_API_MOD(RtlCaptureContext, ntdll)
+HALITE_API_MOD(NtContinue, ntdll)
+HALITE_API_MOD(NtQueueApcThread, ntdll)
+HALITE_API_MOD(NtTestAlert, ntdll)
+HALITE_API_MOD(NtSignalAndWaitForSingleObject, ntdll)
+HALITE_API_MOD(RtlRegisterWait, ntdll)
+HALITE_API_MOD(RtlUnregisterWait, ntdll)
+HALITE_API_MOD(NtAlertResumeThread, ntdll)
 
 /* ---- gdi32.dll / user32.dll (screenshots) ---- */
 HALITE_API_MOD(CreateCompatibleDC, gdi32)

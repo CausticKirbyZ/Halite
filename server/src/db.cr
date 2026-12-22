@@ -9,11 +9,13 @@ module Halite
   class Store
     getter db : DB::Database
 
-    AGENT_COLUMNS    = "a.id, a.name, a.key, a.status, a.tags, a.notes, a.hostname, a.username, a.ip, a.os_info, a.first_seen, a.last_seen, a.sleep, a.jitter, a.listener_id, a.parent_agent_id, (SELECT COUNT(*) FROM tasks t WHERE t.agent_id = a.id AND t.status = 'queued')"
+    # DB::Serializable maps rows by column name (strict): computed columns
+    # carry AS aliases matching the struct fields they feed.
+    AGENT_COLUMNS    = "a.id, a.name, a.key, a.status, a.tags, a.notes, a.hostname, a.username, a.ip, a.os_info, a.first_seen, a.last_seen, a.sleep, a.jitter, a.listener_id, a.parent_agent_id, (SELECT COUNT(*) FROM tasks t WHERE t.agent_id = a.id AND t.status = 'queued') AS pending_tasks"
     TASK_COLUMNS     = "id, agent_id, type, args, status, created_at, dispatched_at, completed_at"
     LOOP_COLUMNS     = "id, agent_id, type, args, count, interval_sec, iteration, status, created_at, next_run_at"
-    PAYLOAD_COLUMNS  = "id, agent_id, listener_id, artifact, arch, host, port, sleep, jitter, name, status, size, log, created_at, transport, dns_domain, debug, kill_date"
-    LISTENER_COLUMNS = "l.id, l.name, l.host, l.port, l.sleep, l.jitter, l.enabled, l.notes, l.created_at, l.kind, l.domain, (SELECT COUNT(*) FROM agents a WHERE a.listener_id = l.id), (SELECT COUNT(*) FROM payloads p WHERE p.listener_id = l.id)"
+    PAYLOAD_COLUMNS  = "id, agent_id, listener_id, artifact, arch, host, port, sleep, jitter, name, status, size, log, created_at, transport, dns_domain, debug, kill_date, sleep_tech, sleep_mask"
+    LISTENER_COLUMNS = "l.id, l.name, l.host, l.port, l.sleep, l.jitter, l.enabled, l.notes, l.created_at, l.kind, l.domain, (SELECT COUNT(*) FROM agents a WHERE a.listener_id = l.id) AS agent_count, (SELECT COUNT(*) FROM payloads p WHERE p.listener_id = l.id) AS payload_count"
     WEBHOOK_COLUMNS  = "id, name, url, events, template, enabled, created_at"
     BOF_COLUMNS      = "id, name, sha256, size, created_at"
     DOTNET_COLUMNS   = "id, name, sha256, size, created_at"
@@ -73,6 +75,16 @@ module Halite
       # -DHALITE_KILL_EPOCH; the implant exits cleanly on/after it.
       unless table_has_column?("payloads", "kill_date")
         db.exec "ALTER TABLE payloads ADD COLUMN kill_date TEXT"
+      end
+      # Sleep obfuscation: the wait primitive (-DHALITE_SLEEP_TECH:
+      # win32/nt/sys/ekko/zilean/foliage) and the in-memory mask axis
+      # (-DHALITE_SLEEP_MASK: none/xor/rc4/aes/chacha20/salsa20) baked
+      # at build time.
+      unless table_has_column?("payloads", "sleep_tech")
+        db.exec "ALTER TABLE payloads ADD COLUMN sleep_tech TEXT NOT NULL DEFAULT 'win32'"
+      end
+      unless table_has_column?("payloads", "sleep_mask")
+        db.exec "ALTER TABLE payloads ADD COLUMN sleep_mask TEXT NOT NULL DEFAULT 'none'"
       end
       # Beacon->beacon pivot attribution (docs/protocol.md "Pivoting"): the
       # agent that relayed this one's first check-in through its pivot
@@ -150,9 +162,9 @@ module Halite
 
       db.exec "PRAGMA foreign_keys=OFF"
       db.transaction do
-        # transport/dns_domain/debug/kill_date were added by migrate_columns
-        # (which runs first) — the rebuild has to carry them over or they
-        # vanish.
+        # transport/dns_domain/debug/kill_date/sleep_tech/sleep_mask were
+        # added by migrate_columns (which runs first) — the rebuild has to
+        # carry them over or they vanish.
         db.exec <<-SQL
           CREATE TABLE payloads_rebuild (
             id          INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -172,18 +184,20 @@ module Halite
             transport   TEXT NOT NULL DEFAULT 'http',
             dns_domain  TEXT,
             debug       INTEGER NOT NULL DEFAULT 0,
-            kill_date   TEXT
+            kill_date   TEXT,
+            sleep_tech  TEXT NOT NULL DEFAULT 'win32',
+            sleep_mask  TEXT NOT NULL DEFAULT 'none'
           )
         SQL
         db.exec <<-SQL
           INSERT INTO payloads_rebuild
             (id, agent_id, listener_id, artifact, arch, host, port, sleep,
              jitter, name, status, size, log, created_at, transport, dns_domain,
-             debug, kill_date)
+             debug, kill_date, sleep_tech, sleep_mask)
           SELECT
             id, agent_id, listener_id, artifact, arch, host, port, sleep,
             jitter, name, status, size, log, created_at, transport, dns_domain,
-            debug, kill_date
+            debug, kill_date, sleep_tech, sleep_mask
           FROM payloads
         SQL
         db.exec "DROP TABLE payloads"
@@ -279,7 +293,9 @@ module Halite
         transport  TEXT NOT NULL DEFAULT 'http',
         dns_domain TEXT,
         debug      INTEGER NOT NULL DEFAULT 0,
-        kill_date  TEXT
+        kill_date  TEXT,
+        sleep_tech TEXT NOT NULL DEFAULT 'win32',
+        sleep_mask TEXT NOT NULL DEFAULT 'none'
       );
       CREATE INDEX IF NOT EXISTS idx_payloads_agent ON payloads(agent_id, id);
 
@@ -496,21 +512,15 @@ module Halite
     end
 
     def listener(id : String) : Listener?
-      row_for("SELECT #{LISTENER_COLUMNS} FROM listeners l WHERE l.id = ? LIMIT 1", [id] of DB::Any) { |rs| Listener.from_rs(rs) }
+      db.query_one?("SELECT #{LISTENER_COLUMNS} FROM listeners l WHERE l.id = ? LIMIT 1", id, as: Listener)
     end
 
     def listener_by_name(name : String) : Listener?
-      row_for("SELECT #{LISTENER_COLUMNS} FROM listeners l WHERE l.name = ? LIMIT 1", [name] of DB::Any) { |rs| Listener.from_rs(rs) }
+      db.query_one?("SELECT #{LISTENER_COLUMNS} FROM listeners l WHERE l.name = ? LIMIT 1", name, as: Listener)
     end
 
     def list_listeners : Array(Listener)
-      listeners = [] of Listener
-      db.query("SELECT #{LISTENER_COLUMNS} FROM listeners l ORDER BY l.name") do |rs|
-        rs.each do
-          listeners << Listener.from_rs(rs)
-        end
-      end
-      listeners
+      db.query_all("SELECT #{LISTENER_COLUMNS} FROM listeners l ORDER BY l.name", as: Listener)
     end
 
     # Partial update; nil fields are left alone. *enabled* takes a Bool so
@@ -584,21 +594,15 @@ module Halite
     end
 
     def webhook(id : Int64) : Webhook?
-      row_for("SELECT #{WEBHOOK_COLUMNS} FROM webhooks WHERE id = ? LIMIT 1", [id] of DB::Any) { |rs| Webhook.from_rs(rs) }
+      db.query_one?("SELECT #{WEBHOOK_COLUMNS} FROM webhooks WHERE id = ? LIMIT 1", id, as: Webhook)
     end
 
     def webhook_by_name(name : String) : Webhook?
-      row_for("SELECT #{WEBHOOK_COLUMNS} FROM webhooks WHERE name = ? LIMIT 1", [name] of DB::Any) { |rs| Webhook.from_rs(rs) }
+      db.query_one?("SELECT #{WEBHOOK_COLUMNS} FROM webhooks WHERE name = ? LIMIT 1", name, as: Webhook)
     end
 
     def list_webhooks : Array(Webhook)
-      webhooks = [] of Webhook
-      db.query("SELECT #{WEBHOOK_COLUMNS} FROM webhooks ORDER BY name") do |rs|
-        rs.each do
-          webhooks << Webhook.from_rs(rs)
-        end
-      end
-      webhooks
+      db.query_all("SELECT #{WEBHOOK_COLUMNS} FROM webhooks ORDER BY name", as: Webhook)
     end
 
     # Partial update; nil fields are left alone (same convention as
@@ -675,21 +679,15 @@ module Halite
     end
 
     def bof(id : Int64) : Bof?
-      row_for("SELECT #{BOF_COLUMNS} FROM bofs WHERE id = ? LIMIT 1", [id] of DB::Any) { |rs| Bof.from_rs(rs) }
+      db.query_one?("SELECT #{BOF_COLUMNS} FROM bofs WHERE id = ? LIMIT 1", id, as: Bof)
     end
 
     def bof_by_name(name : String) : Bof?
-      row_for("SELECT #{BOF_COLUMNS} FROM bofs WHERE name = ? LIMIT 1", [name] of DB::Any) { |rs| Bof.from_rs(rs) }
+      db.query_one?("SELECT #{BOF_COLUMNS} FROM bofs WHERE name = ? LIMIT 1", name, as: Bof)
     end
 
     def list_bofs : Array(Bof)
-      bofs = [] of Bof
-      db.query("SELECT #{BOF_COLUMNS} FROM bofs ORDER BY name") do |rs|
-        rs.each do
-          bofs << Bof.from_rs(rs)
-        end
-      end
-      bofs
+      db.query_all("SELECT #{BOF_COLUMNS} FROM bofs ORDER BY name", as: Bof)
     end
 
     # Raw object bytes for wire dispatch: wire.cr task_record resolves a
@@ -731,21 +729,15 @@ module Halite
     end
 
     def dotnet(id : Int64) : Dotnet?
-      row_for("SELECT #{DOTNET_COLUMNS} FROM dotnets WHERE id = ? LIMIT 1", [id] of DB::Any) { |rs| Dotnet.from_rs(rs) }
+      db.query_one?("SELECT #{DOTNET_COLUMNS} FROM dotnets WHERE id = ? LIMIT 1", id, as: Dotnet)
     end
 
     def dotnet_by_name(name : String) : Dotnet?
-      row_for("SELECT #{DOTNET_COLUMNS} FROM dotnets WHERE name = ? LIMIT 1", [name] of DB::Any) { |rs| Dotnet.from_rs(rs) }
+      db.query_one?("SELECT #{DOTNET_COLUMNS} FROM dotnets WHERE name = ? LIMIT 1", name, as: Dotnet)
     end
 
     def list_dotnets : Array(Dotnet)
-      dotnets = [] of Dotnet
-      db.query("SELECT #{DOTNET_COLUMNS} FROM dotnets ORDER BY name") do |rs|
-        rs.each do
-          dotnets << Dotnet.from_rs(rs)
-        end
-      end
-      dotnets
+      db.query_all("SELECT #{DOTNET_COLUMNS} FROM dotnets ORDER BY name", as: Dotnet)
     end
 
     # Raw file bytes for wire dispatch: wire.cr task_record resolves a
@@ -802,23 +794,17 @@ module Halite
     end
 
     def download(id : Int64) : Download?
-      row_for("SELECT #{DOWNLOAD_COLUMNS} FROM downloads WHERE id = ? LIMIT 1", [id] of DB::Any) { |rs| Download.from_rs(rs) }
+      db.query_one?("SELECT #{DOWNLOAD_COLUMNS} FROM downloads WHERE id = ? LIMIT 1", id, as: Download)
     end
 
     def download_by_task(task_id : Int64) : Download?
-      row_for("SELECT #{DOWNLOAD_COLUMNS} FROM downloads WHERE task_id = ? LIMIT 1", [task_id] of DB::Any) { |rs| Download.from_rs(rs) }
+      db.query_one?("SELECT #{DOWNLOAD_COLUMNS} FROM downloads WHERE task_id = ? LIMIT 1", task_id, as: Download)
     end
 
     # Every recorded download for one agent, newest first, metadata only
     # (the raw bytes ride /api/v1/downloads/:id/download).
     def list_downloads(agent_id : String, limit : Int32 = 200) : Array(Download)
-      downloads = [] of Download
-      db.query("SELECT #{DOWNLOAD_COLUMNS} FROM downloads WHERE agent_id = ? ORDER BY id DESC LIMIT ?", agent_id, limit) do |rs|
-        rs.each do
-          downloads << Download.from_rs(rs)
-        end
-      end
-      downloads
+      db.query_all("SELECT #{DOWNLOAD_COLUMNS} FROM downloads WHERE agent_id = ? ORDER BY id DESC LIMIT ?", agent_id, limit, as: Download)
     end
 
     # Raw file bytes for the /download endpoint. nil when the row is gone.
@@ -868,21 +854,15 @@ module Halite
     end
 
     def agent(id : String) : Agent?
-      row_for("SELECT #{AGENT_COLUMNS} FROM agents a WHERE a.id = ? LIMIT 1", [id] of DB::Any) { |rs| Agent.from_rs(rs) }
+      db.query_one?("SELECT #{AGENT_COLUMNS} FROM agents a WHERE a.id = ? LIMIT 1", id, as: Agent)
     end
 
     def agent_by_key(key : String) : Agent?
-      row_for("SELECT #{AGENT_COLUMNS} FROM agents a WHERE a.key = ? LIMIT 1", [key] of DB::Any) { |rs| Agent.from_rs(rs) }
+      db.query_one?("SELECT #{AGENT_COLUMNS} FROM agents a WHERE a.key = ? LIMIT 1", key, as: Agent)
     end
 
     def list_agents : Array(Agent)
-      agents = [] of Agent
-      db.query("SELECT #{AGENT_COLUMNS} FROM agents a ORDER BY a.last_seen DESC") do |rs|
-        rs.each do
-          agents << Agent.from_rs(rs)
-        end
-      end
-      agents
+      db.query_all("SELECT #{AGENT_COLUMNS} FROM agents a ORDER BY a.last_seen DESC", as: Agent)
     end
 
     def update_agent(id : String, name : String? = nil, notes : String? = nil, tags : String? = nil,
@@ -938,17 +918,6 @@ module Halite
       end
     end
 
-    private def row_for(sql : String, args : Array(DB::Any), & : DB::ResultSet -> T) : T? forall T
-      row = nil
-      db.query(sql, args: args) do |rs|
-        rs.each do
-          row = yield rs
-          break
-        end
-      end
-      row
-    end
-
     # ---------------------------------------------------------------- payloads
 
     # Registers a payload build — no agent yet: the implant that runs the
@@ -959,11 +928,13 @@ module Halite
                        transport : String = "http",
                        dns_domain : String? = nil,
                        debug : Bool = false,
-                       kill_date : String? = nil) : Payload
+                       kill_date : String? = nil,
+                       sleep_tech : String = "win32",
+                       sleep_mask : String = "none") : Payload
       result = db.exec(
-        "INSERT INTO payloads (listener_id, artifact, arch, host, port, sleep, jitter, name, created_at, transport, dns_domain, debug, kill_date) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        "INSERT INTO payloads (listener_id, artifact, arch, host, port, sleep, jitter, name, created_at, transport, dns_domain, debug, kill_date, sleep_tech, sleep_mask) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         listener_id, artifact, arch, host, port, sleep_sec, jitter_pct, name, now,
-        transport, dns_domain, debug ? 1 : 0, kill_date,
+        transport, dns_domain, debug ? 1 : 0, kill_date, sleep_tech, sleep_mask,
       )
       payload(result.last_insert_id.to_i64).not_nil!
     end
@@ -975,11 +946,10 @@ module Halite
     end
 
     def payload(id : Int64) : Payload?
-      row_for("SELECT #{PAYLOAD_COLUMNS} FROM payloads WHERE id = ? LIMIT 1", [id] of DB::Any) { |rs| Payload.from_rs(rs) }
+      db.query_one?("SELECT #{PAYLOAD_COLUMNS} FROM payloads WHERE id = ? LIMIT 1", id, as: Payload)
     end
 
     def list_payloads(agent_id : String? = nil, limit : Int32 = 100) : Array(Payload)
-      payloads = [] of Payload
       sql = "SELECT #{PAYLOAD_COLUMNS} FROM payloads"
       args = [] of DB::Any
       if agent_id
@@ -988,12 +958,7 @@ module Halite
       end
       sql += " ORDER BY id DESC LIMIT ?"
       args << limit
-      db.query(sql, args: args) do |rs|
-        rs.each do
-          payloads << Payload.from_rs(rs)
-        end
-      end
-      payloads
+      db.query_all(sql, args: args, as: Payload)
     end
 
     # Builder completion hook: records the outcome (and log/size) of a build.
@@ -1022,7 +987,7 @@ module Halite
     end
 
     def task(id : Int64) : Task?
-      row_for("SELECT #{TASK_COLUMNS} FROM tasks WHERE id = ? LIMIT 1", [id] of DB::Any) { |rs| Task.from_rs(rs) }
+      db.query_one?("SELECT #{TASK_COLUMNS} FROM tasks WHERE id = ? LIMIT 1", id, as: Task)
     end
 
     def tasks_for_agent(agent_id : String, limit : Int32 = 100, status : String? = nil) : Array(Task)
@@ -1150,14 +1115,7 @@ module Halite
     end
 
     def result_for_task(task_id : Int64) : TaskResult?
-      row = nil
-      db.query("SELECT task_id, agent_id, exit_code, stdout, stderr, data_b64, created_at FROM task_results WHERE task_id = ? ORDER BY id DESC LIMIT 1", task_id) do |rs|
-        rs.each do
-          row = TaskResult.from_rs(rs)
-          break
-        end
-      end
-      row
+      db.query_one?("SELECT task_id, agent_id, exit_code, stdout, stderr, data_b64, created_at FROM task_results WHERE task_id = ? ORDER BY id DESC LIMIT 1", task_id, as: TaskResult)
     end
 
     # ---------------------------------------------------------------- loops
@@ -1180,7 +1138,7 @@ module Halite
     end
 
     def loop_row(id : Int64) : Loop?
-      row_for("SELECT #{LOOP_COLUMNS} FROM loops WHERE id = ? LIMIT 1", [id] of DB::Any) { |rs| Loop.from_rs(rs) }
+      db.query_one?("SELECT #{LOOP_COLUMNS} FROM loops WHERE id = ? LIMIT 1", id, as: Loop)
     end
 
     def list_loops(agent_id : String? = nil, status : String? = nil, limit : Int32 = 100) : Array(Loop)
@@ -1198,13 +1156,7 @@ module Halite
       sql += " WHERE #{conditions.join(" AND ")}" unless conditions.empty?
       sql += " ORDER BY id DESC LIMIT ?"
       args << limit
-      loops = [] of Loop
-      db.query(sql, args: args) do |rs|
-        rs.each do
-          loops << Loop.from_rs(rs)
-        end
-      end
-      loops
+      db.query_all(sql, args: args, as: Loop)
     end
 
     # Stops an active loop: no further iterations are enqueued. Iterations
@@ -1220,17 +1172,11 @@ module Halite
     # Active loops whose next iteration is due (next_run_at <= *now*),
     # oldest-due first. The scheduler fiber feeds these to #tick_loop.
     def due_loops(now : Time, limit : Int32 = 32) : Array(Loop)
-      loops = [] of Loop
-      db.query(
+      db.query_all(
         "SELECT #{LOOP_COLUMNS} FROM loops WHERE status = 'active' " \
         "AND julianday(next_run_at) <= julianday(?) ORDER BY next_run_at LIMIT ?",
-        now.to_rfc3339, limit,
-      ) do |rs|
-        rs.each do
-          loops << Loop.from_rs(rs)
-        end
-      end
-      loops
+        now.to_rfc3339, limit, as: Loop,
+      )
     end
 
     # Enqueues the iterations of one active loop that are due and advances
@@ -1249,13 +1195,7 @@ module Halite
       tasks = [] of Task
       db.transaction do |tx|
         conn = tx.connection
-        row = nil
-        conn.query("SELECT #{LOOP_COLUMNS} FROM loops WHERE id = ? AND status = 'active' LIMIT 1", id) do |rs|
-          rs.each do
-            row = Loop.from_rs(rs)
-            break
-          end
-        end
+        row = conn.query_one?("SELECT #{LOOP_COLUMNS} FROM loops WHERE id = ? AND status = 'active' LIMIT 1", id, as: Loop)
         next unless row
 
         created = parse_time(row.created_at, Time.utc)
@@ -1328,6 +1268,8 @@ module Halite
     # everything received so far. Persisted, so a server restart mid-upload
     # resumes instead of losing the progress.
     struct UploadState
+      include DB::Serializable
+
       property task_id : Int64
       property total : Int64
       property data : Bytes
@@ -1341,17 +1283,7 @@ module Halite
     end
 
     def upload_state(agent_id : String) : UploadState?
-      row = nil
-      db.query("SELECT task_id, total, data FROM uploads WHERE agent_id = ? LIMIT 1", agent_id) do |rs|
-        rs.each do
-          # read(Bytes) accepts both BLOB (current rows) and TEXT (rows
-          # written by the pre-wire-protocol server): the SQLite driver
-          # hands back a Slice for either column type.
-          row = UploadState.new(rs.read(Int64), rs.read(Int64), rs.read(Bytes))
-          break
-        end
-      end
-      row
+      db.query_one?("SELECT task_id, total, data FROM uploads WHERE agent_id = ? LIMIT 1", agent_id, as: UploadState)
     end
 
     def upload_save(agent_id : String, task_id : Int64, total : Int64, data : Bytes) : Nil
@@ -1368,6 +1300,8 @@ module Halite
 
     # One gallery entry: a completed screenshot task with its capture.
     struct Screenshot
+      include DB::Serializable
+
       getter task_id : Int64
       getter agent_id : String
       getter created_at : String
@@ -1383,59 +1317,27 @@ module Halite
     # same row result_for_task would serve, so re-reported results never
     # duplicate a gallery entry.
     def list_screenshots(agent_id : String, limit : Int32 = 200) : Array(Screenshot)
-      shots = [] of Screenshot
-      db.query(
-        "SELECT t.id, t.agent_id, t.created_at, t.completed_at, r.data_b64 " \
+      db.query_all(
+        "SELECT t.id AS task_id, t.agent_id, t.created_at, t.completed_at, r.data_b64 " \
         "FROM tasks t " \
         "JOIN task_results r ON r.id = (SELECT MAX(id) FROM task_results WHERE task_id = t.id) " \
         "WHERE t.agent_id = ? AND t.type = 'screenshot' AND t.status = 'done' " \
         "AND r.data_b64 IS NOT NULL " \
         "ORDER BY t.id DESC LIMIT ?",
-        agent_id, limit,
-      ) do |rs|
-        rs.each do
-          shots << Screenshot.new(
-            task_id: rs.read(Int64),
-            agent_id: rs.read(String),
-            created_at: rs.read(String),
-            completed_at: rs.read(String?),
-            data_b64: rs.read(String),
-          )
-        end
-      end
-      shots
+        agent_id, limit, as: Screenshot,
+      )
     end
 
     private def fetch_task(conn : DB::Connection, id : Int64) : Task?
-      row = nil
-      conn.query("SELECT #{TASK_COLUMNS} FROM tasks WHERE id = ? LIMIT 1", id) do |rs|
-        rs.each do
-          row = Task.from_rs(rs)
-          break
-        end
-      end
-      row
+      conn.query_one?("SELECT #{TASK_COLUMNS} FROM tasks WHERE id = ? LIMIT 1", id, as: Task)
     end
 
     private def fetch_result(conn : DB::Connection, task_id : Int64) : TaskResult?
-      row = nil
-      conn.query("SELECT task_id, agent_id, exit_code, stdout, stderr, data_b64, created_at FROM task_results WHERE task_id = ? ORDER BY id DESC LIMIT 1", task_id) do |rs|
-        rs.each do
-          row = TaskResult.from_rs(rs)
-          break
-        end
-      end
-      row
+      conn.query_one?("SELECT task_id, agent_id, exit_code, stdout, stderr, data_b64, created_at FROM task_results WHERE task_id = ? ORDER BY id DESC LIMIT 1", task_id, as: TaskResult)
     end
 
     private def query_tasks(sql : String, args : Array(DB::Any)) : Array(Task)
-      tasks = [] of Task
-      db.query(sql, args: args) do |rs|
-        rs.each do
-          tasks << Task.from_rs(rs)
-        end
-      end
-      tasks
+      db.query_all(sql, args: args, as: Task)
     end
 
     # ---------------------------------------------------------------- events
@@ -1449,14 +1351,7 @@ module Halite
     end
 
     def event(id : Int64) : Event?
-      row = nil
-      db.query("SELECT id, agent_id, kind, payload, created_at FROM events WHERE id = ? LIMIT 1", id) do |rs|
-        rs.each do
-          row = Event.from_rs(rs)
-          break
-        end
-      end
-      row
+      db.query_one?("SELECT id, agent_id, kind, payload, created_at FROM events WHERE id = ? LIMIT 1", id, as: Event)
     end
 
     def list_events(agent_id : String? = nil, limit : Int32 = 100) : Array(Event)
@@ -1468,13 +1363,7 @@ module Halite
       end
       sql += " ORDER BY id DESC LIMIT ?"
       args << limit
-      events = [] of Event
-      db.query(sql, args: args) do |rs|
-        rs.each do
-          events << Event.from_rs(rs)
-        end
-      end
-      events
+      db.query_all(sql, args: args, as: Event)
     end
 
     # ---------------------------------------------------------------- session
@@ -1537,35 +1426,13 @@ module Halite
     def session(agent_id : String) : AgentSession?
       return nil unless agent(agent_id)
 
-      console = [] of ConsoleLine
-      db.query("SELECT id, agent_id, level, text, created_at FROM agent_console WHERE agent_id = ? ORDER BY id", agent_id) do |rs|
-        rs.each do
-          console << ConsoleLine.from_rs(rs)
-        end
-      end
+      console = db.query_all("SELECT id, agent_id, level, text, created_at FROM agent_console WHERE agent_id = ? ORDER BY id", agent_id, as: ConsoleLine)
 
-      process = nil
-      db.query("SELECT task_id, executed_at, retrieved_at, stdout FROM agent_processes WHERE agent_id = ? ORDER BY id DESC LIMIT 1", agent_id) do |rs|
-        rs.each do
-          process = ProcessSnapshot.from_rs(rs)
-          break
-        end
-      end
+      process = db.query_one?("SELECT task_id, executed_at, retrieved_at, stdout FROM agent_processes WHERE agent_id = ? ORDER BY id DESC LIMIT 1", agent_id, as: ProcessSnapshot)
 
-      listings = [] of DirListing
-      db.query("SELECT task_id, path, executed_at, retrieved_at, listing FROM agent_dir_listings WHERE agent_id = ? ORDER BY id", agent_id) do |rs|
-        rs.each do
-          listings << DirListing.from_rs(rs)
-        end
-      end
+      listings = db.query_all("SELECT task_id, path, executed_at, retrieved_at, listing FROM agent_dir_listings WHERE agent_id = ? ORDER BY id", agent_id, as: DirListing)
 
-      cwd = nil.as(String?)
-      db.query("SELECT cwd FROM agent_sessions WHERE agent_id = ? LIMIT 1", agent_id) do |rs|
-        rs.each do
-          cwd = rs.read(String?)
-          break
-        end
-      end
+      cwd = db.query_one?("SELECT cwd FROM agent_sessions WHERE agent_id = ? LIMIT 1", agent_id) { |rs| rs.read(String?) }
 
       AgentSession.new(agent_id: agent_id, cwd: cwd, console: console,
         process: process, listings: listings)

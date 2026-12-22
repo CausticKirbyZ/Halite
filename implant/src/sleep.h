@@ -13,10 +13,22 @@
  *   "sys"    RtlGenSystemSleep()        — advapi32 SystemSleepEx; commonly
  *                                         unhooked by EDR product Sleep
  *                                         hooks
+ *   "ekko"   ROP chain on a win32 timer queue (Ekko / Havoc TimerObf)
+ *   "zilean" ROP chain on RtlRegisterWait timeouts (Havoc TimerObf)
+ *   "foliage" ROP chain on user APCs of a fresh thread (Havoc FoliageObf)
+ *
+ * The ROP techniques move the wait off the beacon thread and - with the
+ * mask axis on - RC4-encrypt the whole image while it runs; they are
+ * x64-only and fall back to the masked win32 wait on x86.
  *
  * Each technique falls back to Sleep() when its primitive is unavailable
  * (e.g. a host that never loaded advapi32), so a bad pick degrades instead
  * of breaking the beacon.
+ *
+ * Orthogonal mask axis: -DHALITE_SLEEP_MASK='"none"'|'"xor"'|'"rc4"'
+ * encrypts the implant image around win32/nt/sys waits (sleep_mask.c);
+ * the ROP techniques carry their own in-chain RC4 when the mask is
+ * non-none (the chain cipher is always SystemFunction032).
  */
 
 #include <windows.h>

@@ -120,12 +120,17 @@ module Halite
       user
     end
 
+    # The account whose API key is *key* (nil when no account holds it).
+    def user_for_api_key(key : String?) : User?
+      return nil unless key
+      key = key.strip
+      return nil if key.empty?
+      users.find { |u| u.api_key == key }
+    end
+
     # True when *key* is the API key of any account.
     def api_key_valid?(key : String?) : Bool
-      return false unless key
-      key = key.strip
-      return false if key.empty?
-      users.any? { |u| u.api_key == key }
+      !user_for_api_key(key).nil?
     end
 
     # Ensures the section has at least one operator account. On an empty
@@ -141,6 +146,60 @@ module Halite
       password = Random::Secure.hex(12) if generated
       user = add_user(username, password, api_key)
       {user, true, password}
+    end
+
+    # -------------------------------------------------------- hosting section
+
+    # The payload-hosting settings (docs/protocol.md "Payload hosting"):
+    # one JSON document under the `hosting` key. *enabled* survives
+    # restarts (Halite.setup re-binds it); bind/port/path/token are the
+    # live values the client edits. The server config seeds the row on the
+    # first run (see Halite.setup) — afterwards the row is authoritative.
+    struct Hosting
+      include JSON::Serializable
+
+      property enabled : Bool = false
+      # Address the hosting socket binds to — independent of the main
+      # server's bind. "127.0.0.1" (default) keeps it local; "0.0.0.0"
+      # serves over the network.
+      property bind : String = "127.0.0.1"
+      property port : Int32 = 8080
+      property path : String = "/payloads"
+      # Empty = open (no ?token= required); otherwise the value requests
+      # must present as ?token=.
+      property token : String = ""
+
+      def initialize(@enabled = false, @bind = "127.0.0.1", @port = 8080, @path = "/payloads", @token = "")
+      end
+
+      # The block runs inside the object, letting the API layer append
+      # runtime fields (socket status) — the same shape Listener#to_json
+      # uses. The macro's plain to_json still serializes the stored
+      # fields for #save_hosting.
+      def to_json(json : JSON::Builder, &)
+        json.object do
+          json.field "enabled", enabled
+          json.field "bind", bind
+          json.field "port", port
+          json.field "path", path
+          json.field "token", token
+          yield
+        end
+      end
+    end
+
+    # The stored hosting settings, or nil when the row was never seeded
+    # (or is corrupt — the caller falls back to the config defaults).
+    def hosting : Hosting?
+      raw = get("hosting")
+      return nil unless raw
+      Hosting.from_json(raw)
+    rescue JSON::ParseException
+      nil
+    end
+
+    def save_hosting(hosting : Hosting) : Nil
+      put("hosting", hosting.to_json)
     end
 
     # ------------------------------------------------------------- internals
@@ -164,14 +223,7 @@ module Halite
     end
 
     private def get(key : String) : String?
-      row = nil
-      db.query("SELECT value FROM settings WHERE key = ? LIMIT 1", key) do |rs|
-        rs.each do
-          row = rs.read(String)
-          break
-        end
-      end
-      row
+      db.query_one?("SELECT value FROM settings WHERE key = ? LIMIT 1", key, as: String)
     end
 
     private def put(key : String, value : String) : Nil

@@ -72,6 +72,13 @@ public:
     // (docs/protocol.md "Dotnet"), duplicate names still 409.
     void uploadDotnet(const QString &name, const QByteArray &raw);
     void deleteDotnet(qint64 dotnetId);
+    // Payload hosting (docs/protocol.md "Payload hosting"): the second
+    // HTTP surface that serves built payloads by id. Fetch reads the
+    // persisted settings + live socket state; update applies only the
+    // mentioned fields (PATCH semantics) and re-binds the socket when
+    // the kill switch flips or the bind address/port moves.
+    void fetchHosting();
+    void updateHosting(const QJsonObject &fields);
 
 signals:
     void agentsReceived(const QJsonArray &agents);
@@ -108,6 +115,10 @@ signals:
     void dotnetsReceived(const QJsonArray &dotnets);
     void dotnetUploaded(const QJsonObject &dotnet);
     void dotnetDeleted(qint64 dotnetId);
+    // The hosting settings object (enabled/bind/port/path/token + the
+    // live listening/bind_error), from fetchHosting(), updateHosting()
+    // and the hosting_updated WebSocket event.
+    void hostingReceived(const QJsonObject &hosting);
     void apiError(const QString &message);
 
 private:

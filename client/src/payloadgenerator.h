@@ -41,6 +41,8 @@ private:
     QComboBox *m_artifactCombo = nullptr;
     QLineEdit *m_sleepEdit = nullptr;
     QLineEdit *m_jitterEdit = nullptr;
+    QComboBox *m_sleepTechCombo = nullptr;
+    QComboBox *m_sleepMaskCombo = nullptr;
     QLineEdit *m_nameEdit = nullptr;
     QLineEdit *m_killDateEdit = nullptr;
     QCheckBox *m_debugCheck = nullptr;
