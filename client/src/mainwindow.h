@@ -1,6 +1,7 @@
 #pragma once
 
 #include "apiclient.h"
+#include "uicommon.h"
 #include "wsclient.h"
 
 #include <functional>
@@ -74,8 +75,10 @@ private slots:
     // label (a normal status-bar widget) instead of QStatusBar::showMessage,
     // whose temporary message hides every non-permanent widget on the left
     // while it is up. Same signature/semantics: timeout ms, empty = until
-    // the next message.
-    void showStatusMessage(const QString &message, int timeoutMs = 3000);
+    // the next message. Pass the uicommon.h timeout tiers (kStatusGuardMs /
+    // kStatusNoticeMs / kStatusErrorMs) instead of raw millisecond
+    // literals, so a message's linger time follows its policy.
+    void showStatusMessage(const QString &message, int timeoutMs = kStatusGuardMs);
     void refreshAgents();
     void onAgentsReceived(const QJsonArray &agents);
     void onAgentRowChanged(int row, int column);
@@ -243,6 +246,21 @@ private:
     void applyHostingUpdate(const QJsonObject &hosting, bool announce);
     void updateStatusCounts();
     void updateStatusMessageLayout();
+    // Binds the transient status label for the shared policy guards
+    // (uicommon.h's requireConnection/requireSelection): the helpers take
+    // the message + timeout as a callable so the standard wording and
+    // tier live with the policy instead of drifting per call site.
+    ShowStatusMessage statusMessageSink();
+    // Named notification helpers (plan §3.1): each owns one notification's
+    // channel composition — the persistent console line, the transient
+    // status at its policy tier — so an equivalent notification cannot
+    // drift onto an extra channel or a different timeout at a later call
+    // site. (onApiError above already plays this role for API errors:
+    // console + event log + status.)
+    void notifySavedFile(const QString &path, const QString &consoleLine);
+    void notifyHostingUrlCopied(const QString &url);
+    void notifyHostingBindError(const QString &endpoint, int port,
+                                const QString &bindError);
     void updateHostingStatusLabel();
     QJsonObject selectedBof() const;
     QJsonObject selectedDotnet() const;

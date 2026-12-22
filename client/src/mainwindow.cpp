@@ -1,5 +1,6 @@
 #include "mainwindow.h"
 #include "palette.h"
+#include "uicommon.h"
 #include "windowframe.h"
 
 #include "filesbrowser.h"
@@ -40,7 +41,6 @@
 #include <QKeyEvent>
 #include <QMenu>
 #include <QMenuBar>
-#include <QMessageBox>
 #include <QMouseEvent>
 #include <QPlainTextEdit>
 #include <QPoint>
@@ -286,8 +286,7 @@ MainWindow::MainWindow(QWidget *parent)
                 m_downloadsViewer->setDownloads(agentId, downloads);
             });
     connect(&m_api, &ApiClient::fileSaved, this, [this](const QString &path) {
-        appendConsole(QStringLiteral("saved %1").arg(path));
-        showStatusMessage(QStringLiteral("saved %1").arg(path), 5000);
+        notifySavedFile(path, QStringLiteral("saved %1").arg(path));
     });
     connect(&m_api, &ApiClient::agentUpdated, this, [this](const QJsonObject &agent) {
         appendAgentLog(agent.value(QStringLiteral("id")).toString(),
@@ -348,8 +347,7 @@ MainWindow::MainWindow(QWidget *parent)
         schedulePayloadRefresh();
     });
     connect(&m_api, &ApiClient::payloadDownloaded, this, [this](const QString &path) {
-        appendConsole(QStringLiteral("payload saved to %1").arg(path));
-        showStatusMessage(QStringLiteral("saved %1").arg(path), 6000);
+        notifySavedFile(path, QStringLiteral("payload saved to %1").arg(path));
     });
     connect(&m_api, &ApiClient::bofsReceived, this, &MainWindow::onBofsReceived);
     connect(&m_api, &ApiClient::bofUploaded, this, [this](const QJsonObject &bof) {
@@ -1337,9 +1335,11 @@ void MainWindow::updateConnectionState(bool connected)
 void MainWindow::connectToServer()
 {
     // The login dialog validated the URL/port and handed out the key;
-    // an empty host/token just means nobody has logged in yet.
+    // an empty host/token just means nobody has logged in yet. The one
+    // pre-login guard: standard guard tier (uicommon.h policy), its own
+    // "log in first" wording rather than the guards' "connect first".
     if (m_host.isEmpty() || m_apiToken.isEmpty()) {
-        showStatusMessage(QStringLiteral("log in first"), 4000);
+        showStatusMessage(QStringLiteral("log in first"), kStatusGuardMs);
         return;
     }
 
@@ -1637,6 +1637,52 @@ void MainWindow::showStatusMessage(const QString &message, int timeoutMs)
     }
 }
 
+// Binds the transient status label for the shared policy guards
+// (uicommon.h): requireConnection/requireSelection take the message +
+// timeout as a callable, so the standard wording and tier live with the
+// policy instead of at each call site.
+ShowStatusMessage MainWindow::statusMessageSink()
+{
+    return [this](const QString &message, int timeoutMs) {
+        showStatusMessage(message, timeoutMs);
+    };
+}
+
+// The save confirmation (plan §3.1): the console line is the persistent
+// record of where the file landed; the transient status is the standard
+// "saved <path>" at the linger tier (kStatusErrorMs — the two save sites
+// split between 5000 and 6000 before this unification). *consoleLine*
+// names the saved artifact for the console ("saved <path>" for the
+// Downloads-tab save, "payload saved to <path>" for the payload download).
+void MainWindow::notifySavedFile(const QString &path, const QString &consoleLine)
+{
+    appendConsole(consoleLine);
+    showStatusMessage(QStringLiteral("saved %1").arg(path), kStatusErrorMs);
+}
+
+// The hosting URL copy: the console keeps the full URL (its only
+// persistent record), the transient status is the standard
+// "hosting URL copied" notice.
+void MainWindow::notifyHostingUrlCopied(const QString &url)
+{
+    appendConsole(QStringLiteral("hosting URL copied: %1").arg(url));
+    showStatusMessage(QStringLiteral("hosting URL copied"), kStatusNoticeMs);
+}
+
+// The hosting bind failure: the console line names the endpoint and port
+// the socket failed on; the transient status carries the server's error
+// text at the linger tier (kStatusErrorMs).
+void MainWindow::notifyHostingBindError(const QString &endpoint, int port,
+                                        const QString &bindError)
+{
+    appendConsole(QStringLiteral("payload hosting bind error on %1:%2: %3")
+                      .arg(endpoint)
+                      .arg(port)
+                      .arg(bindError));
+    showStatusMessage(QStringLiteral("hosting bind error: %1").arg(bindError),
+                      kStatusErrorMs);
+}
+
 void MainWindow::updateStatusMessageLayout()
 {
     if (!m_statusMessage) {
@@ -1804,14 +1850,14 @@ void MainWindow::onAgentDetail(const QJsonObject &agent, const QJsonArray &recen
 void MainWindow::deleteAgent()
 {
     const QString id = selectedAgentId();
-    if (id.isEmpty()) {
+    if (!requireSelection(statusMessageSink(), !id.isEmpty(),
+                          QStringLiteral("an agent"))) {
         return;
     }
-    const auto answer = QMessageBox::question(
-        this, QStringLiteral("Delete agent"),
-        QStringLiteral("Delete agent %1 with its tasks and results?").arg(id),
-        QMessageBox::Yes | QMessageBox::No, QMessageBox::No);
-    if (answer == QMessageBox::Yes) {
+    if (confirmDestructive(this, QStringLiteral("Delete agent"),
+                           QStringLiteral("Delete agent %1 with its tasks and "
+                                          "results?")
+                               .arg(id))) {
         m_api.deleteAgent(id);
     }
 }
@@ -1964,8 +2010,7 @@ QJsonObject MainWindow::selectedListener() const
 
 void MainWindow::addListener()
 {
-    if (!m_api.isConfigured()) {
-        showStatusMessage(QStringLiteral("connect first"), 3000);
+    if (!requireConnection(statusMessageSink(), m_api.isConfigured())) {
         return;
     }
     ListenerDialog dialog(this);
@@ -1977,8 +2022,8 @@ void MainWindow::addListener()
 void MainWindow::editListener()
 {
     const QJsonObject listener = selectedListener();
-    if (listener.isEmpty()) {
-        showStatusMessage(QStringLiteral("select a listener first"), 3000);
+    if (!requireSelection(statusMessageSink(), !listener.isEmpty(),
+                          QStringLiteral("a listener"))) {
         return;
     }
     ListenerDialog dialog(this);
@@ -1992,8 +2037,8 @@ void MainWindow::toggleListener()
 {
     const QJsonObject listener = selectedListener();
     const QString id = listener.value(QStringLiteral("id")).toString();
-    if (id.isEmpty()) {
-        showStatusMessage(QStringLiteral("select a listener first"), 3000);
+    if (!requireSelection(statusMessageSink(), !id.isEmpty(),
+                          QStringLiteral("a listener"))) {
         return;
     }
     // Kill switch: the server closes the socket and rejects check-ins while
@@ -2006,16 +2051,15 @@ void MainWindow::toggleListener()
 void MainWindow::deleteListener()
 {
     const QString id = selectedListenerId();
-    if (id.isEmpty()) {
+    if (!requireSelection(statusMessageSink(), !id.isEmpty(),
+                          QStringLiteral("a listener"))) {
         return;
     }
-    const auto answer = QMessageBox::question(
-        this, QStringLiteral("Delete listener"),
-        QStringLiteral("Delete listener %1? Its socket closes; attributed agents "
-                       "and payloads keep working via the main port.")
-            .arg(id),
-        QMessageBox::Yes | QMessageBox::No, QMessageBox::No);
-    if (answer == QMessageBox::Yes) {
+    if (confirmDestructive(
+            this, QStringLiteral("Delete listener"),
+            QStringLiteral("Delete listener %1? Its socket closes; attributed "
+                           "agents and payloads keep working via the main port.")
+                .arg(id))) {
         m_api.deleteListener(id);
     }
 }
@@ -2326,7 +2370,7 @@ void MainWindow::runCommandLine(const QString &line)
     }
 
     if (agentId.isEmpty()) {
-        say(QStringLiteral("select an implant first"));
+        say(QStringLiteral("select an agent first"));
         return;
     }
 
@@ -3993,13 +4037,13 @@ void MainWindow::populatePayloadsTable(const QJsonArray &payloads)
 
 void MainWindow::generatePayload(const QString &preselectListenerId)
 {
-    if (!m_api.isConfigured()) {
-        showStatusMessage(QStringLiteral("connect first"), 3000);
+    if (!requireConnection(statusMessageSink(), m_api.isConfigured())) {
         return;
     }
     if (m_listeners.isEmpty()) {
         showStatusMessage(
-            QStringLiteral("no listeners — add one in the Listeners tab"), 4000);
+            QStringLiteral("no listeners — add one in the Listeners tab"),
+            kStatusNoticeMs);
         return;
     }
     PayloadGeneratorDialog dialog(m_listeners, preselectListenerId, this);
@@ -4009,20 +4053,21 @@ void MainWindow::generatePayload(const QString &preselectListenerId)
     const QString listenerId = dialog.selectedListenerId();
     m_api.generatePayload(listenerId, dialog.options());
     showStatusMessage(
-        QStringLiteral("building payload via listener %1...").arg(listenerId), 4000);
+        QStringLiteral("building payload via listener %1...").arg(listenerId),
+        kStatusNoticeMs);
 }
 
 void MainWindow::downloadPayload()
 {
     const QJsonObject payload = selectedPayload();
-    if (payload.isEmpty()) {
-        showStatusMessage(QStringLiteral("select a payload first"), 3000);
+    if (!requireSelection(statusMessageSink(), !payload.isEmpty(),
+                          QStringLiteral("a payload"))) {
         return;
     }
     const QString status = payload.value(QStringLiteral("status")).toString();
     if (status != QLatin1String("ready")) {
         showStatusMessage(QStringLiteral("payload not downloadable: %1").arg(status),
-                          4000);
+                          kStatusNoticeMs);
         return;
     }
     const QString suggested = payload.value(QStringLiteral("name")).toString();
@@ -4038,16 +4083,14 @@ void MainWindow::downloadPayload()
 void MainWindow::deletePayload()
 {
     const QJsonObject payload = selectedPayload();
-    if (payload.isEmpty()) {
-        showStatusMessage(QStringLiteral("select a payload first"), 3000);
+    if (!requireSelection(statusMessageSink(), !payload.isEmpty(),
+                          QStringLiteral("a payload"))) {
         return;
     }
     const qint64 id = payload.value(QStringLiteral("id")).toVariant().toLongLong();
-    const auto answer = QMessageBox::question(
-        this, QStringLiteral("Delete payload"),
-        QStringLiteral("Delete payload %1 and its build files?").arg(id),
-        QMessageBox::Yes | QMessageBox::No, QMessageBox::No);
-    if (answer == QMessageBox::Yes) {
+    if (confirmDestructive(this, QStringLiteral("Delete payload"),
+                           QStringLiteral("Delete payload %1 and its build files?")
+                               .arg(id))) {
         m_api.deletePayload(id);
     }
 }
@@ -4074,8 +4117,7 @@ static QString hostingReachableHost(const QJsonObject &hosting, const QString &c
 
 void MainWindow::configureHosting()
 {
-    if (!m_api.isConfigured()) {
-        showStatusMessage(QStringLiteral("connect first"), 3000);
+    if (!requireConnection(statusMessageSink(), m_api.isConfigured())) {
         return;
     }
     HostingDialog dialog(this);
@@ -4088,15 +4130,16 @@ void MainWindow::configureHosting()
 void MainWindow::copyHostingUrl()
 {
     const QJsonObject payload = selectedPayload();
-    if (payload.isEmpty()) {
-        showStatusMessage(QStringLiteral("select a payload first"), 3000);
+    if (!requireSelection(statusMessageSink(), !payload.isEmpty(),
+                          QStringLiteral("a payload"))) {
         return;
     }
     if (m_hosting.isEmpty()) {
         // Settings not loaded yet (fetch in flight or failed): pull them
         // so the retry works once the status label fills in.
         m_api.fetchHosting();
-        showStatusMessage(QStringLiteral("hosting settings not loaded — refetching"), 4000);
+        showStatusMessage(QStringLiteral("hosting settings not loaded — refetching"),
+                          kStatusNoticeMs);
         return;
     }
     QString url = QStringLiteral("http://%1:%2%3?payload_id=%4")
@@ -4110,8 +4153,7 @@ void MainWindow::copyHostingUrl()
         url += QStringLiteral("&token=") + token;
     }
     QApplication::clipboard()->setText(url);
-    appendConsole(QStringLiteral("hosting URL copied: %1").arg(url));
-    showStatusMessage(QStringLiteral("hosting URL copied"), 4000);
+    notifyHostingUrlCopied(url);
 }
 
 void MainWindow::onHostingUpdated(const QJsonObject &hosting)
@@ -4138,11 +4180,7 @@ void MainWindow::applyHostingUpdate(const QJsonObject &hosting, bool announce)
 
     const QString bindError = hosting.value(QStringLiteral("bind_error")).toString();
     if (!bindError.isEmpty()) {
-        appendConsole(QStringLiteral("payload hosting bind error on %1:%2: %3")
-                          .arg(endpoint)
-                          .arg(port)
-                          .arg(bindError));
-        showStatusMessage(QStringLiteral("hosting bind error: %1").arg(bindError), 6000);
+        notifyHostingBindError(endpoint, port, bindError);
         return;
     }
     if (hosting.value(QStringLiteral("enabled")).toBool()) {
@@ -4307,8 +4345,8 @@ void MainWindow::showPayloadsMenu(const QPoint &pos)
 // kill date, the failed build's compiler log — surfaces here.
 void MainWindow::showPayloadDetails(const QJsonObject &payload)
 {
-    if (payload.isEmpty()) {
-        showStatusMessage(QStringLiteral("select a payload first"), 3000);
+    if (!requireSelection(statusMessageSink(), !payload.isEmpty(),
+                          QStringLiteral("a payload"))) {
         return;
     }
     const qint64 id = payload.value(QStringLiteral("id")).toVariant().toLongLong();
@@ -4518,8 +4556,7 @@ void MainWindow::populateBofsTable(const QJsonArray &bofs)
 
 void MainWindow::uploadBof()
 {
-    if (!m_api.isConfigured()) {
-        showStatusMessage(QStringLiteral("connect first"), 3000);
+    if (!requireConnection(statusMessageSink(), m_api.isConfigured())) {
         return;
     }
     const QString path = QFileDialog::getOpenFileName(
@@ -4530,31 +4567,32 @@ void MainWindow::uploadBof()
     }
     QFile file{path};
     if (!file.open(QIODevice::ReadOnly)) {
-        showStatusMessage(QStringLiteral("could not read %1").arg(path), 4000);
+        showStatusMessage(QStringLiteral("could not read %1").arg(path),
+                          kStatusNoticeMs);
         return;
     }
     const QByteArray raw = file.readAll();
     file.close();
     if (raw.isEmpty()) {
-        showStatusMessage(QStringLiteral("object is empty"), 4000);
+        showStatusMessage(QStringLiteral("object is empty"), kStatusNoticeMs);
         return;
     }
     // Name after the file (the server enforces uniqueness and the 1 MiB
     // cap; both surface as apiError lines on rejection).
     m_api.uploadBof(QFileInfo{path}.fileName(), raw);
     showStatusMessage(QStringLiteral("uploading %1...").arg(QFileInfo{path}.fileName()),
-                      4000);
+                      kStatusNoticeMs);
 }
 
 void MainWindow::runSelectedBof()
 {
     const QJsonObject bof = selectedBof();
-    if (bof.isEmpty()) {
-        showStatusMessage(QStringLiteral("select a bof first"), 3000);
+    if (!requireSelection(statusMessageSink(), !bof.isEmpty(),
+                          QStringLiteral("a BOF"))) {
         return;
     }
-    if (m_selectedAgentId.isEmpty()) {
-        showStatusMessage(QStringLiteral("select an implant first"), 3000);
+    if (!requireSelection(statusMessageSink(), !m_selectedAgentId.isEmpty(),
+                          QStringLiteral("an agent"))) {
         return;
     }
     // The typed-command path: echoes "> bof <id>", registers the dispatch
@@ -4567,18 +4605,17 @@ void MainWindow::runSelectedBof()
 void MainWindow::deleteBof()
 {
     const QJsonObject bof = selectedBof();
-    if (bof.isEmpty()) {
-        showStatusMessage(QStringLiteral("select a bof first"), 3000);
+    if (!requireSelection(statusMessageSink(), !bof.isEmpty(),
+                          QStringLiteral("a BOF"))) {
         return;
     }
     const qint64 id = static_cast<qint64>(bof.value(QStringLiteral("id")).toDouble());
-    const auto answer = QMessageBox::question(
-        this, QStringLiteral("Delete bof"),
-        QStringLiteral("Delete bof %1 (%2)? Tasks referencing it will "
-                       "dispatch without the object and fail on the implant.")
-            .arg(QString::number(id), bof.value(QStringLiteral("name")).toString()),
-        QMessageBox::Yes | QMessageBox::No, QMessageBox::No);
-    if (answer == QMessageBox::Yes) {
+    if (confirmDestructive(this, QStringLiteral("Delete BOF"),
+                           QStringLiteral("Delete BOF %1 (%2)? Tasks referencing "
+                                          "it will dispatch without the object and "
+                                          "fail on the implant.")
+                               .arg(QString::number(id),
+                                    bof.value(QStringLiteral("name")).toString()))) {
         m_api.deleteBof(id);
     }
 }
@@ -4671,8 +4708,7 @@ void MainWindow::populateDotnetsTable(const QJsonArray &dotnets)
 
 void MainWindow::uploadDotnet()
 {
-    if (!m_api.isConfigured()) {
-        showStatusMessage(QStringLiteral("connect first"), 3000);
+    if (!requireConnection(statusMessageSink(), m_api.isConfigured())) {
         return;
     }
     const QString path = QFileDialog::getOpenFileName(
@@ -4683,13 +4719,14 @@ void MainWindow::uploadDotnet()
     }
     QFile file{path};
     if (!file.open(QIODevice::ReadOnly)) {
-        showStatusMessage(QStringLiteral("could not read %1").arg(path), 4000);
+        showStatusMessage(QStringLiteral("could not read %1").arg(path),
+                          kStatusNoticeMs);
         return;
     }
     const QByteArray raw = file.readAll();
     file.close();
     if (raw.isEmpty()) {
-        showStatusMessage(QStringLiteral("file is empty"), 4000);
+        showStatusMessage(QStringLiteral("file is empty"), kStatusNoticeMs);
         return;
     }
     // Name after the file (the server enforces uniqueness; there is no
@@ -4697,18 +4734,18 @@ void MainWindow::uploadDotnet()
     // apiError lines.
     m_api.uploadDotnet(QFileInfo{path}.fileName(), raw);
     showStatusMessage(QStringLiteral("uploading %1...").arg(QFileInfo{path}.fileName()),
-                      4000);
+                      kStatusNoticeMs);
 }
 
 void MainWindow::runSelectedDotnet()
 {
     const QJsonObject dotnet = selectedDotnet();
-    if (dotnet.isEmpty()) {
-        showStatusMessage(QStringLiteral("select a dotnet file first"), 3000);
+    if (!requireSelection(statusMessageSink(), !dotnet.isEmpty(),
+                          QStringLiteral("a .NET file"))) {
         return;
     }
-    if (m_selectedAgentId.isEmpty()) {
-        showStatusMessage(QStringLiteral("select an implant first"), 3000);
+    if (!requireSelection(statusMessageSink(), !m_selectedAgentId.isEmpty(),
+                          QStringLiteral("an agent"))) {
         return;
     }
     // The typed-command path with the combo's explicit mode: echoes
@@ -4724,18 +4761,17 @@ void MainWindow::runSelectedDotnet()
 void MainWindow::deleteDotnet()
 {
     const QJsonObject dotnet = selectedDotnet();
-    if (dotnet.isEmpty()) {
-        showStatusMessage(QStringLiteral("select a dotnet file first"), 3000);
+    if (!requireSelection(statusMessageSink(), !dotnet.isEmpty(),
+                          QStringLiteral("a .NET file"))) {
         return;
     }
     const qint64 id = static_cast<qint64>(dotnet.value(QStringLiteral("id")).toDouble());
-    const auto answer = QMessageBox::question(
-        this, QStringLiteral("Delete dotnet"),
-        QStringLiteral("Delete dotnet %1 (%2)? Tasks referencing it will "
-                       "dispatch without the file and fail on the implant.")
-            .arg(QString::number(id), dotnet.value(QStringLiteral("name")).toString()),
-        QMessageBox::Yes | QMessageBox::No, QMessageBox::No);
-    if (answer == QMessageBox::Yes) {
+    if (confirmDestructive(this, QStringLiteral("Delete .NET"),
+                           QStringLiteral("Delete .NET %1 (%2)? Tasks referencing "
+                                          "it will dispatch without the file and "
+                                          "fail on the implant.")
+                               .arg(QString::number(id),
+                                    dotnet.value(QStringLiteral("name")).toString()))) {
         m_api.deleteDotnet(id);
     }
 }
@@ -5431,13 +5467,19 @@ void MainWindow::onEventsReceived(const QJsonArray &events)
 
 // ------------------------------------------------------------------- console
 
+// The named API-error notification (plan §3.1): every apiError lands
+// here — the console line and the bad event-log row are the persistent
+// record, the transient status repeats the server's text at the linger
+// tier (kStatusErrorMs). Operation context stays out of the message
+// itself: the apiError signal carries only the failure text, and
+// prefixing it at the call sites would need request/response plumbing.
 void MainWindow::onApiError(const QString &message)
 {
     appendConsole(QStringLiteral("API error: %1").arg(message));
     appendEventLog(QDateTime::currentDateTime().toString(QStringLiteral("HH:mm:ss")),
                    QStringLiteral("system"), QStringLiteral("API error"), QString(),
                    message, /*bad=*/true);
-    showStatusMessage(message, 6000);
+    showStatusMessage(message, kStatusErrorMs);
 }
 
 void MainWindow::appendConsole(const QString &line, int level)
