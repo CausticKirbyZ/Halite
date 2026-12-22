@@ -63,6 +63,8 @@ ListenerDialog::ListenerDialog(QWidget *parent)
                                          QStringLiteral("dns"));
             });
 
+    // PayloadGeneratorDialog validates its free-text timing fields against
+    // these same bounds; keep the two dialogs in sync.
     m_sleepSpin = new QSpinBox;
     m_sleepSpin->setRange(1, 86400);
     m_sleepSpin->setValue(30);

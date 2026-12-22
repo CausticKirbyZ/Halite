@@ -66,7 +66,7 @@ PayloadGeneratorDialog::PayloadGeneratorDialog(const QJsonArray &listeners,
     form->addRow(QStringLiteral("Artifact"), m_artifactCombo);
 
     m_sleepEdit = new QLineEdit;
-    m_sleepEdit->setToolTip(QStringLiteral("beacon interval in seconds"));
+    m_sleepEdit->setToolTip(QStringLiteral("beacon interval in seconds, 1-86400"));
     form->addRow(QStringLiteral("Sleep (s)"), m_sleepEdit);
 
     m_jitterEdit = new QLineEdit;
@@ -238,12 +238,23 @@ void PayloadGeneratorDialog::onGenerateClicked()
         return;
     }
 
+    // Optional timing overrides: an empty field inherits the listener's
+    // value server-side. Non-empty input must parse and fall inside the
+    // ranges ListenerDialog's spin boxes enforce (the server only requires
+    // sleep > 0); keep the two dialogs in sync.
     const QString sleepText = m_sleepEdit->text().trimmed();
     if (!sleepText.isEmpty()) {
         bool ok = false;
-        if (sleepText.toInt(&ok) <= 0) {
+        const int sleep = sleepText.toInt(&ok);
+        if (!ok) {
             QMessageBox::warning(this, QStringLiteral("Generate payload"),
-                                 QStringLiteral("Sleep must be positive."));
+                                 QStringLiteral("Sleep must be a whole number."));
+            return;
+        }
+        if (sleep < 1 || sleep > 86400) {
+            QMessageBox::warning(this, QStringLiteral("Generate payload"),
+                                 QStringLiteral(
+                                     "Sleep must be between 1 and 86400 seconds."));
             return;
         }
     }
@@ -252,7 +263,12 @@ void PayloadGeneratorDialog::onGenerateClicked()
     if (!jitterText.isEmpty()) {
         bool ok = false;
         const int jitter = jitterText.toInt(&ok);
-        if (!ok || jitter < 0 || jitter > 100) {
+        if (!ok) {
+            QMessageBox::warning(this, QStringLiteral("Generate payload"),
+                                 QStringLiteral("Jitter must be a whole number."));
+            return;
+        }
+        if (jitter < 0 || jitter > 100) {
             QMessageBox::warning(this, QStringLiteral("Generate payload"),
                                  QStringLiteral("Jitter must be 0-100."));
             return;
