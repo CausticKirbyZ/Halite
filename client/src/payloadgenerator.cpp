@@ -1,5 +1,5 @@
 #include "payloadgenerator.h"
-#include "theme.h"
+#include "windowframe.h"
 
 #include <QCheckBox>
 #include <QComboBox>
@@ -18,9 +18,8 @@ PayloadGeneratorDialog::PayloadGeneratorDialog(const QJsonArray &listeners,
                                                QWidget *parent)
     : QDialog(parent)
 {
-    setWindowTitle(QStringLiteral("Generate payload"));
     setModal(true);
-    applyWindowFrame(this);
+    frameDialog(this, QStringLiteral("Generate payload"));
 
     auto *form = new QFormLayout;
 

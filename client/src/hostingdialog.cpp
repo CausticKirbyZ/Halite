@@ -1,5 +1,5 @@
 #include "hostingdialog.h"
-#include "theme.h"
+#include "windowframe.h"
 
 #include <QCheckBox>
 #include <QComboBox>
@@ -15,9 +15,8 @@
 HostingDialog::HostingDialog(QWidget *parent)
     : QDialog(parent)
 {
-    setWindowTitle(QStringLiteral("Payload hosting"));
     setModal(true);
-    applyWindowFrame(this);
+    frameDialog(this, QStringLiteral("Payload hosting"));
 
     auto *form = new QFormLayout;
 

@@ -1,5 +1,5 @@
 #include "logindialog.h"
-#include "theme.h"
+#include "windowframe.h"
 
 #include <QFormLayout>
 #include <QHBoxLayout>
@@ -16,9 +16,8 @@
 LoginDialog::LoginDialog(QWidget *parent)
     : QDialog(parent)
 {
-    setWindowTitle(QStringLiteral("Halite login"));
     setModal(true);
-    applyWindowFrame(this);
+    frameDialog(this, QStringLiteral("Halite login"));
 
     auto *form = new QFormLayout;
 

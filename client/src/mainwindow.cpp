@@ -1,5 +1,6 @@
 #include "mainwindow.h"
-#include "theme.h"
+#include "palette.h"
+#include "windowframe.h"
 
 #include "filesbrowser.h"
 #include "downloadsviewer.h"
@@ -3187,7 +3188,7 @@ void MainWindow::quickActionSleep()
     }
     QDialog dialog(this);
     dialog.setObjectName(QStringLiteral("sleepDialog"));
-    dialog.setWindowTitle(QStringLiteral("Adjust sleep"));
+    frameDialog(&dialog, QStringLiteral("Adjust sleep"));
 
     auto *form = new QFormLayout;
     auto *secondsSpin = new QSpinBox;
@@ -3257,7 +3258,7 @@ void MainWindow::quickActionInject(const QString &method, qint64 prefillPid)
     dialog.setObjectName(QStringLiteral("injectDialog"));
     const QString target =
         m_selectedAgentName.isEmpty() ? m_selectedAgentId : m_selectedAgentName;
-    dialog.setWindowTitle(QStringLiteral("Inject into %1").arg(target));
+    frameDialog(&dialog, QStringLiteral("Inject into %1").arg(target));
 
     auto *form = new QFormLayout;
     auto *pidSpin = new QSpinBox;
@@ -3391,7 +3392,7 @@ void MainWindow::onFetchDir(const QString &agentId, const QString &path)
 void MainWindow::onFilesUpload(const QString &remoteDir)
 {
     QDialog dialog(this);
-    dialog.setWindowTitle(QStringLiteral("Upload file"));
+    frameDialog(&dialog, QStringLiteral("Upload file"));
     auto *layout = new QVBoxLayout(&dialog);
 
     auto *pathRow = new QHBoxLayout;
@@ -4313,8 +4314,7 @@ void MainWindow::showPayloadDetails(const QJsonObject &payload)
     const qint64 id = payload.value(QStringLiteral("id")).toVariant().toLongLong();
 
     QDialog dialog(this);
-    dialog.setWindowTitle(QStringLiteral("Payload %1 — full details").arg(id));
-    applyWindowFrame(&dialog);
+    frameDialog(&dialog, QStringLiteral("Payload %1 — full details").arg(id));
 
     // Descriptions mirroring the Generate dialog's combo labels, so the
     // details read the same way the build options were picked.
@@ -5327,11 +5327,12 @@ void MainWindow::setEventRow(int row, const EventEntry &entry)
         entry.agentId.isEmpty() ? QStringLiteral("-") : entry.agentId);
     auto *detailsItem = new QTableWidgetItem(entry.details);
     if (entry.bad) {
-        const QColor red(0xe0, 0x55, 0x55); // theme's error accent
-        timeItem->setForeground(red);
-        eventItem->setForeground(red);
-        agentItem->setForeground(red);
-        detailsItem->setForeground(red);
+        // The shared palette's error accent (palette.h) — the same red
+        // the theme QSS paints errors with, not a copied literal.
+        timeItem->setForeground(palette::kRed);
+        eventItem->setForeground(palette::kRed);
+        agentItem->setForeground(palette::kRed);
+        detailsItem->setForeground(palette::kRed);
     }
     m_eventLogTable->setItem(row, 0, timeItem);
     m_eventLogTable->setItem(row, 1, eventItem);

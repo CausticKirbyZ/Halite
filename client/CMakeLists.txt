@@ -34,8 +34,10 @@ qt_add_executable(halite_client
     src/screenshotsviewer.cpp
     src/screenshotsviewer.h
     src/windowframe.cpp
+    src/windowframe.h
     src/theme.cpp
     src/theme.h
+    src/palette.h
     src/savefilehelper.cpp
     src/savefilehelper.h
     src/uicommon.cpp

@@ -1,5 +1,5 @@
 #include "listenerdialog.h"
-#include "theme.h"
+#include "windowframe.h"
 
 #include <QCheckBox>
 #include <QComboBox>
@@ -16,9 +16,8 @@
 ListenerDialog::ListenerDialog(QWidget *parent)
     : QDialog(parent)
 {
-    setWindowTitle(QStringLiteral("Listener"));
     setModal(true);
-    applyWindowFrame(this);
+    frameDialog(this, QStringLiteral("Listener"));
 
     auto *form = new QFormLayout;
 

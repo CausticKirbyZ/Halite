@@ -1,4 +1,5 @@
 #include "graphview.h"
+#include "palette.h"
 
 #include <QApplication>
 #include <QGraphicsItem>
@@ -18,25 +19,17 @@
 #include <algorithm>
 
 // ---------------------------------------------------------------------------
-// "neon grid" palette (mirrors theme.cpp): dark blue-black panels, cyan/pink
-// accents, the one red of the error colour reused for dead sessions.
+// Painting colours come from the shared "neon grid" palette
+// (palette.h) — the same constants theme.cpp interpolates into the
+// QSS, so the graph and the styled widgets cannot drift apart. The node
+// roles map onto shared surfaces and accents (agent nodes paint with
+// kControl, listener nodes with kField, killed sessions with kRed,
+// disabled listeners with kControlBorder); kGraphGrid, kGold and the
+// two edge colours are graph-only roles that live in the palette too.
 // ---------------------------------------------------------------------------
-namespace {
+using namespace palette;
 
-const QColor kBg(0x0a, 0x0a, 0x16);          // view background (matches console)
-const QColor kGrid(0x15, 0x15, 0x2c);        // faint grid lines
-const QColor kPanel(0x16, 0x16, 0x2b);       // agent node fill
-const QColor kListenerPanel(0x10, 0x10, 0x21); // listener node fill
-const QColor kBorder(0x3a, 0x3a, 0x63);      // neutral border / disabled accent
-const QColor kText(0xe6, 0xe8, 0xf5);        // body text
-const QColor kDimText(0x8b, 0x90, 0xb3);     // secondary text
-const QColor kCyan(0x00, 0xe5, 0xff);        // active accent
-const QColor kLightCyan(0x7d, 0xf9, 0xff);   // listener accent
-const QColor kPink(0xff, 0x2e, 0x88);        // selection accent
-const QColor kRed(0xe0, 0x55, 0x55);         // killed / error accent
-const QColor kGold(0xff, 0xc2, 0x4d);        // high-integrity ("privileged") accent
-const QColor kEgressEdge(0x4a, 0x4a, 0x80);  // agent -> listener (C2 egress)
-const QColor kPivotEdge(0xb0, 0x50, 0x8e);   // parent -> child (pivot chain)
+namespace {
 
 constexpr qreal kAgentW = 168;
 constexpr qreal kAgentH = 58;
@@ -174,7 +167,7 @@ public:
             pen.setStyle(Qt::DashLine); // a dead session reads differently
         }
         painter->setPen(pen);
-        painter->setBrush(kPanel);
+        painter->setBrush(kControl);
         painter->drawPath(path);
 
         // status dot, top-right corner
@@ -208,14 +201,14 @@ public:
             shield.quadTo(c + QPointF(8, 5.5), c + QPointF(0, 9));
             shield.quadTo(c + QPointF(-8, 5.5), c + QPointF(-8, -1));
             shield.closeSubpath();
-            painter->setPen(QPen(kBg, 2)); // dark rim: separates it from the border
+            painter->setPen(QPen(kConsole, 2)); // dark rim: separates it from the border
             painter->setBrush(kGold);
             painter->drawPath(shield);
             QPainterPath check;
             check.moveTo(c + QPointF(-3.5, -1.5));
             check.lineTo(c + QPointF(-1, 1.5));
             check.lineTo(c + QPointF(4, -4));
-            painter->setPen(QPen(kBg, 2.2, Qt::SolidLine, Qt::RoundCap,
+            painter->setPen(QPen(kConsole, 2.2, Qt::SolidLine, Qt::RoundCap,
                                  Qt::RoundJoin));
             painter->setBrush(Qt::NoBrush);
             painter->drawPath(check);
@@ -303,8 +296,8 @@ public:
             painter->drawPolygon(hexagon(5));
         }
 
-        painter->setPen(QPen(m_enabled ? kLightCyan : kBorder, 2));
-        painter->setBrush(kListenerPanel);
+        painter->setPen(QPen(m_enabled ? kLightCyan : kControlBorder, 2));
+        painter->setBrush(kField);
         painter->drawPolygon(hex);
 
         const QFont font = painter->font();
@@ -998,10 +991,10 @@ void GraphView::zoomAtViewPoint(const QPoint &viewPos, double factor)
 
 void GraphView::drawBackground(QPainter *painter, const QRectF &rect)
 {
-    painter->fillRect(rect, kBg);
+    painter->fillRect(rect, kConsole);
 
     // The faint grid the theme is named after.
-    painter->setPen(QPen(kGrid, 1));
+    painter->setPen(QPen(kGraphGrid, 1));
     constexpr qreal kGridStep = 48;
     const qreal left = qFloor(rect.left() / kGridStep) * kGridStep;
     const qreal top = qFloor(rect.top() / kGridStep) * kGridStep;

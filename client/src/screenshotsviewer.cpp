@@ -1,5 +1,6 @@
 #include "screenshotsviewer.h"
 #include "savefilehelper.h"
+#include "windowframe.h"
 
 #include <QByteArray>
 #include <QBuffer>
@@ -259,8 +260,15 @@ void ScreenshotsViewer::openFullSize(int index)
 
     auto *dialog = new QDialog(this);
     dialog->setAttribute(Qt::WA_DeleteOnClose);
-    dialog->setWindowTitle(QStringLiteral("Screenshot — task %1").arg(
-        shot.taskId));
+
+    // Save… rides in the title bar's action slot; the title bar's × is
+    // the close affordance, so the old bottom Save/Close row is gone —
+    // nothing is lost (the dialog is fire-and-forget: nobody reads its
+    // result, and WA_DeleteOnClose reaps it either way).
+    auto *saveButton = new QPushButton(QStringLiteral("Save…"));
+    saveButton->setObjectName(QStringLiteral("shotSaveButton"));
+    frameDialog(dialog, QStringLiteral("Screenshot — task %1").arg(shot.taskId),
+                saveButton);
 
     auto *layout = new QVBoxLayout(dialog);
     auto *scroll = new QScrollArea;
@@ -271,16 +279,6 @@ void ScreenshotsViewer::openFullSize(int index)
     label->setAlignment(Qt::AlignCenter);
     scroll->setWidget(label);
     layout->addWidget(scroll, 1);
-
-    auto *buttons = new QHBoxLayout;
-    auto *saveButton = new QPushButton(QStringLiteral("Save…"));
-    saveButton->setObjectName(QStringLiteral("shotSaveButton"));
-    auto *closeButton = new QPushButton(QStringLiteral("Close"));
-    closeButton->setObjectName(QStringLiteral("shotCloseButton"));
-    buttons->addStretch(1);
-    buttons->addWidget(saveButton);
-    buttons->addWidget(closeButton);
-    layout->addLayout(buttons);
 
     connect(saveButton, &QPushButton::clicked, dialog, [dialog, shot] {
         const QString ext = shot.jpeg ? QStringLiteral("jpg")
@@ -311,7 +309,6 @@ void ScreenshotsViewer::openFullSize(int index)
             QMessageBox::warning(dialog, QStringLiteral("Save screenshot"), error);
         }
     });
-    connect(closeButton, &QPushButton::clicked, dialog, &QDialog::accept);
 
     // Fit the capture where it fits; scroll beyond that.
     const QSize natural = shot.image.size();
