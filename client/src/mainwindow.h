@@ -120,6 +120,10 @@ private slots:
     void configureHosting();
     void copyHostingUrl();
     void onHostingUpdated(const QJsonObject &hosting);
+    // BOFs / Dotnet tabs: refresh + received stay per resource (each
+    // caches its own list for command resolution and updates the status
+    // counts); the action slots delegate to the shared artifact-library
+    // methods — plan §3.4 — via bofLibrary()/dotnetLibrary().
     void refreshBofs();
     void onBofsReceived(const QJsonArray &bofs);
     void uploadBof();
@@ -189,8 +193,6 @@ private:
     void populateTasksTable(const QJsonArray &tasks);
     void populateListenersTable(const QJsonArray &listeners);
     void populatePayloadsTable(const QJsonArray &payloads);
-    void populateBofsTable(const QJsonArray &bofs);
-    void populateDotnetsTable(const QJsonArray &dotnets);
     void showTaskResult(const QJsonObject &task, const QJsonValue &result,
                         bool fromConsole);
     // Event log tab: server-side events (beacon check-ins/connections,
@@ -262,8 +264,40 @@ private:
     void notifyHostingBindError(const QString &endpoint, int port,
                                 const QString &bindError);
     void updateHostingStatusLabel();
-    QJsonObject selectedBof() const;
-    QJsonObject selectedDotnet() const;
+    // One stored-artifact library (BOFs or Dotnet). Plan §3.4: the two
+    // tabs run the SAME flow — populate, upload, run-selected, delete
+    // confirmation, selection debug line — over different resources, so
+    // the descriptor carries every per-resource difference (table,
+    // wording, file filter, API calls, run-command syntax) and the
+    // *Artifact methods below are the single implementation. Built by
+    // bofLibrary()/dotnetLibrary() in mainwindow.cpp.
+    struct ArtifactLibrary {
+        QTableWidget *table = nullptr; // the library's records table
+        QString displayName;  // "BOF" / ".NET" — confirmation titles/prose
+        QString selectedWhat; // "a BOF" / "a .NET file" — guard noun phrase
+        QString emptyFileMessage; // "object is empty" / "file is empty"
+        QString dialogTitle;  // upload file-dialog caption
+        QString fileFilter;   // upload file-dialog filter
+        QString commandWord;  // "bof" / "dotnet" — selection debug prefix
+        QString runHint;      // the debug line's run-with clause, %1 = id
+        QString recordNoun;   // "object" / "file" — delete-confirmation prose
+        std::function<void(const QString &, const QByteArray &)> upload;
+        std::function<void(qint64)> remove;
+        std::function<QString(const QJsonObject &)> runCommand;
+    };
+    ArtifactLibrary bofLibrary();
+    ArtifactLibrary dotnetLibrary();
+    // Shared artifact-library flow (plan §3.4). populate/selected are
+    // table-only helpers — both libraries show the same five columns over
+    // the same record shape — the rest drive the guards, dialogs and
+    // console lines through the descriptor.
+    static void populateArtifactTable(QTableWidget *table,
+                                      const QJsonArray &records);
+    static QJsonObject selectedArtifactRecord(QTableWidget *table);
+    void uploadArtifact(const ArtifactLibrary &lib);
+    void runSelectedArtifact(const ArtifactLibrary &lib);
+    void deleteArtifact(const ArtifactLibrary &lib);
+    void onArtifactRowChanged(const ArtifactLibrary &lib, int row);
     void scheduleAgentRefresh();
     // Recolours the status-bar connection label from the event hub's live
     // state (green connected / red disconnected — the QSS keys off a

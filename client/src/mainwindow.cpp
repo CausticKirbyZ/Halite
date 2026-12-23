@@ -2723,7 +2723,7 @@ void MainWindow::parseCommand(const QString &line, const QString &agentId,
         if (tokens.isEmpty()) {
             // Bare "bof": fall back to the BOFs tab's selected row, so the
             // operator can run what they are looking at without retyping.
-            const QJsonObject selected = selectedBof();
+            const QJsonObject selected = selectedArtifactRecord(m_bofsTable);
             if (selected.isEmpty()) {
                 say(QStringLiteral("usage: bof <name-or-id> [args...] — args may "
                                    "carry i:/s:/Z:/b:/z: type prefixes; or select "
@@ -4503,6 +4503,217 @@ void MainWindow::showPayloadDetails(const QJsonObject &payload)
     dialog.exec();
 }
 
+// ------------------------------------------------------- artifact libraries
+//
+// The BOFs and Dotnet tabs (docs/protocol.md "BOFs"/"Dotnet") are the
+// same flow over different stored resources: a records table, an
+// upload button, a Run-on-implant button, a delete button and a
+// selection debug line. Plan §3.4 keeps ONE implementation of that flow
+// (the *Artifact methods below), parameterised by the ArtifactLibrary
+// descriptor; bofLibrary()/dotnetLibrary() are the per-resource
+// parameter table — everything the two flows do differently (file
+// filter, wording, API calls, run-command syntax) is declared there.
+
+MainWindow::ArtifactLibrary MainWindow::bofLibrary()
+{
+    ArtifactLibrary lib;
+    lib.table = m_bofsTable;
+    lib.displayName = QStringLiteral("BOF");
+    lib.selectedWhat = QStringLiteral("a BOF");
+    lib.emptyFileMessage = QStringLiteral("object is empty");
+    lib.dialogTitle = QStringLiteral("Upload BOF object");
+    lib.fileFilter = QStringLiteral("COFF object files (*.obj *.o);;All files (*)");
+    lib.commandWord = QStringLiteral("bof");
+    lib.runHint = QStringLiteral("'bof %1' on the selected implant");
+    lib.recordNoun = QStringLiteral("object");
+    lib.upload = [this](const QString &name, const QByteArray &raw) {
+        // The server enforces name uniqueness and the 1 MiB cap for BOFs
+        // (docs/protocol.md "BOFs"); rejections surface as apiError lines.
+        m_api.uploadBof(name, raw);
+    };
+    lib.remove = [this](qint64 bofId) { m_api.deleteBof(bofId); };
+    lib.runCommand = [this](const QJsonObject &bof) {
+        // `bof <id>` — a COFF object carries no execution mode.
+        return QStringLiteral("bof %1")
+            .arg(QString::number(bof.value(QStringLiteral("id")).toDouble(), 'f', 0));
+    };
+    return lib;
+}
+
+MainWindow::ArtifactLibrary MainWindow::dotnetLibrary()
+{
+    ArtifactLibrary lib;
+    lib.table = m_dotnetsTable;
+    lib.displayName = QStringLiteral(".NET");
+    lib.selectedWhat = QStringLiteral("a .NET file");
+    lib.emptyFileMessage = QStringLiteral("file is empty");
+    lib.dialogTitle = QStringLiteral("Upload .NET executable");
+    lib.fileFilter = QStringLiteral("Executable files (*.exe *.dll);;All files (*)");
+    lib.commandWord = QStringLiteral("dotnet");
+    lib.runHint = QStringLiteral("'dotnet inline %1' (or subproc) on the selected implant");
+    lib.recordNoun = QStringLiteral("file");
+    lib.upload = [this](const QString &name, const QByteArray &raw) {
+        // Name uniqueness is enforced server-side; .NET uploads have NO
+        // size cap (docs/protocol.md "Dotnet"). Rejections surface as
+        // apiError lines.
+        m_api.uploadDotnet(name, raw);
+    };
+    lib.remove = [this](qint64 dotnetId) { m_api.deleteDotnet(dotnetId); };
+    lib.runCommand = [this](const QJsonObject &dotnet) {
+        // `dotnet <mode> <id>` — the execution mode is ALWAYS explicit
+        // (inline|subproc); the toolbar combo beside the Run button picks
+        // it (docs/protocol.md "Dotnet").
+        const QString mode = m_dotnetModeCombo->currentData().toString();
+        return QStringLiteral("dotnet %1 %2")
+            .arg(mode, QString::number(dotnet.value(QStringLiteral("id")).toDouble(),
+                                                   'f', 0));
+    };
+    return lib;
+}
+
+// Both libraries show the same five columns (ID/Name/SHA256/Size/
+// Created) over the same record shape, so the population logic is
+// identical — only the table differs.
+void MainWindow::populateArtifactTable(QTableWidget *table, const QJsonArray &records)
+{
+    table->setRowCount(static_cast<int>(records.size()));
+    int row = 0;
+    for (const QJsonValue &value : records) {
+        const QJsonObject record = value.toObject();
+        const qint64 id = static_cast<qint64>(record.value(QStringLiteral("id")).toDouble());
+
+        auto *idItem = new QTableWidgetItem(QString::number(id));
+        idItem->setData(Qt::UserRole, QString::number(id));
+        // The full record rides along so Run/Delete need no extra fetch.
+        idItem->setData(Qt::UserRole + 1, QVariant::fromValue(record));
+        table->setItem(row, 0, idItem);
+        table->setItem(row, 1,
+                         new QTableWidgetItem(record.value(QStringLiteral("name")).toString()));
+        const QString sha = record.value(QStringLiteral("sha256")).toString();
+        auto *shaItem = new QTableWidgetItem(sha.left(16));
+        shaItem->setToolTip(sha); // elided; the full digest on hover
+        table->setItem(row, 2, shaItem);
+        table->setItem(
+            row, 3,
+            new QTableWidgetItem(QString::number(record.value(QStringLiteral("size")).toDouble(),
+                                                 'f', 0)));
+        table->setItem(row, 4,
+                         new QTableWidgetItem(record.value(QStringLiteral("created_at")).toString()));
+        row++;
+    }
+}
+
+// The selected record's full row — it rides along on column 0's
+// UserRole+1 (populateArtifactTable), so Run/Delete need no extra
+// fetch. Both libraries select the same way.
+QJsonObject MainWindow::selectedArtifactRecord(QTableWidget *table)
+{
+    if (!table || table->currentRow() < 0) {
+        return {};
+    }
+    QTableWidgetItem *item = table->item(table->currentRow(), 0);
+    if (!item) {
+        return {};
+    }
+    return item->data(Qt::UserRole + 1).toJsonObject();
+}
+
+// Upload flow: connection guard → file pick → read → empty check → API
+// call → "uploading..." notice. The per-resource parts (dialog title and
+// filter, empty-file wording, the API call itself) all live in the
+// descriptor.
+void MainWindow::uploadArtifact(const ArtifactLibrary &lib)
+{
+    if (!requireConnection(statusMessageSink(), m_api.isConfigured())) {
+        return;
+    }
+    const QString path =
+        QFileDialog::getOpenFileName(this, lib.dialogTitle, QString(), lib.fileFilter);
+    if (path.isEmpty()) {
+        return;
+    }
+    QFile file{path};
+    if (!file.open(QIODevice::ReadOnly)) {
+        showStatusMessage(QStringLiteral("could not read %1").arg(path),
+                          kStatusNoticeMs);
+        return;
+    }
+    const QByteArray raw = file.readAll();
+    file.close();
+    if (raw.isEmpty()) {
+        showStatusMessage(lib.emptyFileMessage, kStatusNoticeMs);
+        return;
+    }
+    // Name after the file. Rejections — duplicate names, and for BOFs
+    // the 1 MiB cap (.NET has none; docs/protocol.md) — surface as
+    // apiError lines from the API client.
+    lib.upload(QFileInfo{path}.fileName(), raw);
+    showStatusMessage(QStringLiteral("uploading %1...").arg(QFileInfo{path}.fileName()),
+                      kStatusNoticeMs);
+}
+
+// Run-on-implant flow: record + agent guards, then the typed-command
+// path. The descriptor builds the command (`bof <id>` vs `dotnet <mode>
+// <id>`), so echo, dispatch matching and console rendering come free.
+void MainWindow::runSelectedArtifact(const ArtifactLibrary &lib)
+{
+    const QJsonObject record = selectedArtifactRecord(lib.table);
+    if (!requireSelection(statusMessageSink(), !record.isEmpty(), lib.selectedWhat)) {
+        return;
+    }
+    if (!requireSelection(statusMessageSink(), !m_selectedAgentId.isEmpty(),
+                          QStringLiteral("an agent"))) {
+        return;
+    }
+    runCommandLine(lib.runCommand(record));
+}
+
+// Delete flow: record guard → confirmDestructive → API delete. The
+// confirmation names the record and what losing it costs; the record
+// noun ("object"/"file") is per-resource prose.
+void MainWindow::deleteArtifact(const ArtifactLibrary &lib)
+{
+    const QJsonObject record = selectedArtifactRecord(lib.table);
+    if (!requireSelection(statusMessageSink(), !record.isEmpty(), lib.selectedWhat)) {
+        return;
+    }
+    const qint64 id = static_cast<qint64>(record.value(QStringLiteral("id")).toDouble());
+    if (confirmDestructive(
+            this, QStringLiteral("Delete %1").arg(lib.displayName),
+            QStringLiteral("Delete %1 %2 (%3)? Tasks referencing "
+                           "it will dispatch without the %4 and "
+                           "fail on the implant.")
+                .arg(lib.displayName, QString::number(id),
+                     record.value(QStringLiteral("name")).toString(), lib.recordNoun))) {
+        lib.remove(id);
+    }
+}
+
+// Selection debug line: the record's full identity once per selection
+// (the sha256 is elided in the table, and "run this" needs the name for
+// the command). The run-with clause is per-resource — BOFs always run
+// bare, .NET states its explicit mode; %1 in the hint is the record id.
+void MainWindow::onArtifactRowChanged(const ArtifactLibrary &lib, int row)
+{
+    if (row < 0) {
+        return;
+    }
+    const QJsonObject record = selectedArtifactRecord(lib.table);
+    if (record.isEmpty()) {
+        return;
+    }
+    const QString id =
+        QString::number(record.value(QStringLiteral("id")).toDouble(), 'f', 0);
+    appendConsole(QStringLiteral("%1 %2: %3 (%4 bytes, sha256 %5) — run with %6")
+                      .arg(lib.commandWord, id,
+                           record.value(QStringLiteral("name")).toString(),
+                           QString::number(record.value(QStringLiteral("size")).toDouble(),
+                                           'f', 0),
+                           record.value(QStringLiteral("sha256")).toString(),
+                           lib.runHint.arg(id)),
+                  kLogDebug);
+}
+
 // -------------------------------------------------------------------- bofs
 //
 // Stored COFF objects (docs/protocol.md "BOFs"). Upload manages the
@@ -4522,136 +4733,27 @@ void MainWindow::onBofsReceived(const QJsonArray &bofs)
 {
     m_bofs = bofs; // cached for the `bof <name>` command resolution
     updateStatusCounts();
-    populateBofsTable(bofs);
-}
-
-void MainWindow::populateBofsTable(const QJsonArray &bofs)
-{
-    m_bofsTable->setRowCount(static_cast<int>(bofs.size()));
-    int row = 0;
-    for (const QJsonValue &value : bofs) {
-        const QJsonObject bof = value.toObject();
-        const qint64 id = static_cast<qint64>(bof.value(QStringLiteral("id")).toDouble());
-
-        auto *idItem = new QTableWidgetItem(QString::number(id));
-        idItem->setData(Qt::UserRole, QString::number(id));
-        // The full record rides along so Run/Delete need no extra fetch.
-        idItem->setData(Qt::UserRole + 1, QVariant::fromValue(bof));
-        m_bofsTable->setItem(row, 0, idItem);
-        m_bofsTable->setItem(row, 1,
-                             new QTableWidgetItem(bof.value(QStringLiteral("name")).toString()));
-        const QString sha = bof.value(QStringLiteral("sha256")).toString();
-        auto *shaItem = new QTableWidgetItem(sha.left(16));
-        shaItem->setToolTip(sha); // elided; the full digest on hover
-        m_bofsTable->setItem(row, 2, shaItem);
-        m_bofsTable->setItem(
-            row, 3,
-            new QTableWidgetItem(QString::number(bof.value(QStringLiteral("size")).toDouble(),
-                                                 'f', 0)));
-        m_bofsTable->setItem(row, 4,
-                             new QTableWidgetItem(bof.value(QStringLiteral("created_at")).toString()));
-        row++;
-    }
+    populateArtifactTable(m_bofsTable, bofs);
 }
 
 void MainWindow::uploadBof()
 {
-    if (!requireConnection(statusMessageSink(), m_api.isConfigured())) {
-        return;
-    }
-    const QString path = QFileDialog::getOpenFileName(
-        this, QStringLiteral("Upload BOF object"), QString(),
-        QStringLiteral("COFF object files (*.obj *.o);;All files (*)"));
-    if (path.isEmpty()) {
-        return;
-    }
-    QFile file{path};
-    if (!file.open(QIODevice::ReadOnly)) {
-        showStatusMessage(QStringLiteral("could not read %1").arg(path),
-                          kStatusNoticeMs);
-        return;
-    }
-    const QByteArray raw = file.readAll();
-    file.close();
-    if (raw.isEmpty()) {
-        showStatusMessage(QStringLiteral("object is empty"), kStatusNoticeMs);
-        return;
-    }
-    // Name after the file (the server enforces uniqueness and the 1 MiB
-    // cap; both surface as apiError lines on rejection).
-    m_api.uploadBof(QFileInfo{path}.fileName(), raw);
-    showStatusMessage(QStringLiteral("uploading %1...").arg(QFileInfo{path}.fileName()),
-                      kStatusNoticeMs);
+    uploadArtifact(bofLibrary());
 }
 
 void MainWindow::runSelectedBof()
 {
-    const QJsonObject bof = selectedBof();
-    if (!requireSelection(statusMessageSink(), !bof.isEmpty(),
-                          QStringLiteral("a BOF"))) {
-        return;
-    }
-    if (!requireSelection(statusMessageSink(), !m_selectedAgentId.isEmpty(),
-                          QStringLiteral("an agent"))) {
-        return;
-    }
-    // The typed-command path: echoes "> bof <id>", registers the dispatch
-    // so the object's output renders beacon-style in the console.
-    runCommandLine(QStringLiteral("bof %1")
-                       .arg(QString::number(bof.value(QStringLiteral("id")).toDouble(),
-                                            'f', 0)));
+    runSelectedArtifact(bofLibrary());
 }
 
 void MainWindow::deleteBof()
 {
-    const QJsonObject bof = selectedBof();
-    if (!requireSelection(statusMessageSink(), !bof.isEmpty(),
-                          QStringLiteral("a BOF"))) {
-        return;
-    }
-    const qint64 id = static_cast<qint64>(bof.value(QStringLiteral("id")).toDouble());
-    if (confirmDestructive(this, QStringLiteral("Delete BOF"),
-                           QStringLiteral("Delete BOF %1 (%2)? Tasks referencing "
-                                          "it will dispatch without the object and "
-                                          "fail on the implant.")
-                               .arg(QString::number(id),
-                                    bof.value(QStringLiteral("name")).toString()))) {
-        m_api.deleteBof(id);
-    }
-}
-
-QJsonObject MainWindow::selectedBof() const
-{
-    if (!m_bofsTable || m_bofsTable->currentRow() < 0) {
-        return {};
-    }
-    QTableWidgetItem *item = m_bofsTable->item(m_bofsTable->currentRow(), 0);
-    if (!item) {
-        return {};
-    }
-    return item->data(Qt::UserRole + 1).toJsonObject();
+    deleteArtifact(bofLibrary());
 }
 
 void MainWindow::onBofRowChanged(int row, int)
 {
-    if (row < 0) {
-        return;
-    }
-    const QJsonObject bof = selectedBof();
-    if (bof.isEmpty()) {
-        return;
-    }
-    // Show the object's full identity once per selection: the sha256 is
-    // elided in the table, and "run this" needs the name for the command.
-    appendConsole(QStringLiteral("bof %1: %2 (%3 bytes, sha256 %4) — run with "
-                                 "'bof %1' on the selected implant")
-                      .arg(QString::number(bof.value(QStringLiteral("id")).toDouble(),
-                                           'f', 0))
-                      .arg(bof.value(QStringLiteral("name")).toString())
-                      .arg(QString::number(bof.value(QStringLiteral("size")).toDouble(),
-                                           'f', 0))
-                      .arg(bof.value(QStringLiteral("sha256")).toString()),
-               kLogDebug);
+    onArtifactRowChanged(bofLibrary(), row);
 }
 
 // ------------------------------------------------------------------ dotnets
@@ -4674,141 +4776,27 @@ void MainWindow::onDotnetsReceived(const QJsonArray &dotnets)
 {
     m_dotnets = dotnets; // cached for the `dotnet <mode> <name>` resolution
     updateStatusCounts();
-    populateDotnetsTable(dotnets);
-}
-
-void MainWindow::populateDotnetsTable(const QJsonArray &dotnets)
-{
-    m_dotnetsTable->setRowCount(static_cast<int>(dotnets.size()));
-    int row = 0;
-    for (const QJsonValue &value : dotnets) {
-        const QJsonObject dotnet = value.toObject();
-        const qint64 id = static_cast<qint64>(dotnet.value(QStringLiteral("id")).toDouble());
-
-        auto *idItem = new QTableWidgetItem(QString::number(id));
-        idItem->setData(Qt::UserRole, QString::number(id));
-        // The full record rides along so Run/Delete need no extra fetch.
-        idItem->setData(Qt::UserRole + 1, QVariant::fromValue(dotnet));
-        m_dotnetsTable->setItem(row, 0, idItem);
-        m_dotnetsTable->setItem(row, 1,
-                                new QTableWidgetItem(dotnet.value(QStringLiteral("name")).toString()));
-        const QString sha = dotnet.value(QStringLiteral("sha256")).toString();
-        auto *shaItem = new QTableWidgetItem(sha.left(16));
-        shaItem->setToolTip(sha); // elided; the full digest on hover
-        m_dotnetsTable->setItem(row, 2, shaItem);
-        m_dotnetsTable->setItem(
-            row, 3,
-            new QTableWidgetItem(QString::number(dotnet.value(QStringLiteral("size")).toDouble(),
-                                                 'f', 0)));
-        m_dotnetsTable->setItem(row, 4,
-                                new QTableWidgetItem(dotnet.value(QStringLiteral("created_at")).toString()));
-        row++;
-    }
+    populateArtifactTable(m_dotnetsTable, dotnets);
 }
 
 void MainWindow::uploadDotnet()
 {
-    if (!requireConnection(statusMessageSink(), m_api.isConfigured())) {
-        return;
-    }
-    const QString path = QFileDialog::getOpenFileName(
-        this, QStringLiteral("Upload .NET executable"), QString(),
-        QStringLiteral("Executable files (*.exe *.dll);;All files (*)"));
-    if (path.isEmpty()) {
-        return;
-    }
-    QFile file{path};
-    if (!file.open(QIODevice::ReadOnly)) {
-        showStatusMessage(QStringLiteral("could not read %1").arg(path),
-                          kStatusNoticeMs);
-        return;
-    }
-    const QByteArray raw = file.readAll();
-    file.close();
-    if (raw.isEmpty()) {
-        showStatusMessage(QStringLiteral("file is empty"), kStatusNoticeMs);
-        return;
-    }
-    // Name after the file (the server enforces uniqueness; there is no
-    // size cap - docs/protocol.md "Dotnet"). Rejections surface as
-    // apiError lines.
-    m_api.uploadDotnet(QFileInfo{path}.fileName(), raw);
-    showStatusMessage(QStringLiteral("uploading %1...").arg(QFileInfo{path}.fileName()),
-                      kStatusNoticeMs);
+    uploadArtifact(dotnetLibrary());
 }
 
 void MainWindow::runSelectedDotnet()
 {
-    const QJsonObject dotnet = selectedDotnet();
-    if (!requireSelection(statusMessageSink(), !dotnet.isEmpty(),
-                          QStringLiteral("a .NET file"))) {
-        return;
-    }
-    if (!requireSelection(statusMessageSink(), !m_selectedAgentId.isEmpty(),
-                          QStringLiteral("an agent"))) {
-        return;
-    }
-    // The typed-command path with the combo's explicit mode: echoes
-    // "> dotnet <mode> <id>", registers the dispatch so the output
-    // renders beacon-style in the console.
-    const QString mode = m_dotnetModeCombo->currentData().toString();
-    runCommandLine(QStringLiteral("dotnet %1 %2")
-                       .arg(mode, QString::number(dotnet.value(QStringLiteral("id"))
-                                                      .toDouble(),
-                                                  'f', 0)));
+    runSelectedArtifact(dotnetLibrary());
 }
 
 void MainWindow::deleteDotnet()
 {
-    const QJsonObject dotnet = selectedDotnet();
-    if (!requireSelection(statusMessageSink(), !dotnet.isEmpty(),
-                          QStringLiteral("a .NET file"))) {
-        return;
-    }
-    const qint64 id = static_cast<qint64>(dotnet.value(QStringLiteral("id")).toDouble());
-    if (confirmDestructive(this, QStringLiteral("Delete .NET"),
-                           QStringLiteral("Delete .NET %1 (%2)? Tasks referencing "
-                                          "it will dispatch without the file and "
-                                          "fail on the implant.")
-                               .arg(QString::number(id),
-                                    dotnet.value(QStringLiteral("name")).toString()))) {
-        m_api.deleteDotnet(id);
-    }
-}
-
-QJsonObject MainWindow::selectedDotnet() const
-{
-    if (!m_dotnetsTable || m_dotnetsTable->currentRow() < 0) {
-        return {};
-    }
-    QTableWidgetItem *item = m_dotnetsTable->item(m_dotnetsTable->currentRow(), 0);
-    if (!item) {
-        return {};
-    }
-    return item->data(Qt::UserRole + 1).toJsonObject();
+    deleteArtifact(dotnetLibrary());
 }
 
 void MainWindow::onDotnetRowChanged(int row, int)
 {
-    if (row < 0) {
-        return;
-    }
-    const QJsonObject dotnet = selectedDotnet();
-    if (dotnet.isEmpty()) {
-        return;
-    }
-    // Show the file's full identity once per selection: the sha256 is
-    // elided in the table, and "run this" needs the name for the command.
-    appendConsole(QStringLiteral("dotnet %1: %2 (%3 bytes, sha256 %4) — run with "
-                                 "'dotnet inline %1' (or subproc) on the selected "
-                                 "implant")
-                      .arg(QString::number(dotnet.value(QStringLiteral("id")).toDouble(),
-                                           'f', 0))
-                      .arg(dotnet.value(QStringLiteral("name")).toString())
-                      .arg(QString::number(dotnet.value(QStringLiteral("size")).toDouble(),
-                                           'f', 0))
-                      .arg(dotnet.value(QStringLiteral("sha256")).toString()),
-               kLogDebug);
+    onArtifactRowChanged(dotnetLibrary(), row);
 }
 
 // ---------------------------------------------------------------- websocket
