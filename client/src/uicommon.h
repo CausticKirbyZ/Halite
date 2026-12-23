@@ -1,6 +1,7 @@
 #pragma once
 
 #include <QString>
+#include <QStringList>
 
 #include <functional>
 
@@ -151,6 +152,19 @@ bool requireSelection(const ShowStatusMessage &show, bool selected,
 // question/Yes|No/default-No block today.
 bool confirmDestructive(QWidget *parent, const QString &title,
                         const QString &message);
+
+// The one data-table factory for the client's read-only record tables
+// (plan §3.5): a fresh zero-row table whose columns are *headers*, with
+// the shared presentation setup — whole-row selection, no editing, the
+// last column stretched to fill the viewport, vertical header hidden.
+// *sortable* enables header-click sorting; only the agents table wants
+// it (the other record tables refresh whole and stay insertion-ordered).
+// Everything a table genuinely varies on beyond that — sort indicator,
+// column widths, icons, header tooltips, context menus — stays at the
+// call site, so the factory cannot hide per-table behavior.
+// Call sites: the seven record tables in MainWindow::buildUi (agents,
+// event log, jobs, listeners, payloads, BOFs, Dotnet).
+QTableWidget *makeDataTable(const QStringList &headers, bool sortable = false);
 
 // Installs *text* as a table's only row: one spanning, centered,
 // non-selectable hint. The table keeps its frame, columns and

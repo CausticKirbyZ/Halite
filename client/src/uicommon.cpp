@@ -1,8 +1,10 @@
 #include "uicommon.h"
 #include "palette.h"
 
+#include <QAbstractItemView>
 #include <QDialog>
 #include <QDialogButtonBox>
+#include <QHeaderView>
 #include <QLabel>
 #include <QMessageBox>
 #include <QPushButton>
@@ -33,6 +35,22 @@ bool confirmDestructive(QWidget *parent, const QString &title,
     return QMessageBox::question(parent, title, message,
                                  QMessageBox::Yes | QMessageBox::No,
                                  QMessageBox::No) == QMessageBox::Yes;
+}
+
+QTableWidget *makeDataTable(const QStringList &headers, bool sortable)
+{
+    auto *table = new QTableWidget(0, headers.size());
+    // Labels first: callers reach for horizontalHeaderItem(i) right
+    // after the factory to attach per-column tooltips.
+    table->setHorizontalHeaderLabels(headers);
+    table->setSelectionBehavior(QAbstractItemView::SelectRows);
+    table->setEditTriggers(QAbstractItemView::NoEditTriggers);
+    table->horizontalHeader()->setStretchLastSection(true);
+    table->verticalHeader()->setVisible(false);
+    if (sortable) {
+        table->setSortingEnabled(true);
+    }
+    return table;
 }
 
 void showTableEmptyState(QTableWidget *table, const QString &text)

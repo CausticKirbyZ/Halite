@@ -396,6 +396,21 @@ MainWindow::MainWindow(QWidget *parent)
     appendConsole(QStringLiteral("ready — the login dialog connects the client"));
 }
 
+// One tab-page frame (plan §3.5): a bare widget with the zero-margin
+// VBox every page in the main strip uses — the visible panel framing
+// comes from QSS on the page's object name, the layout only stacks the
+// page's contents. *page* receives the new widget; the returned layout
+// fills it. Only the main-strip pages share this frame: the bottom
+// strip's console page is an HBox row and consolePane carries its own
+// margins.
+static QVBoxLayout *beginTabPage(QWidget *&page)
+{
+    page = new QWidget;
+    auto *layout = new QVBoxLayout(page);
+    layout->setContentsMargins(0, 0, 0, 0);
+    return layout;
+}
+
 void MainWindow::buildUi()
 {
     // The menu bar (File/Edit/View) lives above the central widget; the
@@ -414,10 +429,8 @@ void MainWindow::buildUi()
 
     // ---- Agents tab: the implant list with its Refresh/Delete buttons.
     // Detach works like every other tab (drag off the bar or right-click).
-    m_agentsPane = new QWidget;
+    auto *agentsLayout = beginTabPage(m_agentsPane);
     m_agentsPane->setObjectName(QStringLiteral("agentsPane"));
-    auto *agentsLayout = new QVBoxLayout(m_agentsPane);
-    agentsLayout->setContentsMargins(0, 0, 0, 0);
 
     auto *agentButtons = new QHBoxLayout;
     m_refreshButton = new QPushButton(QStringLiteral("Refresh"));
@@ -427,24 +440,21 @@ void MainWindow::buildUi()
     agentButtons->addStretch(1);
     agentsLayout->addLayout(agentButtons);
 
-    m_agentsTable = new QTableWidget(0, 15);
+    m_agentsTable = makeDataTable({QStringLiteral("ID"), QStringLiteral("Name"),
+                                   QStringLiteral("Status"),
+                                   QStringLiteral("Hostname"),
+                                   QStringLiteral("User"), QStringLiteral("Elevated"),
+                                   QStringLiteral("IP"),
+                                   QStringLiteral("Listener"),
+                                   QStringLiteral("Process"),
+                                   QStringLiteral("PID"),
+                                   QStringLiteral("Last seen"),
+                                   QStringLiteral("Last seen date"),
+                                   QStringLiteral("Sleep"),
+                                   QStringLiteral("Pending"),
+                                   QStringLiteral("Via")},
+                                  /*sortable=*/true);
     m_agentsTable->setObjectName(QStringLiteral("agentsTable"));
-    m_agentsTable->setHorizontalHeaderLabels({QStringLiteral("ID"), QStringLiteral("Name"),
-                                              QStringLiteral("Status"),
-                                              QStringLiteral("Hostname"),
-                                              QStringLiteral("User"), QStringLiteral("Elevated"),
-                                              QStringLiteral("IP"),
-                                              QStringLiteral("Listener"),
-                                              QStringLiteral("Process"),
-                                              QStringLiteral("PID"),
-                                              QStringLiteral("Last seen"),
-                                              QStringLiteral("Last seen date"),
-                                              QStringLiteral("Sleep"),
-                                              QStringLiteral("Pending"),
-                                              QStringLiteral("Via")});
-    m_agentsTable->setSelectionBehavior(QAbstractItemView::SelectRows);
-    m_agentsTable->setEditTriggers(QAbstractItemView::NoEditTriggers);
-    m_agentsTable->setSortingEnabled(true);
     // Default sort: by ID, ascending. populate() toggles sorting off/on
     // around each refresh, and re-enabling with an indicator set re-sorts
     // by that column — so the ID sort survives refreshes, and once the
@@ -469,8 +479,6 @@ void MainWindow::buildUi()
         QStringLiteral("beacon->beacon pivot: the parent implant whose "
                        "listener relayed this one's first check-in "
                        "(\"-\" = direct connection)"));
-    m_agentsTable->horizontalHeader()->setStretchLastSection(true);
-    m_agentsTable->verticalHeader()->setVisible(false);
     // The ID cell doubles as the beacon-badge column (standard vs.
     // privileged computer icon): fix the icon size and widen the column
     // so the 16-hex-char id still fits beside the icon without eliding.
@@ -484,10 +492,8 @@ void MainWindow::buildUi()
     // connections, task lifecycle, listener/payload changes, operator
     // logins, the client's connection state. Deliberately separate from
     // the bottom console (which shows the SELECTED implant's log).
-    m_eventLogPane = new QWidget;
+    auto *eventLogLayout = beginTabPage(m_eventLogPane);
     m_eventLogPane->setObjectName(QStringLiteral("eventLogPane"));
-    auto *eventLogLayout = new QVBoxLayout(m_eventLogPane);
-    eventLogLayout->setContentsMargins(0, 0, 0, 0);
 
     auto *eventLogButtons = new QHBoxLayout;
     eventLogButtons->addWidget(new QLabel(QStringLiteral("Show")));
@@ -518,19 +524,14 @@ void MainWindow::buildUi()
     eventLogButtons->addWidget(m_clearEventLogButton);
     eventLogLayout->addLayout(eventLogButtons);
 
-    m_eventLogTable = new QTableWidget(0, 4);
+    m_eventLogTable = makeDataTable({QStringLiteral("Time"),
+                                     QStringLiteral("Event"),
+                                     QStringLiteral("Agent"),
+                                     QStringLiteral("Details")});
     m_eventLogTable->setObjectName(QStringLiteral("eventLogTable"));
-    m_eventLogTable->setHorizontalHeaderLabels({QStringLiteral("Time"),
-                                                QStringLiteral("Event"),
-                                                QStringLiteral("Agent"),
-                                                QStringLiteral("Details")});
-    m_eventLogTable->setSelectionBehavior(QAbstractItemView::SelectRows);
-    m_eventLogTable->setEditTriggers(QAbstractItemView::NoEditTriggers);
     m_eventLogTable->setColumnWidth(0, 80);  // Time
     m_eventLogTable->setColumnWidth(1, 150); // Event
     m_eventLogTable->setColumnWidth(2, 220); // Agent
-    m_eventLogTable->horizontalHeader()->setStretchLastSection(true);
-    m_eventLogTable->verticalHeader()->setVisible(false);
     eventLogLayout->addWidget(m_eventLogTable);
 
     m_rightTabs->addTab(m_eventLogPane, QStringLiteral("Event log"));
@@ -539,28 +540,21 @@ void MainWindow::buildUi()
     // becomes a task with a lifecycle — queued -> dispatched ->
     // done/failed — and this table is its history for the selected
     // implant. Click a row to see the structured result.
-    auto *jobsTab = new QWidget;
-    auto *jobsLayout = new QVBoxLayout(jobsTab);
-    jobsLayout->setContentsMargins(0, 0, 0, 0);
+    QWidget *jobsTab = nullptr;
+    auto *jobsLayout = beginTabPage(jobsTab);
 
-    m_tasksTable = new QTableWidget(0, 5);
+    m_tasksTable = makeDataTable({QStringLiteral("ID"), QStringLiteral("Type"),
+                                  QStringLiteral("Status"),
+                                  QStringLiteral("Created"),
+                                  QStringLiteral("Completed")});
     m_tasksTable->setObjectName(QStringLiteral("tasksTable"));
-    m_tasksTable->setHorizontalHeaderLabels({QStringLiteral("ID"), QStringLiteral("Type"),
-                                             QStringLiteral("Status"),
-                                             QStringLiteral("Created"),
-                                             QStringLiteral("Completed")});
-    m_tasksTable->setSelectionBehavior(QAbstractItemView::SelectRows);
-    m_tasksTable->setEditTriggers(QAbstractItemView::NoEditTriggers);
-    m_tasksTable->horizontalHeader()->setStretchLastSection(true);
-    m_tasksTable->verticalHeader()->setVisible(false);
     jobsLayout->addWidget(m_tasksTable);
 
     m_rightTabs->addTab(jobsTab, QStringLiteral("Jobs"));
 
     // ---- Listeners tab: callback endpoints and their live sockets
-    auto *listenersTab = new QWidget;
-    auto *listenersLayout = new QVBoxLayout(listenersTab);
-    listenersLayout->setContentsMargins(0, 0, 0, 0);
+    QWidget *listenersTab = nullptr;
+    auto *listenersLayout = beginTabPage(listenersTab);
 
     auto *listenerButtons = new QHBoxLayout;
     m_refreshListenersButton = new QPushButton(QStringLiteral("Refresh"));
@@ -578,31 +572,25 @@ void MainWindow::buildUi()
     listenerButtons->addWidget(m_deleteListenerButton);
     listenersLayout->addLayout(listenerButtons);
 
-    m_listenersTable = new QTableWidget(0, 12);
-    m_listenersTable->setHorizontalHeaderLabels({QStringLiteral("Name"),
-                                                 QStringLiteral("Host"),
-                                                 QStringLiteral("Port"),
-                                                 QStringLiteral("Kind"),
-                                                 QStringLiteral("Domain"),
-                                                 QStringLiteral("Sleep"),
-                                                 QStringLiteral("Jitter"),
-                                                 QStringLiteral("Enabled"),
-                                                 QStringLiteral("Socket"),
-                                                 QStringLiteral("Agents"),
-                                                 QStringLiteral("Payloads"),
-                                                 QStringLiteral("Created")});
-    m_listenersTable->setSelectionBehavior(QAbstractItemView::SelectRows);
-    m_listenersTable->setEditTriggers(QAbstractItemView::NoEditTriggers);
-    m_listenersTable->horizontalHeader()->setStretchLastSection(true);
-    m_listenersTable->verticalHeader()->setVisible(false);
+    m_listenersTable = makeDataTable({QStringLiteral("Name"),
+                                      QStringLiteral("Host"),
+                                      QStringLiteral("Port"),
+                                      QStringLiteral("Kind"),
+                                      QStringLiteral("Domain"),
+                                      QStringLiteral("Sleep"),
+                                      QStringLiteral("Jitter"),
+                                      QStringLiteral("Enabled"),
+                                      QStringLiteral("Socket"),
+                                      QStringLiteral("Agents"),
+                                      QStringLiteral("Payloads"),
+                                      QStringLiteral("Created")});
     listenersLayout->addWidget(m_listenersTable);
 
     m_rightTabs->addTab(listenersTab, QStringLiteral("Listeners"));
 
     // ---- Payloads tab: build queue
-    auto *payloadsTab = new QWidget;
-    auto *payloadsLayout = new QVBoxLayout(payloadsTab);
-    payloadsLayout->setContentsMargins(0, 0, 0, 0);
+    QWidget *payloadsTab = nullptr;
+    auto *payloadsLayout = beginTabPage(payloadsTab);
 
     auto *payloadButtons = new QHBoxLayout;
     m_refreshPayloadsButton = new QPushButton(QStringLiteral("Refresh"));
@@ -623,20 +611,15 @@ void MainWindow::buildUi()
     payloadButtons->addWidget(m_deletePayloadButton);
     payloadsLayout->addLayout(payloadButtons);
 
-    m_payloadsTable = new QTableWidget(0, 10);
-    m_payloadsTable->setHorizontalHeaderLabels({QStringLiteral("ID"), QStringLiteral("Listener"),
-                                                QStringLiteral("Agent"),
-                                                QStringLiteral("Artifact"),
-                                                QStringLiteral("Arch"),
-                                                QStringLiteral("Host"),
-                                                QStringLiteral("Kill date"),
-                                                QStringLiteral("Status"),
-                                                QStringLiteral("Size"),
-                                                QStringLiteral("Created")});
-    m_payloadsTable->setSelectionBehavior(QAbstractItemView::SelectRows);
-    m_payloadsTable->setEditTriggers(QAbstractItemView::NoEditTriggers);
-    m_payloadsTable->horizontalHeader()->setStretchLastSection(true);
-    m_payloadsTable->verticalHeader()->setVisible(false);
+    m_payloadsTable = makeDataTable({QStringLiteral("ID"), QStringLiteral("Listener"),
+                                     QStringLiteral("Agent"),
+                                     QStringLiteral("Artifact"),
+                                     QStringLiteral("Arch"),
+                                     QStringLiteral("Host"),
+                                     QStringLiteral("Kill date"),
+                                     QStringLiteral("Status"),
+                                     QStringLiteral("Size"),
+                                     QStringLiteral("Created")});
     // Right-click quick actions on the payloads table — "Show full
     // details" opens the record's complete build config (sleep mask /
     // technique, transport, kill date, build log, ...).
@@ -651,9 +634,8 @@ void MainWindow::buildUi()
     // here, run on the selected implant via "Run on implant..." or the
     // command bar's `bof <name-or-id>` — both ride the same task path, so
     // the output lands in the console like any other command.
-    auto *bofsTab = new QWidget;
-    auto *bofsLayout = new QVBoxLayout(bofsTab);
-    bofsLayout->setContentsMargins(0, 0, 0, 0);
+    QWidget *bofsTab = nullptr;
+    auto *bofsLayout = beginTabPage(bofsTab);
 
     auto *bofButtons = new QHBoxLayout;
     m_refreshBofsButton = new QPushButton(QStringLiteral("Refresh"));
@@ -667,15 +649,10 @@ void MainWindow::buildUi()
     bofButtons->addWidget(m_deleteBofButton);
     bofsLayout->addLayout(bofButtons);
 
-    m_bofsTable = new QTableWidget(0, 5);
-    m_bofsTable->setHorizontalHeaderLabels({QStringLiteral("ID"), QStringLiteral("Name"),
-                                            QStringLiteral("SHA256"),
-                                            QStringLiteral("Size"),
-                                            QStringLiteral("Created")});
-    m_bofsTable->setSelectionBehavior(QAbstractItemView::SelectRows);
-    m_bofsTable->setEditTriggers(QAbstractItemView::NoEditTriggers);
-    m_bofsTable->horizontalHeader()->setStretchLastSection(true);
-    m_bofsTable->verticalHeader()->setVisible(false);
+    m_bofsTable = makeDataTable({QStringLiteral("ID"), QStringLiteral("Name"),
+                                 QStringLiteral("SHA256"),
+                                 QStringLiteral("Size"),
+                                 QStringLiteral("Created")});
     bofsLayout->addWidget(m_bofsTable);
 
     m_rightTabs->addTab(bofsTab, QStringLiteral("BOFs"));
@@ -686,9 +663,8 @@ void MainWindow::buildUi()
     // explicit everywhere (inline = .NET Framework hosting in the implant,
     // subproc = a spawned process); the combo beside the button picks it
     // for the typed path.
-    auto *dotnetsTab = new QWidget;
-    auto *dotnetsLayout = new QVBoxLayout(dotnetsTab);
-    dotnetsLayout->setContentsMargins(0, 0, 0, 0);
+    QWidget *dotnetsTab = nullptr;
+    auto *dotnetsLayout = beginTabPage(dotnetsTab);
 
     auto *dotnetButtons = new QHBoxLayout;
     m_refreshDotnetsButton = new QPushButton(QStringLiteral("Refresh"));
@@ -714,15 +690,10 @@ void MainWindow::buildUi()
     dotnetButtons->addWidget(m_deleteDotnetButton);
     dotnetsLayout->addLayout(dotnetButtons);
 
-    m_dotnetsTable = new QTableWidget(0, 5);
-    m_dotnetsTable->setHorizontalHeaderLabels({QStringLiteral("ID"), QStringLiteral("Name"),
-                                               QStringLiteral("SHA256"),
-                                               QStringLiteral("Size"),
-                                               QStringLiteral("Created")});
-    m_dotnetsTable->setSelectionBehavior(QAbstractItemView::SelectRows);
-    m_dotnetsTable->setEditTriggers(QAbstractItemView::NoEditTriggers);
-    m_dotnetsTable->horizontalHeader()->setStretchLastSection(true);
-    m_dotnetsTable->verticalHeader()->setVisible(false);
+    m_dotnetsTable = makeDataTable({QStringLiteral("ID"), QStringLiteral("Name"),
+                                    QStringLiteral("SHA256"),
+                                    QStringLiteral("Size"),
+                                    QStringLiteral("Created")});
     dotnetsLayout->addWidget(m_dotnetsTable);
 
     m_rightTabs->addTab(dotnetsTab, QStringLiteral("Dotnet"));
@@ -735,10 +706,8 @@ void MainWindow::buildUi()
     // listener column sits at the far right, root agents next to it,
     // chained agents fan outward to the left by depth. Detach works like
     // every other tab.
-    m_graphPane = new QWidget;
+    auto *graphLayout = beginTabPage(m_graphPane);
     m_graphPane->setObjectName(QStringLiteral("graphPane"));
-    auto *graphLayout = new QVBoxLayout(m_graphPane);
-    graphLayout->setContentsMargins(0, 0, 0, 0);
 
     auto *graphButtons = new QHBoxLayout;
     auto *graphRefreshButton = new QPushButton(QStringLiteral("Refresh"));
