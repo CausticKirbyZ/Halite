@@ -295,21 +295,12 @@ MainWindow::MainWindow(QWidget *parent)
     });
     connect(&m_api, &ApiClient::agentDeleted, this, [this](const QString &agentId) {
         // Lifecycle note goes to the general log; the implant's own log
-        // dies with it.
+        // dies with it. Operator-facing confirmation at the default Info
+        // level — the ws agent_deleted echo says the same thing at Debug
+        // (redundant telemetry), so the originating client's two
+        // notifications never double the visible line.
         appendConsole(QStringLiteral("agent deleted: %1").arg(agentId));
-        const bool wasSelected = agentId == m_selectedAgentId;
-        forgetAgent(agentId);
-        if (wasSelected) {
-            m_selectedAgentId.clear();
-            m_graphView->setSelectedAgent(QString());
-            populateTasksTable({});
-            m_commandBar->setVisible(false);
-            m_selectedAgentName.clear();
-            m_selectedAgentJson = QJsonObject{};
-            m_commandCwd.clear();
-            renderConsole();
-        }
-        scheduleAgentRefresh();
+        cleanupAgentDeletion(agentId);
     });
     connect(&m_api, &ApiClient::listenersReceived, this, &MainWindow::onListenersReceived);
     connect(&m_api, &ApiClient::listenerCreated, this, [this](const QJsonObject &listener) {
@@ -325,12 +316,10 @@ MainWindow::MainWindow(QWidget *parent)
         scheduleListenerRefresh();
     });
     connect(&m_api, &ApiClient::listenerDeleted, this, [this](const QString &listenerId) {
+        // Same level split as the agent deletion above: Info confirmation
+        // here, the ws listener_deleted echo at Debug.
         appendConsole(QStringLiteral("listener deleted: %1").arg(listenerId));
-        if (listenerId == m_selectedListenerId) {
-            m_selectedListenerId.clear();
-        }
-        scheduleListenerRefresh();
-        scheduleAgentRefresh(); // attribution nulled by ON DELETE SET NULL
+        cleanupListenerDeletion(listenerId);
     });
     connect(&m_api, &ApiClient::payloadsReceived, this, &MainWindow::onPayloadsReceived);
     connect(&m_api, &ApiClient::payloadGenerated,
@@ -4821,20 +4810,12 @@ void MainWindow::onWsEvent(const QJsonObject &event)
                        QStringLiteral("event: %1").arg(type), kLogDebug);
         scheduleAgentRefresh();
     } else if (type == QLatin1String("agent_deleted")) {
+        // Redundant-telemetry echo of the REST confirmation (which the
+        // originating client already saw at Info); Debug hides it at the
+        // default level. The cleanup is the shared one — the originating
+        // client runs it from both paths, idempotently.
         appendConsole(QStringLiteral("event: agent deleted — %1").arg(agentId), kLogDebug);
-        const bool wasSelected = agentId == m_selectedAgentId;
-        forgetAgent(agentId);
-        if (wasSelected) {
-            m_selectedAgentId.clear();
-            m_graphView->setSelectedAgent(QString());
-            populateTasksTable({});
-            m_commandBar->setVisible(false);
-            m_selectedAgentName.clear();
-            m_selectedAgentJson = QJsonObject{};
-            m_commandCwd.clear();
-            renderConsole();
-        }
-        scheduleAgentRefresh();
+        cleanupAgentDeletion(agentId);
     } else if (type == QLatin1String("listener_created") ||
                type == QLatin1String("listener_updated")) {
         const QJsonObject listener = event.value(QStringLiteral("listener")).toObject();
@@ -4849,13 +4830,12 @@ void MainWindow::onWsEvent(const QJsonObject &event)
         scheduleListenerRefresh();
     } else if (type == QLatin1String("listener_deleted")) {
         const QString listenerId = event.value(QStringLiteral("listener_id")).toString();
+        // Same level split as the listener REST confirmation; shared
+        // cleanup, run idempotently from both paths by the originating
+        // client.
         appendConsole(QStringLiteral("event: listener deleted — %1").arg(listenerId),
                       kLogDebug);
-        if (listenerId == m_selectedListenerId) {
-            m_selectedListenerId.clear();
-        }
-        scheduleListenerRefresh();
-        scheduleAgentRefresh(); // attribution nulled by ON DELETE SET NULL
+        cleanupListenerDeletion(listenerId);
     } else if (type == QLatin1String("listener_bind_error")) {
         const QString listenerId = event.value(QStringLiteral("listener_id")).toString();
         const QString error = event.value(QStringLiteral("error")).toString();
@@ -5043,10 +5023,76 @@ void MainWindow::onWsEvent(const QJsonObject &event)
 //     fetched on connect (onEventsReceived) — logins and task completions
 //     that happened before this client came up.
 //
+// The event kinds BOTH feeds carry — auth logins/failed attempts and
+// task completions — go through one shared row formatter
+// (formatSharedEventRow below), so a replayed row cannot drift from
+// the live one; every other kind is feed-specific.
+//
 // The buffer is capped like the console buffers; the category filter is
 // applied at render time, so switching it never loses entries. The
 // per-implant logs stay in the bottom console — this tab never shows
 // implant output, only server-side events.
+
+// The ONE row formatter for the event kinds both feeds carry (plan
+// §4.1): operator auth (logins / failed attempts) and task completions.
+// The live hub broadcast and the persisted audit history describe the
+// same events with the same fields — the hub puts them at the top
+// level (or under the record object), the audit row nests them under
+// "payload" — so one implementation renders both and the rows cannot
+// drift: same category, label, details shape and bad flag. *fields* is
+// the object the kind's fields live in for that feed (the hub event
+// itself, its nested task record, or the audit payload); *agentLabel*
+// is the task agent's display name where the feed has resolved one —
+// empty omits the clause, which is how the audit rows render (no agent
+// record to resolve, no caches consulted at seed time) the shorter
+// form of the same sentence. The kinds live here and nowhere else;
+// the call sites route to it by kind equality.
+static void formatSharedEventRow(const QString &kind, const QJsonObject &fields,
+                                 const QString &agentLabel,
+                                 QString &category, QString &label,
+                                 QString &details, bool &bad)
+{
+    if (kind == QLatin1String("user_login")) {
+        category = QStringLiteral("auth");
+        label = QStringLiteral("user login");
+        details = QStringLiteral("%1 logged in from %2")
+                      .arg(fields.value(QStringLiteral("username")).toString(),
+                           fields.value(QStringLiteral("ip")).toString());
+        return;
+    }
+    if (kind == QLatin1String("user_login_failed")) {
+        category = QStringLiteral("auth");
+        label = QStringLiteral("login failed");
+        bad = true;
+        details = QStringLiteral("bad credentials for '%1' from %2")
+                      .arg(fields.value(QStringLiteral("username")).toString(),
+                           fields.value(QStringLiteral("ip")).toString());
+        return;
+    }
+    // task_complete
+    category = QStringLiteral("tasks");
+    label = QStringLiteral("task complete");
+    const QString status = fields.value(QStringLiteral("status")).toString();
+    bad = status == QLatin1String("failed");
+    // The id spelling differs per feed: the hub's nested task record
+    // says "id", the audit payload persists "task_id". The type/agent
+    // clauses are live-only (the audit row keeps just id + status), so
+    // each renders when the feed carries it and the sentence shortens
+    // instead of forking the format.
+    QJsonValue idValue = fields.value(QStringLiteral("id"));
+    if (idValue.isNull()) {
+        idValue = fields.value(QStringLiteral("task_id"));
+    }
+    const QString type = fields.value(QStringLiteral("type")).toString();
+    details = QStringLiteral("task %1").arg(QString::number(idValue.toDouble(), 'f', 0));
+    if (!type.isEmpty()) {
+        details += QStringLiteral(" (%1)").arg(type);
+    }
+    details += QStringLiteral(" %1").arg(status);
+    if (!agentLabel.isEmpty()) {
+        details += QStringLiteral(" on %1").arg(agentLabel);
+    }
+}
 
 // Maps one hub broadcast onto an Event log row. Everything the server
 // emits has a human label here; unknown types fall back to the raw JSON
@@ -5155,15 +5201,13 @@ void MainWindow::recordServerEvent(const QJsonObject &event)
                       .arg(taskId(task), task.value(QStringLiteral("type")).toString(),
                            agentName(agentId));
     } else if (type == QLatin1String("task_complete")) {
-        category = QStringLiteral("tasks");
-        label = QStringLiteral("task complete");
+        // Shared with the history feed (plan §4.1): the nested task
+        // record carries the id/type/agent the audit row lacks, so the
+        // live row renders the full sentence and history the short one.
         const QJsonObject task = event.value(QStringLiteral("task")).toObject();
         agentId = task.value(QStringLiteral("agent_id")).toString();
-        const QString status = task.value(QStringLiteral("status")).toString();
-        bad = status == QLatin1String("failed");
-        details = QStringLiteral("task %1 (%2) %3 on %4")
-                      .arg(taskId(task), task.value(QStringLiteral("type")).toString(),
-                           status, agentName(agentId));
+        formatSharedEventRow(type, task, agentName(agentId), category, label,
+                             details, bad);
     } else if (type == QLatin1String("listener_created")) {
         category = QStringLiteral("listeners");
         label = QStringLiteral("listener created");
@@ -5249,21 +5293,14 @@ void MainWindow::recordServerEvent(const QJsonObject &event)
                           .arg(endpoint)
                           .arg(port);
         }
-    } else if (type == QLatin1String("user_login")) {
-        category = QStringLiteral("auth");
-        label = QStringLiteral("user login");
+    } else if (type == QLatin1String("user_login") ||
+               type == QLatin1String("user_login_failed")) {
+        // Shared with the history feed (plan §4.1): the hub event
+        // carries username/ip at the top level where the audit row
+        // nests them under "payload" — one formatter renders both.
         agentId.clear();
-        details = QStringLiteral("%1 logged in from %2")
-                      .arg(event.value(QStringLiteral("username")).toString(),
-                           event.value(QStringLiteral("ip")).toString());
-    } else if (type == QLatin1String("user_login_failed")) {
-        category = QStringLiteral("auth");
-        label = QStringLiteral("login failed");
-        bad = true;
-        agentId.clear();
-        details = QStringLiteral("bad credentials for '%1' from %2")
-                      .arg(event.value(QStringLiteral("username")).toString(),
-                           event.value(QStringLiteral("ip")).toString());
+        formatSharedEventRow(type, event, QString(), category, label, details,
+                             bad);
     } else {
         // Unknown hub event: keep it visible as compact JSON rather than
         // dropping it on the floor.
@@ -5383,29 +5420,21 @@ void MainWindow::onEventsReceived(const QJsonArray &events)
         QString details;
         bool bad = false;
 
-        if (kind == QLatin1String("user_login")) {
-            category = QStringLiteral("auth");
-            label = QStringLiteral("user login");
+        if (kind == QLatin1String("user_login") ||
+            kind == QLatin1String("user_login_failed")) {
+            // One formatter for the kinds both feeds carry (plan §4.1):
+            // the audit payload nests the same username/ip fields the
+            // hub event puts at the top level.
             agentId.clear();
-            details = QStringLiteral("%1 logged in from %2")
-                          .arg(payload.value(QStringLiteral("username")).toString(),
-                               payload.value(QStringLiteral("ip")).toString());
-        } else if (kind == QLatin1String("user_login_failed")) {
-            category = QStringLiteral("auth");
-            label = QStringLiteral("login failed");
-            bad = true;
-            agentId.clear();
-            details = QStringLiteral("bad credentials for '%1' from %2")
-                          .arg(payload.value(QStringLiteral("username")).toString(),
-                               payload.value(QStringLiteral("ip")).toString());
+            formatSharedEventRow(kind, payload, QString(), category, label,
+                                 details, bad);
         } else if (kind == QLatin1String("task_complete")) {
-            category = QStringLiteral("tasks");
-            label = QStringLiteral("task complete");
-            details = QStringLiteral("task %1 %2")
-                          .arg(QString::number(payload.value(QStringLiteral("task_id"))
-                                                   .toDouble(),
-                                               'f', 0),
-                               payload.value(QStringLiteral("status")).toString());
+            // Same formatter as the live feed, short form: the audit row
+            // persists just task_id + status, so the type/agent clauses
+            // the hub event adds are absent (the agent still shows in
+            // the Agent column from the row's agent_id).
+            formatSharedEventRow(kind, payload, QString(), category, label,
+                                 details, bad);
         } else if (kind == QLatin1String("orphan_result")) {
             category = QStringLiteral("tasks");
             label = QStringLiteral("orphan result");
@@ -5577,6 +5606,49 @@ void MainWindow::renderConsole()
     }
 }
 
+// Agent-deletion cleanup shared by both notification paths (plan §4.1):
+// the REST success callback and the ws agent_deleted handler. The
+// originating client gets both notifications (the hub fans out to every
+// socket, including the one whose REST call triggered the broadcast),
+// so this runs twice by design — every step is idempotent and the
+// second pass is a no-op. What each path SAYS stays with the caller:
+// the REST confirmation is operator-facing (Info), the ws echo is
+// redundant telemetry (Debug) — that level split is the existing
+// dedupe for the console note, and the Event log row is written by the
+// ws path alone (recordServerEvent), never here.
+void MainWindow::cleanupAgentDeletion(const QString &agentId)
+{
+    const bool wasSelected = agentId == m_selectedAgentId;
+    forgetAgent(agentId);
+    if (wasSelected) {
+        m_selectedAgentId.clear();
+        m_graphView->setSelectedAgent(QString());
+        populateTasksTable({});
+        m_commandBar->setVisible(false);
+        m_selectedAgentName.clear();
+        m_selectedAgentJson = QJsonObject{};
+        m_commandCwd.clear();
+        renderConsole();
+    }
+    scheduleAgentRefresh();
+}
+
+// Listener-deletion cleanup shared by both notification paths (plan
+// §4.1): the REST success callback and the ws listener_deleted handler.
+// Drops the stale selection and refreshes the two lists whose records
+// changed — the listeners feed loses the row, and the agents refresh
+// covers the attribution the server nulled (ON DELETE SET NULL). Same
+// level split and idempotence as cleanupAgentDeletion; the Event log
+// row again comes from the ws path alone.
+void MainWindow::cleanupListenerDeletion(const QString &listenerId)
+{
+    if (listenerId == m_selectedListenerId) {
+        m_selectedListenerId.clear();
+    }
+    scheduleListenerRefresh();
+    scheduleAgentRefresh(); // attribution nulled by ON DELETE SET NULL
+}
+
 // Drops every cached per-agent scrap for an implant that is gone: its
 // console buffer, working directory, pending dispatch matches, and the
 // Files/Processes/Screenshots/Downloads tabs' per-agent state.
@@ -5604,4 +5676,21 @@ void MainWindow::forgetAgent(const QString &agentId)
     m_processTree->dropAgent(agentId);
     m_screenshotsViewer->dropAgent(agentId);
     m_downloadsViewer->dropAgent(agentId);
+}
+
+// Headless demo driver hook (plan §4.2): route through the single
+// selection path (selectAgentRow — a no-op when the id matches no row)
+// and then check that the current row actually carries the id, so the
+// driver can tell "selected" from "not found" without duplicating the
+// table's id scan.
+bool MainWindow::selectAgentById(const QString &agentId)
+{
+    if (agentId.isEmpty()) {
+        return false;
+    }
+    selectAgentRow(agentId);
+    const int row = m_agentsTable->currentRow();
+    const QTableWidgetItem *item =
+        row >= 0 ? m_agentsTable->item(row, 0) : nullptr;
+    return item && item->data(Qt::UserRole).toString() == agentId;
 }

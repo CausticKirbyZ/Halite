@@ -7,8 +7,9 @@ set(CMAKE_AUTOMOC ON)
 
 find_package(Qt6 REQUIRED COMPONENTS Widgets Network WebSockets)
 
-qt_add_executable(halite_client
-    src/main.cpp
+# Everything except the entry point, shared by the production client and
+# the optional headless driver below (both link the same UI).
+set(HALITE_CLIENT_SOURCES
     src/apiclient.cpp
     src/apiclient.h
     src/filesbrowser.cpp
@@ -46,12 +47,50 @@ qt_add_executable(halite_client
     src/uifmt.h
 )
 
+qt_add_executable(halite_client
+    src/main.cpp
+    ${HALITE_CLIENT_SOURCES}
+)
+
 qt_add_resources(halite_client icons
     PREFIX "/"
     FILES assets/halite_client.svg
           assets/beacon_computer.svg
           assets/beacon_computer_privileged.svg
 )
+
+# Optional env-driven demo/headless verification driver (plan §4.2): the
+# same UI exercised through MainWindow's public APIs and the HALITE_*
+# verification variables, as a SECOND executable so a normal client
+# build stays a single target. Default OFF — a plain configure/build
+# keeps producing just halite_client; the manual-verification harness
+# (plan §5.3) opts in. With no HALITE_* variable set the driver falls
+# back to the production login flow, so it is a drop-in for manual
+# checks too.
+option(HALITE_CLIENT_HEADLESS
+    "Build halite_client_headless, the env-driven demo/headless verification driver"
+    OFF)
+if(HALITE_CLIENT_HEADLESS)
+    qt_add_executable(halite_client_headless
+        src/headless.cpp
+        ${HALITE_CLIENT_SOURCES}
+    )
+
+    # Same icon resources as the production client (the agents table's
+    # beacon icons ride the screenshot runs).
+    qt_add_resources(halite_client_headless icons
+        PREFIX "/"
+        FILES assets/halite_client.svg
+              assets/beacon_computer.svg
+              assets/beacon_computer_privileged.svg
+    )
+
+    target_link_libraries(halite_client_headless PRIVATE
+        Qt6::Widgets
+        Qt6::Network
+        Qt6::WebSockets
+    )
+endif()
 
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     include(GNUInstallDirs)

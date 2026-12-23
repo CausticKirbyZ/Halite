@@ -14,6 +14,16 @@ cmake --build build -j
 ./build/halite_client
 ```
 
+An optional env-driven demo/headless verification driver (the manual
+verification harness — see **Theme** below) builds as a second
+executable when you opt in:
+
+```sh
+cmake -B build -DHALITE_CLIENT_HEADLESS=ON
+cmake --build build -j
+./build/halite_client_headless
+```
+
 ## Usage
 
 1. Log in: the startup dialog takes the server **URL**, a **username**
@@ -187,17 +197,32 @@ Agents can't be created manually — they appear on their first check-in.
 
 The UI uses a dark "neon grid" stylesheet (`src/theme.cpp`, applied over the
 Fusion style in `main.cpp`) — pink/cyan accents on near-black panels. Tweak
-the QSS there; text/selection colors are chosen for high contrast. A headless
-screenshot is available for quick checks:
+the QSS there; text/selection colors are chosen for high contrast.
+
+The demo/headless verification driver (`src/headless.cpp`, built with
+`-DHALITE_CLIENT_HEADLESS=ON` as `halite_client_headless`) reproduces the
+UI and can screenshot it headlessly for quick checks:
 
 ```sh
-HALITE_SHOT=/tmp/shot.png QT_QPA_PLATFORM=offscreen ./build/halite_client
+HALITE_SHOT=/tmp/shot.png QT_QPA_PLATFORM=offscreen ./build/halite_client_headless
 ```
+
+It keeps the project's manual-verification environment variables (the
+plan §5.3 matrix): `HALITE_DEMO`, `HALITE_DEMO_CMD`,
+`HALITE_DEMO_HOLD_MS`, `HALITE_LOGIN_SHOT` (with `HALITE_DEMO_URL` /
+`HALITE_DEMO_LOGIN`), `HALITE_PERAGENT` (with `HALITE_PERAGENT_A` /
+`HALITE_PERAGENT_B`), `HALITE_INJECT` (with `HALITE_INJECT_AGENT`),
+`HALITE_FILESNAV` (with `HALITE_FILESNAV_AGENT`), `HALITE_SEENAGE`,
+`HALITE_DETACH_SHOT`, `HALITE_TABTEST`, `HALITE_EVENTLOG_SHOT`,
+`HALITE_GRAPH`, `HALITE_SCREENSHOT_TAB`, `HALITE_QUICKACTION` and
+`HALITE_QUICKACTION_WAIT_MS`. Each hook's inputs are documented in the
+driver's header comment (`src/headless.cpp`).
 
 ## Layout
 
 ```
-src/main.cpp           application entry
+src/main.cpp           application entry (normal startup only: login dialog, main window, event loop)
+src/headless.cpp       optional demo/headless verification driver (separate halite_client_headless target, -DHALITE_CLIENT_HEADLESS=ON): env-driven hooks exercising the same public UI
 src/mainwindow.*       operator UI: menu bar (File/Edit/View with per-tab toggles), Agents/Event log/Jobs/Listeners/Payloads/BOFs/Dotnet/Graph tabs, bottom tab pane (Console/Files/Processes/Screenshots/Downloads), command bar, agent quick actions, status-bar collection counts + connection/hosting indicators
 src/filesbrowser.*     Files tab: lazy enum_dir directory browser (greyed unknown folders) + sortable file list + path box
 src/processtree.*      Processes tab: ps output parsed into a nested process tree

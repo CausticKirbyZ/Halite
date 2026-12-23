@@ -69,6 +69,14 @@ public:
     // Processes-tab right-click → "Kill": terminate the row's process.
     void quickActionKillProcess(qint64 pid);
 
+    // Headless demo driver hook (plan §4.2): select an agent's row in
+    // the agents table by id, through the same selection path every
+    // surface funnels through (selectAgentRow — the table's current row
+    // IS the app's selection). Returns false when no row carries the id,
+    // so the driver can report a missing implant instead of silently
+    // doing nothing.
+    bool selectAgentById(const QString &agentId);
+
 private slots:
     void connectToServer();
     // Routes a transient status message through the LEFT-ANCHORED message
@@ -308,6 +316,17 @@ private:
     void schedulePayloadRefresh();
     void scheduleBofRefresh();
     void scheduleDotnetRefresh();
+    // Deletion cleanup shared by both notification paths (plan §4.1):
+    // the REST success callback and the ws broadcast handler for the
+    // same resource type. The originating client receives BOTH
+    // notifications (the hub fans out to every socket, including the
+    // one whose REST call triggered the broadcast), so the cleanup
+    // runs twice by design — both passes are idempotent and leave no
+    // stale selection or cached state. The console/event-log
+    // notifications stay with the callers: their wording and level
+    // differ on purpose (see the definitions).
+    void cleanupAgentDeletion(const QString &agentId);
+    void cleanupListenerDeletion(const QString &listenerId);
     // Drops every cached per-agent scrap for an implant that is gone
     // (console buffer, working directory, pending dispatch matches, and
     // the Files/Processes/Screenshots/Downloads tabs' per-agent state).
