@@ -955,7 +955,7 @@ FilesBrowser::FilesBrowser(QWidget *parent) : QWidget(parent)
         "nothing is known about that folder yet)"));
     m_searchBox = new QLineEdit;
     m_searchBox->setObjectName(QStringLiteral("filesSearchBox"));
-    m_searchBox->setPlaceholderText(QStringLiteral("Search files…"));
+    m_searchBox->setPlaceholderText(QStringLiteral("Search files..."));
     m_searchBox->setClearButtonEnabled(true);
     m_searchBox->setMinimumWidth(200);
     m_searchBox->setToolTip(QStringLiteral(
@@ -1518,7 +1518,7 @@ void FilesBrowser::onFileListContextMenu(const QPoint &pos)
     QAction *download = menu.addAction(QStringLiteral("Download"));
     download->setToolTip("Read the file and send it back (base64); the "
                          "result offers a Save button");
-    QAction *upload = menu.addAction(QStringLiteral("Upload…"));
+    QAction *upload = menu.addAction(QStringLiteral("Upload..."));
     upload->setToolTip(QStringLiteral(
         "Place a local file in %1").arg(m_selectedFolder
                                             ? (m_selectedFolder->path.isEmpty()

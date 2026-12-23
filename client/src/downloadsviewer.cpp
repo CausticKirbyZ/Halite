@@ -25,7 +25,7 @@ DownloadsViewer::DownloadsViewer(QWidget *parent) : QWidget(parent)
     m_refreshButton->setToolTip(QStringLiteral(
         "Re-fetch every file the selected implant has downloaded"));
     m_refreshButton->setEnabled(false);
-    m_saveButton = new QPushButton(QStringLiteral("Save…"));
+    m_saveButton = new QPushButton(QStringLiteral("Save..."));
     m_saveButton->setObjectName(QStringLiteral("downloadsSaveButton"));
     m_saveButton->setToolTip(QStringLiteral(
         "Write the selected download to a local file"));

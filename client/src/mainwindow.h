@@ -336,7 +336,7 @@ private:
     // the connection string, payload-hosting state, plus the transient-message
     // label every showStatusMessage() call routes through (QStatusBar::showMessage
     // would hide the other labels while a message is up).
-    QLabel *m_countsLabel = nullptr; // "Listeners: N | Agents: N | Bofs: N | .Net: N | Payloads: N"
+    QLabel *m_countsLabel = nullptr; // "Listeners: N | Agents: N | BOFs: N | .NET: N | Payloads: N"
     QLabel *m_connLabel = nullptr;
     QLabel *m_hostingServerLabel = nullptr; // "| PldSrv: On", shown while hosting serves
     QLabel *m_statusMessage = nullptr;    // transient messages, left-anchored

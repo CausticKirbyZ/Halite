@@ -1697,7 +1697,7 @@ void MainWindow::updateStatusCounts()
         return;
     }
     const QString counts =
-        QStringLiteral("Listeners: %1 | Agents: %2 | Bofs: %3 | .Net: %4 | Payloads: %5")
+        QStringLiteral("Listeners: %1 | Agents: %2 | BOFs: %3 | .NET: %4 | Payloads: %5")
             .arg(m_listeners.size())
             .arg(m_agents.size())
             .arg(m_bofs.size())
@@ -3050,7 +3050,7 @@ const AgentQuickAction kAgentQuickActions[] = {
      "Take a virtual-desktop screenshot; the capture lands in the "
      "Screenshots tab when it completes",
      &MainWindow::quickActionScreenshot},
-    {"Adjust sleep…",
+    {"Adjust sleep...",
      "Change this implant's check-in interval and jitter",
      &MainWindow::quickActionSleep},
     {"Kill implant",
@@ -3399,8 +3399,8 @@ void MainWindow::onFilesUpload(const QString &remoteDir)
     auto *pathRow = new QHBoxLayout;
     auto *pathEdit = new QLineEdit;
     pathEdit->setObjectName(QStringLiteral("filesUploadPathEdit"));
-    pathEdit->setPlaceholderText(QStringLiteral("Local file to upload…"));
-    auto *browseButton = new QPushButton(QStringLiteral("Browse…"));
+    pathEdit->setPlaceholderText(QStringLiteral("Local file to upload..."));
+    auto *browseButton = new QPushButton(QStringLiteral("Browse..."));
     pathRow->addWidget(pathEdit, 1);
     pathRow->addWidget(browseButton);
     auto *hiddenBox = new QCheckBox(QStringLiteral("Make hidden"));

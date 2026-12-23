@@ -238,11 +238,11 @@ void ScreenshotsViewer::openFullSize(int index)
     auto *dialog = new QDialog(this);
     dialog->setAttribute(Qt::WA_DeleteOnClose);
 
-    // Save… rides in the title bar's action slot; the title bar's × is
+    // Save... rides in the title bar's action slot; the title bar's × is
     // the close affordance, so the old bottom Save/Close row is gone —
     // nothing is lost (the dialog is fire-and-forget: nobody reads its
     // result, and WA_DeleteOnClose reaps it either way).
-    auto *saveButton = new QPushButton(QStringLiteral("Save…"));
+    auto *saveButton = new QPushButton(QStringLiteral("Save..."));
     saveButton->setObjectName(QStringLiteral("shotSaveButton"));
     frameDialog(dialog, QStringLiteral("Screenshot — task %1").arg(shot.taskId),
                 saveButton);

@@ -31,7 +31,7 @@ cmake --build build -j
    key and the client connects (REST + event hub) right away. The last
    URL and username are remembered via QSettings.
 2. The status bar carries the cached counts (**Listeners: # | Agents: # |
-   Bofs: # | .Net: # | Payloads: #**) alongside the connection string
+   BOFs: # | .NET: # | Payloads: #**) alongside the connection string
    (**user - host:port**) and, while payload hosting is serving,
    **PldSrv: On**. Transient messages share the line without hiding those
    labels. The connection is **green** while the event hub is connected and
@@ -71,12 +71,12 @@ cmake --build build -j
    first, captioned with the task id and completion time. It refreshes
    when you select the agent and live whenever a new capture completes
    (**Refresh** re-fetches on demand). Click a thumbnail to view the
-   full-size image (with **Save…**).
+   full-size image (with **Save...**).
    The Downloads tab lists every file the selected implant has pulled
    with the `download` task — one row per download, newest first, with
    the remote path, filename, size and SHA-256. The server records
    downloads in its `downloads` table (the raw bytes never ride the
-   list); double-clicking a row (or **Save…**) fetches the stored bytes
+   list); double-clicking a row (or **Save...**) fetches the stored bytes
    and writes them to the chosen local path, the dialog prefilled with
    the remote filename. It refreshes when you select the agent, on
    **Refresh**, and live whenever a download completes.
@@ -107,7 +107,7 @@ cmake --build build -j
      selected in the browser — files AND subfolders — with the search box
      directly above it. Double-clicking a folder row navigates into it
      (the same as selecting it in the tree); right-clicking a file offers
-     **Download**, **Upload…**, **Delete** and **Cat** (print the file's
+     **Download**, **Upload...**, **Delete** and **Cat** (print the file's
      content into the implant's console), right-clicking a folder offers
      **Open**.
      Browsing is lazy: expanding a folder (the dropdown) only reveals
@@ -123,7 +123,7 @@ cmake --build build -j
      folder, and the search box filters the file list by name.
      Right-clicking a file offers **Download** (reads the file and sends
      it back — it lands in the Downloads tab and is saved from there),
-     **Upload…** (a dialog
+     **Upload...** (a dialog
      picks the local file, with a *Make hidden* option), **Delete**
      (a `del` task; the row leaves the list when the implant confirms)
      and **Cat** (a `type` task; the content renders in the console like

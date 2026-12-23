@@ -33,8 +33,7 @@ class QWidget;
  *        "uploading %1...", "hosting URL copied", "could not read %1".
  *      - kStatusErrorMs  (6000): errors and completion messages that
  *        must linger — API errors, "hosting bind error: %1",
- *        "saved %1". (The two "saved %1" sites currently split between
- *        5000 and 6000; Phase 3 unifies them on this tier.)
+ *        "saved %1" (both save sites ride this tier).
  *
  * 2. CONSOLE — the bottom Console tab: a general buffer while no
  *    implant is selected, the per-implant buffer otherwise
@@ -73,21 +72,22 @@ class QWidget;
  *    - "agent" is the registered record and every UI element that
  *      addresses it (Agents tab, "no agent selected", guards,
  *      confirmations). "implant" is prose for the binary/session on
- *      the target (comments, tooltips, docs/protocol.md). The current
- *      "select an implant first" guards normalize to "agent" in
- *      Phase 3.
+ *      the target (comments, tooltips, docs/protocol.md). The former
+ *      "select an implant first" guards read "agent" now.
  *    - "BOF"/"BOFs" (acronym) in prose and labels — the tab is "BOFs",
  *      docs/protocol.md says "BOFs". Lowercase "bof" belongs to
  *      command syntax (`bof <id>`) and wire fields (bof_id); the
- *      lowercase guards/confirmations normalize in Phase 3.
+ *      guards/confirmations use the acronym now.
  *    - ".NET" in prose for the executable format; "Dotnet" is the
  *      tab/library label (matching the tab); lowercase "dotnet" is
  *      command syntax (`dotnet inline|subproc ...`) and wire fields.
- *      The status counts' ".Net:" is an outlier to fold in.
+ *      The status counts read ".NET:" now.
  *    - Ellipsis: ASCII three dots "..." in user-facing text — the
  *      majority form (toolbar buttons, transient messages; command
- *      syntax was always ASCII). The single-character "…" spots
- *      ("Save…", "Browse…", "Adjust sleep…") normalize in Phases 3/5.
+ *      syntax was always ASCII). The last single-character "…" spots
+ *      ("Save...", "Browse...", "Adjust sleep...") are normalized;
+ *      the only remaining "…" is the Files tree's in-flight folder
+ *      placeholder glyph, which is data, not punctuation.
  *    - Em dash "—" with surrounding spaces separates clauses
  *      ("hosting: on — 1.2.3.4:8080/payloads", empty-state hints).
  *    - Voice: status bar, console and event log are lowercase
@@ -101,9 +101,8 @@ class QWidget;
  *      (agentEmptyStateText); the agent handle is the display name
  *      when present, else the id (agentDisplayText).
  *    - Guards: "connect first" / "select a <thing> first"
- *      (requireConnection/requireSelection). "Log in first" (the one
- *      pre-login guard, currently on the 4000 tier) standardizes onto
- *      the guard tier in Phase 3 (plan §3.1).
+ *      (requireConnection/requireSelection). "Log in first" — the one
+ *      pre-login guard — rides the guard tier too.
  *    - Saves: "saved <path>" in the status bar plus a console line;
  *      failures surface the checked-write error text from
  *      savefilehelper.h in a modal warning — a failed save never
@@ -193,10 +192,10 @@ QLabel *showCenteredEmptyState(QWidget *widget, const QString &text,
 // once the fields check out — so dialog-specific behavior is not
 // hidden. The caller adds the returned box to the dialog's root layout
 // under its form contents.
-// Call sites: the hand-rolled OK/Cancel rows in the ListenerDialog,
-// HostingDialog, LoginDialog and PayloadGeneratorDialog constructors,
-// and the ad-hoc QDialogButtonBox wiring in MainWindow's inline
-// dialogs (quickActionSleep, quickActionInject, onFilesUpload).
+// Call sites: the ListenerDialog, HostingDialog, LoginDialog and
+// PayloadGeneratorDialog constructors, and MainWindow's inline dialogs
+// (quickActionSleep, quickActionInject, onFilesUpload) — which replaced
+// their former hand-rolled OK/Cancel rows and ad-hoc box wiring.
 QDialogButtonBox *makeOkCancelBox(QDialog *dialog, const QString &okText = QString());
 
 // The inline field-validation label for a dialog: hidden until the
@@ -210,6 +209,6 @@ QDialogButtonBox *makeOkCancelBox(QDialog *dialog, const QString &okText = QStri
 // the helper and keeps its "loginError" object name — the demo
 // harness in main.cpp looks it up by name.
 // Call sites: ListenerDialog, HostingDialog and PayloadGeneratorDialog,
-// which replace modal QMessageBox::warning field validation with
-// inline errors.
+// whose modal QMessageBox::warning field validation became inline
+// errors through this label.
 QLabel *makeDialogErrorLabel(QWidget *parent);
