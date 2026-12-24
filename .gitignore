@@ -27,5 +27,5 @@ pic_sources.md
 *.png
 screenshots/
 docs/*.md
-./ai-docs/*
-./client/payloads/*ai-docs/*
+ai-docs/*
+client/payloads/*
