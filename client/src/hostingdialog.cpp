@@ -1,13 +1,13 @@
 #include "hostingdialog.h"
-#include "theme.h"
+#include "uicommon.h"
+#include "windowframe.h"
 
 #include <QCheckBox>
 #include <QComboBox>
+#include <QDialogButtonBox>
 #include <QFormLayout>
-#include <QHBoxLayout>
+#include <QLabel>
 #include <QLineEdit>
-#include <QMessageBox>
-#include <QPushButton>
 #include <QRegularExpression>
 #include <QSpinBox>
 #include <QVBoxLayout>
@@ -15,9 +15,8 @@
 HostingDialog::HostingDialog(QWidget *parent)
     : QDialog(parent)
 {
-    setWindowTitle(QStringLiteral("Payload hosting"));
     setModal(true);
-    applyWindowFrame(this);
+    frameDialog(this, QStringLiteral("Payload hosting"));
 
     auto *form = new QFormLayout;
 
@@ -83,20 +82,20 @@ HostingDialog::HostingDialog(QWidget *parent)
     connect(m_tokenEdit, &QLineEdit::textChanged, this,
             &HostingDialog::updateUrlPreview);
 
-    auto *buttons = new QHBoxLayout;
-    buttons->addStretch(1);
-    auto *okButton = new QPushButton(QStringLiteral("OK"));
-    okButton->setDefault(true);
-    buttons->addWidget(okButton);
-    auto *cancelButton = new QPushButton(QStringLiteral("Cancel"));
-    buttons->addWidget(cancelButton);
+    // Field-level validation errors render inline between the form and
+    // the buttons (policy in uicommon.h), never in a modal box.
+    m_errorLabel = makeDialogErrorLabel(this);
+
+    auto *box = makeOkCancelBox(this);
 
     auto *root = new QVBoxLayout(this);
     root->addLayout(form);
-    root->addLayout(buttons);
+    root->addWidget(m_errorLabel);
+    root->addWidget(box);
 
-    connect(okButton, &QPushButton::clicked, this, &HostingDialog::onOkClicked);
-    connect(cancelButton, &QPushButton::clicked, this, &QDialog::reject);
+    // The factory leaves accepted() wiring to the dialog: OK validates
+    // the fields and accepts only once they check out.
+    connect(box, &QDialogButtonBox::accepted, this, &HostingDialog::onOkClicked);
 }
 
 void HostingDialog::setHosting(const QJsonObject &hosting, const QString &previewHost)
@@ -141,9 +140,7 @@ QString HostingDialog::reachableHost() const
 void HostingDialog::onOkClicked()
 {
     if (m_bindCombo->currentText().trimmed().isEmpty()) {
-        QMessageBox::warning(
-            this, QStringLiteral("Payload hosting"),
-            QStringLiteral("Bind address must not be empty."));
+        showError(QStringLiteral("Bind address must not be empty."));
         return;
     }
     const QString path = m_pathEdit->text().trimmed();
@@ -151,14 +148,20 @@ void HostingDialog::onOkClicked()
         !QRegularExpression(QStringLiteral("^[A-Za-z0-9._/-]+$"))
               .match(path)
               .hasMatch()) {
-        QMessageBox::warning(
-            this, QStringLiteral("Payload hosting"),
-            QStringLiteral("URL path must start with / and may only contain "
-                           "letters, digits, dot, slash, dash, underscore "
-                           "(max 128 characters)."));
+        showError(QStringLiteral("URL path must start with / and may only "
+                                 "contain letters, digits, dot, slash, dash, "
+                                 "underscore (max 128 characters)."));
         return;
     }
     accept();
+}
+
+void HostingDialog::showError(const QString &message)
+{
+    // Inline, not modal: field-level problems belong in the form (the
+    // policy in uicommon.h).
+    m_errorLabel->setText(message);
+    m_errorLabel->setVisible(true);
 }
 
 QJsonObject HostingDialog::fields() const

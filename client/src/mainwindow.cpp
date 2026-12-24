@@ -1,5 +1,7 @@
 #include "mainwindow.h"
-#include "theme.h"
+#include "palette.h"
+#include "uicommon.h"
+#include "windowframe.h"
 
 #include "filesbrowser.h"
 #include "downloadsviewer.h"
@@ -39,7 +41,6 @@
 #include <QKeyEvent>
 #include <QMenu>
 #include <QMenuBar>
-#include <QMessageBox>
 #include <QMouseEvent>
 #include <QPlainTextEdit>
 #include <QPoint>
@@ -285,8 +286,7 @@ MainWindow::MainWindow(QWidget *parent)
                 m_downloadsViewer->setDownloads(agentId, downloads);
             });
     connect(&m_api, &ApiClient::fileSaved, this, [this](const QString &path) {
-        appendConsole(QStringLiteral("saved %1").arg(path));
-        showStatusMessage(QStringLiteral("saved %1").arg(path), 5000);
+        notifySavedFile(path, QStringLiteral("saved %1").arg(path));
     });
     connect(&m_api, &ApiClient::agentUpdated, this, [this](const QJsonObject &agent) {
         appendAgentLog(agent.value(QStringLiteral("id")).toString(),
@@ -295,21 +295,12 @@ MainWindow::MainWindow(QWidget *parent)
     });
     connect(&m_api, &ApiClient::agentDeleted, this, [this](const QString &agentId) {
         // Lifecycle note goes to the general log; the implant's own log
-        // dies with it.
+        // dies with it. Operator-facing confirmation at the default Info
+        // level — the ws agent_deleted echo says the same thing at Debug
+        // (redundant telemetry), so the originating client's two
+        // notifications never double the visible line.
         appendConsole(QStringLiteral("agent deleted: %1").arg(agentId));
-        const bool wasSelected = agentId == m_selectedAgentId;
-        forgetAgent(agentId);
-        if (wasSelected) {
-            m_selectedAgentId.clear();
-            m_graphView->setSelectedAgent(QString());
-            populateTasksTable({});
-            m_commandBar->setVisible(false);
-            m_selectedAgentName.clear();
-            m_selectedAgentJson = QJsonObject{};
-            m_commandCwd.clear();
-            renderConsole();
-        }
-        scheduleAgentRefresh();
+        cleanupAgentDeletion(agentId);
     });
     connect(&m_api, &ApiClient::listenersReceived, this, &MainWindow::onListenersReceived);
     connect(&m_api, &ApiClient::listenerCreated, this, [this](const QJsonObject &listener) {
@@ -325,12 +316,10 @@ MainWindow::MainWindow(QWidget *parent)
         scheduleListenerRefresh();
     });
     connect(&m_api, &ApiClient::listenerDeleted, this, [this](const QString &listenerId) {
+        // Same level split as the agent deletion above: Info confirmation
+        // here, the ws listener_deleted echo at Debug.
         appendConsole(QStringLiteral("listener deleted: %1").arg(listenerId));
-        if (listenerId == m_selectedListenerId) {
-            m_selectedListenerId.clear();
-        }
-        scheduleListenerRefresh();
-        scheduleAgentRefresh(); // attribution nulled by ON DELETE SET NULL
+        cleanupListenerDeletion(listenerId);
     });
     connect(&m_api, &ApiClient::payloadsReceived, this, &MainWindow::onPayloadsReceived);
     connect(&m_api, &ApiClient::payloadGenerated,
@@ -347,8 +336,7 @@ MainWindow::MainWindow(QWidget *parent)
         schedulePayloadRefresh();
     });
     connect(&m_api, &ApiClient::payloadDownloaded, this, [this](const QString &path) {
-        appendConsole(QStringLiteral("payload saved to %1").arg(path));
-        showStatusMessage(QStringLiteral("saved %1").arg(path), 6000);
+        notifySavedFile(path, QStringLiteral("payload saved to %1").arg(path));
     });
     connect(&m_api, &ApiClient::bofsReceived, this, &MainWindow::onBofsReceived);
     connect(&m_api, &ApiClient::bofUploaded, this, [this](const QJsonObject &bof) {
@@ -397,6 +385,21 @@ MainWindow::MainWindow(QWidget *parent)
     appendConsole(QStringLiteral("ready — the login dialog connects the client"));
 }
 
+// One tab-page frame (plan §3.5): a bare widget with the zero-margin
+// VBox every page in the main strip uses — the visible panel framing
+// comes from QSS on the page's object name, the layout only stacks the
+// page's contents. *page* receives the new widget; the returned layout
+// fills it. Only the main-strip pages share this frame: the bottom
+// strip's console page is an HBox row and consolePane carries its own
+// margins.
+static QVBoxLayout *beginTabPage(QWidget *&page)
+{
+    page = new QWidget;
+    auto *layout = new QVBoxLayout(page);
+    layout->setContentsMargins(0, 0, 0, 0);
+    return layout;
+}
+
 void MainWindow::buildUi()
 {
     // The menu bar (File/Edit/View) lives above the central widget; the
@@ -415,10 +418,8 @@ void MainWindow::buildUi()
 
     // ---- Agents tab: the implant list with its Refresh/Delete buttons.
     // Detach works like every other tab (drag off the bar or right-click).
-    m_agentsPane = new QWidget;
+    auto *agentsLayout = beginTabPage(m_agentsPane);
     m_agentsPane->setObjectName(QStringLiteral("agentsPane"));
-    auto *agentsLayout = new QVBoxLayout(m_agentsPane);
-    agentsLayout->setContentsMargins(0, 0, 0, 0);
 
     auto *agentButtons = new QHBoxLayout;
     m_refreshButton = new QPushButton(QStringLiteral("Refresh"));
@@ -428,24 +429,21 @@ void MainWindow::buildUi()
     agentButtons->addStretch(1);
     agentsLayout->addLayout(agentButtons);
 
-    m_agentsTable = new QTableWidget(0, 15);
+    m_agentsTable = makeDataTable({QStringLiteral("ID"), QStringLiteral("Name"),
+                                   QStringLiteral("Status"),
+                                   QStringLiteral("Hostname"),
+                                   QStringLiteral("User"), QStringLiteral("Elevated"),
+                                   QStringLiteral("IP"),
+                                   QStringLiteral("Listener"),
+                                   QStringLiteral("Process"),
+                                   QStringLiteral("PID"),
+                                   QStringLiteral("Last seen"),
+                                   QStringLiteral("Last seen date"),
+                                   QStringLiteral("Sleep"),
+                                   QStringLiteral("Pending"),
+                                   QStringLiteral("Via")},
+                                  /*sortable=*/true);
     m_agentsTable->setObjectName(QStringLiteral("agentsTable"));
-    m_agentsTable->setHorizontalHeaderLabels({QStringLiteral("ID"), QStringLiteral("Name"),
-                                              QStringLiteral("Status"),
-                                              QStringLiteral("Hostname"),
-                                              QStringLiteral("User"), QStringLiteral("Elevated"),
-                                              QStringLiteral("IP"),
-                                              QStringLiteral("Listener"),
-                                              QStringLiteral("Process"),
-                                              QStringLiteral("PID"),
-                                              QStringLiteral("Last seen"),
-                                              QStringLiteral("Last seen date"),
-                                              QStringLiteral("Sleep"),
-                                              QStringLiteral("Pending"),
-                                              QStringLiteral("Via")});
-    m_agentsTable->setSelectionBehavior(QAbstractItemView::SelectRows);
-    m_agentsTable->setEditTriggers(QAbstractItemView::NoEditTriggers);
-    m_agentsTable->setSortingEnabled(true);
     // Default sort: by ID, ascending. populate() toggles sorting off/on
     // around each refresh, and re-enabling with an indicator set re-sorts
     // by that column — so the ID sort survives refreshes, and once the
@@ -470,8 +468,6 @@ void MainWindow::buildUi()
         QStringLiteral("beacon->beacon pivot: the parent implant whose "
                        "listener relayed this one's first check-in "
                        "(\"-\" = direct connection)"));
-    m_agentsTable->horizontalHeader()->setStretchLastSection(true);
-    m_agentsTable->verticalHeader()->setVisible(false);
     // The ID cell doubles as the beacon-badge column (standard vs.
     // privileged computer icon): fix the icon size and widen the column
     // so the 16-hex-char id still fits beside the icon without eliding.
@@ -485,10 +481,8 @@ void MainWindow::buildUi()
     // connections, task lifecycle, listener/payload changes, operator
     // logins, the client's connection state. Deliberately separate from
     // the bottom console (which shows the SELECTED implant's log).
-    m_eventLogPane = new QWidget;
+    auto *eventLogLayout = beginTabPage(m_eventLogPane);
     m_eventLogPane->setObjectName(QStringLiteral("eventLogPane"));
-    auto *eventLogLayout = new QVBoxLayout(m_eventLogPane);
-    eventLogLayout->setContentsMargins(0, 0, 0, 0);
 
     auto *eventLogButtons = new QHBoxLayout;
     eventLogButtons->addWidget(new QLabel(QStringLiteral("Show")));
@@ -519,19 +513,14 @@ void MainWindow::buildUi()
     eventLogButtons->addWidget(m_clearEventLogButton);
     eventLogLayout->addLayout(eventLogButtons);
 
-    m_eventLogTable = new QTableWidget(0, 4);
+    m_eventLogTable = makeDataTable({QStringLiteral("Time"),
+                                     QStringLiteral("Event"),
+                                     QStringLiteral("Agent"),
+                                     QStringLiteral("Details")});
     m_eventLogTable->setObjectName(QStringLiteral("eventLogTable"));
-    m_eventLogTable->setHorizontalHeaderLabels({QStringLiteral("Time"),
-                                                QStringLiteral("Event"),
-                                                QStringLiteral("Agent"),
-                                                QStringLiteral("Details")});
-    m_eventLogTable->setSelectionBehavior(QAbstractItemView::SelectRows);
-    m_eventLogTable->setEditTriggers(QAbstractItemView::NoEditTriggers);
     m_eventLogTable->setColumnWidth(0, 80);  // Time
     m_eventLogTable->setColumnWidth(1, 150); // Event
     m_eventLogTable->setColumnWidth(2, 220); // Agent
-    m_eventLogTable->horizontalHeader()->setStretchLastSection(true);
-    m_eventLogTable->verticalHeader()->setVisible(false);
     eventLogLayout->addWidget(m_eventLogTable);
 
     m_rightTabs->addTab(m_eventLogPane, QStringLiteral("Event log"));
@@ -540,28 +529,21 @@ void MainWindow::buildUi()
     // becomes a task with a lifecycle — queued -> dispatched ->
     // done/failed — and this table is its history for the selected
     // implant. Click a row to see the structured result.
-    auto *jobsTab = new QWidget;
-    auto *jobsLayout = new QVBoxLayout(jobsTab);
-    jobsLayout->setContentsMargins(0, 0, 0, 0);
+    QWidget *jobsTab = nullptr;
+    auto *jobsLayout = beginTabPage(jobsTab);
 
-    m_tasksTable = new QTableWidget(0, 5);
+    m_tasksTable = makeDataTable({QStringLiteral("ID"), QStringLiteral("Type"),
+                                  QStringLiteral("Status"),
+                                  QStringLiteral("Created"),
+                                  QStringLiteral("Completed")});
     m_tasksTable->setObjectName(QStringLiteral("tasksTable"));
-    m_tasksTable->setHorizontalHeaderLabels({QStringLiteral("ID"), QStringLiteral("Type"),
-                                             QStringLiteral("Status"),
-                                             QStringLiteral("Created"),
-                                             QStringLiteral("Completed")});
-    m_tasksTable->setSelectionBehavior(QAbstractItemView::SelectRows);
-    m_tasksTable->setEditTriggers(QAbstractItemView::NoEditTriggers);
-    m_tasksTable->horizontalHeader()->setStretchLastSection(true);
-    m_tasksTable->verticalHeader()->setVisible(false);
     jobsLayout->addWidget(m_tasksTable);
 
     m_rightTabs->addTab(jobsTab, QStringLiteral("Jobs"));
 
     // ---- Listeners tab: callback endpoints and their live sockets
-    auto *listenersTab = new QWidget;
-    auto *listenersLayout = new QVBoxLayout(listenersTab);
-    listenersLayout->setContentsMargins(0, 0, 0, 0);
+    QWidget *listenersTab = nullptr;
+    auto *listenersLayout = beginTabPage(listenersTab);
 
     auto *listenerButtons = new QHBoxLayout;
     m_refreshListenersButton = new QPushButton(QStringLiteral("Refresh"));
@@ -579,31 +561,25 @@ void MainWindow::buildUi()
     listenerButtons->addWidget(m_deleteListenerButton);
     listenersLayout->addLayout(listenerButtons);
 
-    m_listenersTable = new QTableWidget(0, 12);
-    m_listenersTable->setHorizontalHeaderLabels({QStringLiteral("Name"),
-                                                 QStringLiteral("Host"),
-                                                 QStringLiteral("Port"),
-                                                 QStringLiteral("Kind"),
-                                                 QStringLiteral("Domain"),
-                                                 QStringLiteral("Sleep"),
-                                                 QStringLiteral("Jitter"),
-                                                 QStringLiteral("Enabled"),
-                                                 QStringLiteral("Socket"),
-                                                 QStringLiteral("Agents"),
-                                                 QStringLiteral("Payloads"),
-                                                 QStringLiteral("Created")});
-    m_listenersTable->setSelectionBehavior(QAbstractItemView::SelectRows);
-    m_listenersTable->setEditTriggers(QAbstractItemView::NoEditTriggers);
-    m_listenersTable->horizontalHeader()->setStretchLastSection(true);
-    m_listenersTable->verticalHeader()->setVisible(false);
+    m_listenersTable = makeDataTable({QStringLiteral("Name"),
+                                      QStringLiteral("Host"),
+                                      QStringLiteral("Port"),
+                                      QStringLiteral("Kind"),
+                                      QStringLiteral("Domain"),
+                                      QStringLiteral("Sleep"),
+                                      QStringLiteral("Jitter"),
+                                      QStringLiteral("Enabled"),
+                                      QStringLiteral("Socket"),
+                                      QStringLiteral("Agents"),
+                                      QStringLiteral("Payloads"),
+                                      QStringLiteral("Created")});
     listenersLayout->addWidget(m_listenersTable);
 
     m_rightTabs->addTab(listenersTab, QStringLiteral("Listeners"));
 
     // ---- Payloads tab: build queue
-    auto *payloadsTab = new QWidget;
-    auto *payloadsLayout = new QVBoxLayout(payloadsTab);
-    payloadsLayout->setContentsMargins(0, 0, 0, 0);
+    QWidget *payloadsTab = nullptr;
+    auto *payloadsLayout = beginTabPage(payloadsTab);
 
     auto *payloadButtons = new QHBoxLayout;
     m_refreshPayloadsButton = new QPushButton(QStringLiteral("Refresh"));
@@ -624,20 +600,15 @@ void MainWindow::buildUi()
     payloadButtons->addWidget(m_deletePayloadButton);
     payloadsLayout->addLayout(payloadButtons);
 
-    m_payloadsTable = new QTableWidget(0, 10);
-    m_payloadsTable->setHorizontalHeaderLabels({QStringLiteral("ID"), QStringLiteral("Listener"),
-                                                QStringLiteral("Agent"),
-                                                QStringLiteral("Artifact"),
-                                                QStringLiteral("Arch"),
-                                                QStringLiteral("Host"),
-                                                QStringLiteral("Kill date"),
-                                                QStringLiteral("Status"),
-                                                QStringLiteral("Size"),
-                                                QStringLiteral("Created")});
-    m_payloadsTable->setSelectionBehavior(QAbstractItemView::SelectRows);
-    m_payloadsTable->setEditTriggers(QAbstractItemView::NoEditTriggers);
-    m_payloadsTable->horizontalHeader()->setStretchLastSection(true);
-    m_payloadsTable->verticalHeader()->setVisible(false);
+    m_payloadsTable = makeDataTable({QStringLiteral("ID"), QStringLiteral("Listener"),
+                                     QStringLiteral("Agent"),
+                                     QStringLiteral("Artifact"),
+                                     QStringLiteral("Arch"),
+                                     QStringLiteral("Host"),
+                                     QStringLiteral("Kill date"),
+                                     QStringLiteral("Status"),
+                                     QStringLiteral("Size"),
+                                     QStringLiteral("Created")});
     // Right-click quick actions on the payloads table — "Show full
     // details" opens the record's complete build config (sleep mask /
     // technique, transport, kill date, build log, ...).
@@ -652,9 +623,8 @@ void MainWindow::buildUi()
     // here, run on the selected implant via "Run on implant..." or the
     // command bar's `bof <name-or-id>` — both ride the same task path, so
     // the output lands in the console like any other command.
-    auto *bofsTab = new QWidget;
-    auto *bofsLayout = new QVBoxLayout(bofsTab);
-    bofsLayout->setContentsMargins(0, 0, 0, 0);
+    QWidget *bofsTab = nullptr;
+    auto *bofsLayout = beginTabPage(bofsTab);
 
     auto *bofButtons = new QHBoxLayout;
     m_refreshBofsButton = new QPushButton(QStringLiteral("Refresh"));
@@ -668,15 +638,10 @@ void MainWindow::buildUi()
     bofButtons->addWidget(m_deleteBofButton);
     bofsLayout->addLayout(bofButtons);
 
-    m_bofsTable = new QTableWidget(0, 5);
-    m_bofsTable->setHorizontalHeaderLabels({QStringLiteral("ID"), QStringLiteral("Name"),
-                                            QStringLiteral("SHA256"),
-                                            QStringLiteral("Size"),
-                                            QStringLiteral("Created")});
-    m_bofsTable->setSelectionBehavior(QAbstractItemView::SelectRows);
-    m_bofsTable->setEditTriggers(QAbstractItemView::NoEditTriggers);
-    m_bofsTable->horizontalHeader()->setStretchLastSection(true);
-    m_bofsTable->verticalHeader()->setVisible(false);
+    m_bofsTable = makeDataTable({QStringLiteral("ID"), QStringLiteral("Name"),
+                                 QStringLiteral("SHA256"),
+                                 QStringLiteral("Size"),
+                                 QStringLiteral("Created")});
     bofsLayout->addWidget(m_bofsTable);
 
     m_rightTabs->addTab(bofsTab, QStringLiteral("BOFs"));
@@ -687,9 +652,8 @@ void MainWindow::buildUi()
     // explicit everywhere (inline = .NET Framework hosting in the implant,
     // subproc = a spawned process); the combo beside the button picks it
     // for the typed path.
-    auto *dotnetsTab = new QWidget;
-    auto *dotnetsLayout = new QVBoxLayout(dotnetsTab);
-    dotnetsLayout->setContentsMargins(0, 0, 0, 0);
+    QWidget *dotnetsTab = nullptr;
+    auto *dotnetsLayout = beginTabPage(dotnetsTab);
 
     auto *dotnetButtons = new QHBoxLayout;
     m_refreshDotnetsButton = new QPushButton(QStringLiteral("Refresh"));
@@ -715,15 +679,10 @@ void MainWindow::buildUi()
     dotnetButtons->addWidget(m_deleteDotnetButton);
     dotnetsLayout->addLayout(dotnetButtons);
 
-    m_dotnetsTable = new QTableWidget(0, 5);
-    m_dotnetsTable->setHorizontalHeaderLabels({QStringLiteral("ID"), QStringLiteral("Name"),
-                                               QStringLiteral("SHA256"),
-                                               QStringLiteral("Size"),
-                                               QStringLiteral("Created")});
-    m_dotnetsTable->setSelectionBehavior(QAbstractItemView::SelectRows);
-    m_dotnetsTable->setEditTriggers(QAbstractItemView::NoEditTriggers);
-    m_dotnetsTable->horizontalHeader()->setStretchLastSection(true);
-    m_dotnetsTable->verticalHeader()->setVisible(false);
+    m_dotnetsTable = makeDataTable({QStringLiteral("ID"), QStringLiteral("Name"),
+                                    QStringLiteral("SHA256"),
+                                    QStringLiteral("Size"),
+                                    QStringLiteral("Created")});
     dotnetsLayout->addWidget(m_dotnetsTable);
 
     m_rightTabs->addTab(dotnetsTab, QStringLiteral("Dotnet"));
@@ -736,10 +695,8 @@ void MainWindow::buildUi()
     // listener column sits at the far right, root agents next to it,
     // chained agents fan outward to the left by depth. Detach works like
     // every other tab.
-    m_graphPane = new QWidget;
+    auto *graphLayout = beginTabPage(m_graphPane);
     m_graphPane->setObjectName(QStringLiteral("graphPane"));
-    auto *graphLayout = new QVBoxLayout(m_graphPane);
-    graphLayout->setContentsMargins(0, 0, 0, 0);
 
     auto *graphButtons = new QHBoxLayout;
     auto *graphRefreshButton = new QPushButton(QStringLiteral("Refresh"));
@@ -1336,9 +1293,11 @@ void MainWindow::updateConnectionState(bool connected)
 void MainWindow::connectToServer()
 {
     // The login dialog validated the URL/port and handed out the key;
-    // an empty host/token just means nobody has logged in yet.
+    // an empty host/token just means nobody has logged in yet. The one
+    // pre-login guard: standard guard tier (uicommon.h policy), its own
+    // "log in first" wording rather than the guards' "connect first".
     if (m_host.isEmpty() || m_apiToken.isEmpty()) {
-        showStatusMessage(QStringLiteral("log in first"), 4000);
+        showStatusMessage(QStringLiteral("log in first"), kStatusGuardMs);
         return;
     }
 
@@ -1636,6 +1595,52 @@ void MainWindow::showStatusMessage(const QString &message, int timeoutMs)
     }
 }
 
+// Binds the transient status label for the shared policy guards
+// (uicommon.h): requireConnection/requireSelection take the message +
+// timeout as a callable, so the standard wording and tier live with the
+// policy instead of at each call site.
+ShowStatusMessage MainWindow::statusMessageSink()
+{
+    return [this](const QString &message, int timeoutMs) {
+        showStatusMessage(message, timeoutMs);
+    };
+}
+
+// The save confirmation (plan §3.1): the console line is the persistent
+// record of where the file landed; the transient status is the standard
+// "saved <path>" at the linger tier (kStatusErrorMs — the two save sites
+// split between 5000 and 6000 before this unification). *consoleLine*
+// names the saved artifact for the console ("saved <path>" for the
+// Downloads-tab save, "payload saved to <path>" for the payload download).
+void MainWindow::notifySavedFile(const QString &path, const QString &consoleLine)
+{
+    appendConsole(consoleLine);
+    showStatusMessage(QStringLiteral("saved %1").arg(path), kStatusErrorMs);
+}
+
+// The hosting URL copy: the console keeps the full URL (its only
+// persistent record), the transient status is the standard
+// "hosting URL copied" notice.
+void MainWindow::notifyHostingUrlCopied(const QString &url)
+{
+    appendConsole(QStringLiteral("hosting URL copied: %1").arg(url));
+    showStatusMessage(QStringLiteral("hosting URL copied"), kStatusNoticeMs);
+}
+
+// The hosting bind failure: the console line names the endpoint and port
+// the socket failed on; the transient status carries the server's error
+// text at the linger tier (kStatusErrorMs).
+void MainWindow::notifyHostingBindError(const QString &endpoint, int port,
+                                        const QString &bindError)
+{
+    appendConsole(QStringLiteral("payload hosting bind error on %1:%2: %3")
+                      .arg(endpoint)
+                      .arg(port)
+                      .arg(bindError));
+    showStatusMessage(QStringLiteral("hosting bind error: %1").arg(bindError),
+                      kStatusErrorMs);
+}
+
 void MainWindow::updateStatusMessageLayout()
 {
     if (!m_statusMessage) {
@@ -1692,7 +1697,7 @@ void MainWindow::updateStatusCounts()
         return;
     }
     const QString counts =
-        QStringLiteral("Listeners: %1 | Agents: %2 | Bofs: %3 | .Net: %4 | Payloads: %5")
+        QStringLiteral("Listeners: %1 | Agents: %2 | BOFs: %3 | .NET: %4 | Payloads: %5")
             .arg(m_listeners.size())
             .arg(m_agents.size())
             .arg(m_bofs.size())
@@ -1803,14 +1808,14 @@ void MainWindow::onAgentDetail(const QJsonObject &agent, const QJsonArray &recen
 void MainWindow::deleteAgent()
 {
     const QString id = selectedAgentId();
-    if (id.isEmpty()) {
+    if (!requireSelection(statusMessageSink(), !id.isEmpty(),
+                          QStringLiteral("an agent"))) {
         return;
     }
-    const auto answer = QMessageBox::question(
-        this, QStringLiteral("Delete agent"),
-        QStringLiteral("Delete agent %1 with its tasks and results?").arg(id),
-        QMessageBox::Yes | QMessageBox::No, QMessageBox::No);
-    if (answer == QMessageBox::Yes) {
+    if (confirmDestructive(this, QStringLiteral("Delete agent"),
+                           QStringLiteral("Delete agent %1 with its tasks and "
+                                          "results?")
+                               .arg(id))) {
         m_api.deleteAgent(id);
     }
 }
@@ -1963,8 +1968,7 @@ QJsonObject MainWindow::selectedListener() const
 
 void MainWindow::addListener()
 {
-    if (!m_api.isConfigured()) {
-        showStatusMessage(QStringLiteral("connect first"), 3000);
+    if (!requireConnection(statusMessageSink(), m_api.isConfigured())) {
         return;
     }
     ListenerDialog dialog(this);
@@ -1976,8 +1980,8 @@ void MainWindow::addListener()
 void MainWindow::editListener()
 {
     const QJsonObject listener = selectedListener();
-    if (listener.isEmpty()) {
-        showStatusMessage(QStringLiteral("select a listener first"), 3000);
+    if (!requireSelection(statusMessageSink(), !listener.isEmpty(),
+                          QStringLiteral("a listener"))) {
         return;
     }
     ListenerDialog dialog(this);
@@ -1991,8 +1995,8 @@ void MainWindow::toggleListener()
 {
     const QJsonObject listener = selectedListener();
     const QString id = listener.value(QStringLiteral("id")).toString();
-    if (id.isEmpty()) {
-        showStatusMessage(QStringLiteral("select a listener first"), 3000);
+    if (!requireSelection(statusMessageSink(), !id.isEmpty(),
+                          QStringLiteral("a listener"))) {
         return;
     }
     // Kill switch: the server closes the socket and rejects check-ins while
@@ -2005,16 +2009,15 @@ void MainWindow::toggleListener()
 void MainWindow::deleteListener()
 {
     const QString id = selectedListenerId();
-    if (id.isEmpty()) {
+    if (!requireSelection(statusMessageSink(), !id.isEmpty(),
+                          QStringLiteral("a listener"))) {
         return;
     }
-    const auto answer = QMessageBox::question(
-        this, QStringLiteral("Delete listener"),
-        QStringLiteral("Delete listener %1? Its socket closes; attributed agents "
-                       "and payloads keep working via the main port.")
-            .arg(id),
-        QMessageBox::Yes | QMessageBox::No, QMessageBox::No);
-    if (answer == QMessageBox::Yes) {
+    if (confirmDestructive(
+            this, QStringLiteral("Delete listener"),
+            QStringLiteral("Delete listener %1? Its socket closes; attributed "
+                           "agents and payloads keep working via the main port.")
+                .arg(id))) {
         m_api.deleteListener(id);
     }
 }
@@ -2325,7 +2328,7 @@ void MainWindow::runCommandLine(const QString &line)
     }
 
     if (agentId.isEmpty()) {
-        say(QStringLiteral("select an implant first"));
+        say(QStringLiteral("select an agent first"));
         return;
     }
 
@@ -2678,7 +2681,7 @@ void MainWindow::parseCommand(const QString &line, const QString &agentId,
         if (tokens.isEmpty()) {
             // Bare "bof": fall back to the BOFs tab's selected row, so the
             // operator can run what they are looking at without retyping.
-            const QJsonObject selected = selectedBof();
+            const QJsonObject selected = selectedArtifactRecord(m_bofsTable);
             if (selected.isEmpty()) {
                 say(QStringLiteral("usage: bof <name-or-id> [args...] — args may "
                                    "carry i:/s:/Z:/b:/z: type prefixes; or select "
@@ -3047,7 +3050,7 @@ const AgentQuickAction kAgentQuickActions[] = {
      "Take a virtual-desktop screenshot; the capture lands in the "
      "Screenshots tab when it completes",
      &MainWindow::quickActionScreenshot},
-    {"Adjust sleep…",
+    {"Adjust sleep...",
      "Change this implant's check-in interval and jitter",
      &MainWindow::quickActionSleep},
     {"Kill implant",
@@ -3187,7 +3190,7 @@ void MainWindow::quickActionSleep()
     }
     QDialog dialog(this);
     dialog.setObjectName(QStringLiteral("sleepDialog"));
-    dialog.setWindowTitle(QStringLiteral("Adjust sleep"));
+    frameDialog(&dialog, QStringLiteral("Adjust sleep"));
 
     auto *form = new QFormLayout;
     auto *secondsSpin = new QSpinBox;
@@ -3209,16 +3212,16 @@ void MainWindow::quickActionSleep()
     form->addRow(QStringLiteral("Check-in interval"), secondsSpin);
     form->addRow(QStringLiteral("Jitter"), jitterSpin);
 
-    auto *buttons =
-        new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel);
+    // Standard box: OK is the default action, Cancel rejects. The
+    // object names stay put — the demo harness in main.cpp clicks them
+    // by name. The factory leaves accepted() wiring to the caller.
+    auto *buttons = makeOkCancelBox(&dialog);
     buttons->button(QDialogButtonBox::Ok)->setObjectName(
         QStringLiteral("sleepOkButton"));
-    buttons->button(QDialogButtonBox::Ok)->setDefault(true);
     buttons->button(QDialogButtonBox::Cancel)->setObjectName(
         QStringLiteral("sleepCancelButton"));
     connect(buttons, &QDialogButtonBox::accepted, &dialog,
             &QDialog::accept);
-    connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
 
     auto *root = new QVBoxLayout(&dialog);
     root->addLayout(form);
@@ -3257,7 +3260,7 @@ void MainWindow::quickActionInject(const QString &method, qint64 prefillPid)
     dialog.setObjectName(QStringLiteral("injectDialog"));
     const QString target =
         m_selectedAgentName.isEmpty() ? m_selectedAgentId : m_selectedAgentName;
-    dialog.setWindowTitle(QStringLiteral("Inject into %1").arg(target));
+    frameDialog(&dialog, QStringLiteral("Inject into %1").arg(target));
 
     auto *form = new QFormLayout;
     auto *pidSpin = new QSpinBox;
@@ -3310,11 +3313,11 @@ void MainWindow::quickActionInject(const QString &method, qint64 prefillPid)
     hint->setWordWrap(true);
     hint->setStyleSheet(QStringLiteral("color: palette(midtext);"));
 
-    auto *buttons =
-        new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel);
+    // Standard box: OK is the default action, Cancel rejects. The
+    // object names stay put — the demo harness clicks buttons by name.
+    auto *buttons = makeOkCancelBox(&dialog);
     buttons->button(QDialogButtonBox::Ok)->setObjectName(
         QStringLiteral("injectOkButton"));
-    buttons->button(QDialogButtonBox::Ok)->setDefault(true);
     // The placeholder item carries no payload id: without a real payload
     // there is nothing to dispatch, so OK stays disabled.
     buttons->button(QDialogButtonBox::Ok)->setEnabled(!m_payloads.isEmpty());
@@ -3322,7 +3325,6 @@ void MainWindow::quickActionInject(const QString &method, qint64 prefillPid)
         QStringLiteral("injectCancelButton"));
     connect(buttons, &QDialogButtonBox::accepted, &dialog,
             &QDialog::accept);
-    connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
 
     auto *root = new QVBoxLayout(&dialog);
     root->addLayout(form);
@@ -3391,14 +3393,14 @@ void MainWindow::onFetchDir(const QString &agentId, const QString &path)
 void MainWindow::onFilesUpload(const QString &remoteDir)
 {
     QDialog dialog(this);
-    dialog.setWindowTitle(QStringLiteral("Upload file"));
+    frameDialog(&dialog, QStringLiteral("Upload file"));
     auto *layout = new QVBoxLayout(&dialog);
 
     auto *pathRow = new QHBoxLayout;
     auto *pathEdit = new QLineEdit;
     pathEdit->setObjectName(QStringLiteral("filesUploadPathEdit"));
-    pathEdit->setPlaceholderText(QStringLiteral("Local file to upload…"));
-    auto *browseButton = new QPushButton(QStringLiteral("Browse…"));
+    pathEdit->setPlaceholderText(QStringLiteral("Local file to upload..."));
+    auto *browseButton = new QPushButton(QStringLiteral("Browse..."));
     pathRow->addWidget(pathEdit, 1);
     pathRow->addWidget(browseButton);
     auto *hiddenBox = new QCheckBox(QStringLiteral("Make hidden"));
@@ -3433,12 +3435,13 @@ void MainWindow::onFilesUpload(const QString &remoteDir)
             pathEdit->setText(picked);
         }
     });
-    auto *buttons = new QDialogButtonBox(
-        QDialogButtonBox::Ok | QDialogButtonBox::Cancel);
+    // Standard box: OK is the default action (the hand-rolled box left
+    // it without one, so Enter did not accept), Cancel rejects. The
+    // object name stays put — the demo harness clicks it by name.
+    auto *buttons = makeOkCancelBox(&dialog);
     buttons->button(QDialogButtonBox::Ok)->setObjectName(
         QStringLiteral("filesUploadOkButton"));
     connect(buttons, &QDialogButtonBox::accepted, &dialog, &QDialog::accept);
-    connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
 
     layout->addLayout(pathRow);
     layout->addWidget(targetLabel);
@@ -3992,13 +3995,13 @@ void MainWindow::populatePayloadsTable(const QJsonArray &payloads)
 
 void MainWindow::generatePayload(const QString &preselectListenerId)
 {
-    if (!m_api.isConfigured()) {
-        showStatusMessage(QStringLiteral("connect first"), 3000);
+    if (!requireConnection(statusMessageSink(), m_api.isConfigured())) {
         return;
     }
     if (m_listeners.isEmpty()) {
         showStatusMessage(
-            QStringLiteral("no listeners — add one in the Listeners tab"), 4000);
+            QStringLiteral("no listeners — add one in the Listeners tab"),
+            kStatusNoticeMs);
         return;
     }
     PayloadGeneratorDialog dialog(m_listeners, preselectListenerId, this);
@@ -4008,20 +4011,21 @@ void MainWindow::generatePayload(const QString &preselectListenerId)
     const QString listenerId = dialog.selectedListenerId();
     m_api.generatePayload(listenerId, dialog.options());
     showStatusMessage(
-        QStringLiteral("building payload via listener %1...").arg(listenerId), 4000);
+        QStringLiteral("building payload via listener %1...").arg(listenerId),
+        kStatusNoticeMs);
 }
 
 void MainWindow::downloadPayload()
 {
     const QJsonObject payload = selectedPayload();
-    if (payload.isEmpty()) {
-        showStatusMessage(QStringLiteral("select a payload first"), 3000);
+    if (!requireSelection(statusMessageSink(), !payload.isEmpty(),
+                          QStringLiteral("a payload"))) {
         return;
     }
     const QString status = payload.value(QStringLiteral("status")).toString();
     if (status != QLatin1String("ready")) {
         showStatusMessage(QStringLiteral("payload not downloadable: %1").arg(status),
-                          4000);
+                          kStatusNoticeMs);
         return;
     }
     const QString suggested = payload.value(QStringLiteral("name")).toString();
@@ -4037,16 +4041,14 @@ void MainWindow::downloadPayload()
 void MainWindow::deletePayload()
 {
     const QJsonObject payload = selectedPayload();
-    if (payload.isEmpty()) {
-        showStatusMessage(QStringLiteral("select a payload first"), 3000);
+    if (!requireSelection(statusMessageSink(), !payload.isEmpty(),
+                          QStringLiteral("a payload"))) {
         return;
     }
     const qint64 id = payload.value(QStringLiteral("id")).toVariant().toLongLong();
-    const auto answer = QMessageBox::question(
-        this, QStringLiteral("Delete payload"),
-        QStringLiteral("Delete payload %1 and its build files?").arg(id),
-        QMessageBox::Yes | QMessageBox::No, QMessageBox::No);
-    if (answer == QMessageBox::Yes) {
+    if (confirmDestructive(this, QStringLiteral("Delete payload"),
+                           QStringLiteral("Delete payload %1 and its build files?")
+                               .arg(id))) {
         m_api.deletePayload(id);
     }
 }
@@ -4073,8 +4075,7 @@ static QString hostingReachableHost(const QJsonObject &hosting, const QString &c
 
 void MainWindow::configureHosting()
 {
-    if (!m_api.isConfigured()) {
-        showStatusMessage(QStringLiteral("connect first"), 3000);
+    if (!requireConnection(statusMessageSink(), m_api.isConfigured())) {
         return;
     }
     HostingDialog dialog(this);
@@ -4087,15 +4088,16 @@ void MainWindow::configureHosting()
 void MainWindow::copyHostingUrl()
 {
     const QJsonObject payload = selectedPayload();
-    if (payload.isEmpty()) {
-        showStatusMessage(QStringLiteral("select a payload first"), 3000);
+    if (!requireSelection(statusMessageSink(), !payload.isEmpty(),
+                          QStringLiteral("a payload"))) {
         return;
     }
     if (m_hosting.isEmpty()) {
         // Settings not loaded yet (fetch in flight or failed): pull them
         // so the retry works once the status label fills in.
         m_api.fetchHosting();
-        showStatusMessage(QStringLiteral("hosting settings not loaded — refetching"), 4000);
+        showStatusMessage(QStringLiteral("hosting settings not loaded — refetching"),
+                          kStatusNoticeMs);
         return;
     }
     QString url = QStringLiteral("http://%1:%2%3?payload_id=%4")
@@ -4109,8 +4111,7 @@ void MainWindow::copyHostingUrl()
         url += QStringLiteral("&token=") + token;
     }
     QApplication::clipboard()->setText(url);
-    appendConsole(QStringLiteral("hosting URL copied: %1").arg(url));
-    showStatusMessage(QStringLiteral("hosting URL copied"), 4000);
+    notifyHostingUrlCopied(url);
 }
 
 void MainWindow::onHostingUpdated(const QJsonObject &hosting)
@@ -4137,11 +4138,7 @@ void MainWindow::applyHostingUpdate(const QJsonObject &hosting, bool announce)
 
     const QString bindError = hosting.value(QStringLiteral("bind_error")).toString();
     if (!bindError.isEmpty()) {
-        appendConsole(QStringLiteral("payload hosting bind error on %1:%2: %3")
-                          .arg(endpoint)
-                          .arg(port)
-                          .arg(bindError));
-        showStatusMessage(QStringLiteral("hosting bind error: %1").arg(bindError), 6000);
+        notifyHostingBindError(endpoint, port, bindError);
         return;
     }
     if (hosting.value(QStringLiteral("enabled")).toBool()) {
@@ -4306,15 +4303,14 @@ void MainWindow::showPayloadsMenu(const QPoint &pos)
 // kill date, the failed build's compiler log — surfaces here.
 void MainWindow::showPayloadDetails(const QJsonObject &payload)
 {
-    if (payload.isEmpty()) {
-        showStatusMessage(QStringLiteral("select a payload first"), 3000);
+    if (!requireSelection(statusMessageSink(), !payload.isEmpty(),
+                          QStringLiteral("a payload"))) {
         return;
     }
     const qint64 id = payload.value(QStringLiteral("id")).toVariant().toLongLong();
 
     QDialog dialog(this);
-    dialog.setWindowTitle(QStringLiteral("Payload %1 — full details").arg(id));
-    applyWindowFrame(&dialog);
+    frameDialog(&dialog, QStringLiteral("Payload %1 — full details").arg(id));
 
     // Descriptions mirroring the Generate dialog's combo labels, so the
     // details read the same way the build options were picked.
@@ -4465,6 +4461,217 @@ void MainWindow::showPayloadDetails(const QJsonObject &payload)
     dialog.exec();
 }
 
+// ------------------------------------------------------- artifact libraries
+//
+// The BOFs and Dotnet tabs (docs/protocol.md "BOFs"/"Dotnet") are the
+// same flow over different stored resources: a records table, an
+// upload button, a Run-on-implant button, a delete button and a
+// selection debug line. Plan §3.4 keeps ONE implementation of that flow
+// (the *Artifact methods below), parameterised by the ArtifactLibrary
+// descriptor; bofLibrary()/dotnetLibrary() are the per-resource
+// parameter table — everything the two flows do differently (file
+// filter, wording, API calls, run-command syntax) is declared there.
+
+MainWindow::ArtifactLibrary MainWindow::bofLibrary()
+{
+    ArtifactLibrary lib;
+    lib.table = m_bofsTable;
+    lib.displayName = QStringLiteral("BOF");
+    lib.selectedWhat = QStringLiteral("a BOF");
+    lib.emptyFileMessage = QStringLiteral("object is empty");
+    lib.dialogTitle = QStringLiteral("Upload BOF object");
+    lib.fileFilter = QStringLiteral("COFF object files (*.obj *.o);;All files (*)");
+    lib.commandWord = QStringLiteral("bof");
+    lib.runHint = QStringLiteral("'bof %1' on the selected implant");
+    lib.recordNoun = QStringLiteral("object");
+    lib.upload = [this](const QString &name, const QByteArray &raw) {
+        // The server enforces name uniqueness and the 1 MiB cap for BOFs
+        // (docs/protocol.md "BOFs"); rejections surface as apiError lines.
+        m_api.uploadBof(name, raw);
+    };
+    lib.remove = [this](qint64 bofId) { m_api.deleteBof(bofId); };
+    lib.runCommand = [this](const QJsonObject &bof) {
+        // `bof <id>` — a COFF object carries no execution mode.
+        return QStringLiteral("bof %1")
+            .arg(QString::number(bof.value(QStringLiteral("id")).toDouble(), 'f', 0));
+    };
+    return lib;
+}
+
+MainWindow::ArtifactLibrary MainWindow::dotnetLibrary()
+{
+    ArtifactLibrary lib;
+    lib.table = m_dotnetsTable;
+    lib.displayName = QStringLiteral(".NET");
+    lib.selectedWhat = QStringLiteral("a .NET file");
+    lib.emptyFileMessage = QStringLiteral("file is empty");
+    lib.dialogTitle = QStringLiteral("Upload .NET executable");
+    lib.fileFilter = QStringLiteral("Executable files (*.exe *.dll);;All files (*)");
+    lib.commandWord = QStringLiteral("dotnet");
+    lib.runHint = QStringLiteral("'dotnet inline %1' (or subproc) on the selected implant");
+    lib.recordNoun = QStringLiteral("file");
+    lib.upload = [this](const QString &name, const QByteArray &raw) {
+        // Name uniqueness is enforced server-side; .NET uploads have NO
+        // size cap (docs/protocol.md "Dotnet"). Rejections surface as
+        // apiError lines.
+        m_api.uploadDotnet(name, raw);
+    };
+    lib.remove = [this](qint64 dotnetId) { m_api.deleteDotnet(dotnetId); };
+    lib.runCommand = [this](const QJsonObject &dotnet) {
+        // `dotnet <mode> <id>` — the execution mode is ALWAYS explicit
+        // (inline|subproc); the toolbar combo beside the Run button picks
+        // it (docs/protocol.md "Dotnet").
+        const QString mode = m_dotnetModeCombo->currentData().toString();
+        return QStringLiteral("dotnet %1 %2")
+            .arg(mode, QString::number(dotnet.value(QStringLiteral("id")).toDouble(),
+                                                   'f', 0));
+    };
+    return lib;
+}
+
+// Both libraries show the same five columns (ID/Name/SHA256/Size/
+// Created) over the same record shape, so the population logic is
+// identical — only the table differs.
+void MainWindow::populateArtifactTable(QTableWidget *table, const QJsonArray &records)
+{
+    table->setRowCount(static_cast<int>(records.size()));
+    int row = 0;
+    for (const QJsonValue &value : records) {
+        const QJsonObject record = value.toObject();
+        const qint64 id = static_cast<qint64>(record.value(QStringLiteral("id")).toDouble());
+
+        auto *idItem = new QTableWidgetItem(QString::number(id));
+        idItem->setData(Qt::UserRole, QString::number(id));
+        // The full record rides along so Run/Delete need no extra fetch.
+        idItem->setData(Qt::UserRole + 1, QVariant::fromValue(record));
+        table->setItem(row, 0, idItem);
+        table->setItem(row, 1,
+                         new QTableWidgetItem(record.value(QStringLiteral("name")).toString()));
+        const QString sha = record.value(QStringLiteral("sha256")).toString();
+        auto *shaItem = new QTableWidgetItem(sha.left(16));
+        shaItem->setToolTip(sha); // elided; the full digest on hover
+        table->setItem(row, 2, shaItem);
+        table->setItem(
+            row, 3,
+            new QTableWidgetItem(QString::number(record.value(QStringLiteral("size")).toDouble(),
+                                                 'f', 0)));
+        table->setItem(row, 4,
+                         new QTableWidgetItem(record.value(QStringLiteral("created_at")).toString()));
+        row++;
+    }
+}
+
+// The selected record's full row — it rides along on column 0's
+// UserRole+1 (populateArtifactTable), so Run/Delete need no extra
+// fetch. Both libraries select the same way.
+QJsonObject MainWindow::selectedArtifactRecord(QTableWidget *table)
+{
+    if (!table || table->currentRow() < 0) {
+        return {};
+    }
+    QTableWidgetItem *item = table->item(table->currentRow(), 0);
+    if (!item) {
+        return {};
+    }
+    return item->data(Qt::UserRole + 1).toJsonObject();
+}
+
+// Upload flow: connection guard → file pick → read → empty check → API
+// call → "uploading..." notice. The per-resource parts (dialog title and
+// filter, empty-file wording, the API call itself) all live in the
+// descriptor.
+void MainWindow::uploadArtifact(const ArtifactLibrary &lib)
+{
+    if (!requireConnection(statusMessageSink(), m_api.isConfigured())) {
+        return;
+    }
+    const QString path =
+        QFileDialog::getOpenFileName(this, lib.dialogTitle, QString(), lib.fileFilter);
+    if (path.isEmpty()) {
+        return;
+    }
+    QFile file{path};
+    if (!file.open(QIODevice::ReadOnly)) {
+        showStatusMessage(QStringLiteral("could not read %1").arg(path),
+                          kStatusNoticeMs);
+        return;
+    }
+    const QByteArray raw = file.readAll();
+    file.close();
+    if (raw.isEmpty()) {
+        showStatusMessage(lib.emptyFileMessage, kStatusNoticeMs);
+        return;
+    }
+    // Name after the file. Rejections — duplicate names, and for BOFs
+    // the 1 MiB cap (.NET has none; docs/protocol.md) — surface as
+    // apiError lines from the API client.
+    lib.upload(QFileInfo{path}.fileName(), raw);
+    showStatusMessage(QStringLiteral("uploading %1...").arg(QFileInfo{path}.fileName()),
+                      kStatusNoticeMs);
+}
+
+// Run-on-implant flow: record + agent guards, then the typed-command
+// path. The descriptor builds the command (`bof <id>` vs `dotnet <mode>
+// <id>`), so echo, dispatch matching and console rendering come free.
+void MainWindow::runSelectedArtifact(const ArtifactLibrary &lib)
+{
+    const QJsonObject record = selectedArtifactRecord(lib.table);
+    if (!requireSelection(statusMessageSink(), !record.isEmpty(), lib.selectedWhat)) {
+        return;
+    }
+    if (!requireSelection(statusMessageSink(), !m_selectedAgentId.isEmpty(),
+                          QStringLiteral("an agent"))) {
+        return;
+    }
+    runCommandLine(lib.runCommand(record));
+}
+
+// Delete flow: record guard → confirmDestructive → API delete. The
+// confirmation names the record and what losing it costs; the record
+// noun ("object"/"file") is per-resource prose.
+void MainWindow::deleteArtifact(const ArtifactLibrary &lib)
+{
+    const QJsonObject record = selectedArtifactRecord(lib.table);
+    if (!requireSelection(statusMessageSink(), !record.isEmpty(), lib.selectedWhat)) {
+        return;
+    }
+    const qint64 id = static_cast<qint64>(record.value(QStringLiteral("id")).toDouble());
+    if (confirmDestructive(
+            this, QStringLiteral("Delete %1").arg(lib.displayName),
+            QStringLiteral("Delete %1 %2 (%3)? Tasks referencing "
+                           "it will dispatch without the %4 and "
+                           "fail on the implant.")
+                .arg(lib.displayName, QString::number(id),
+                     record.value(QStringLiteral("name")).toString(), lib.recordNoun))) {
+        lib.remove(id);
+    }
+}
+
+// Selection debug line: the record's full identity once per selection
+// (the sha256 is elided in the table, and "run this" needs the name for
+// the command). The run-with clause is per-resource — BOFs always run
+// bare, .NET states its explicit mode; %1 in the hint is the record id.
+void MainWindow::onArtifactRowChanged(const ArtifactLibrary &lib, int row)
+{
+    if (row < 0) {
+        return;
+    }
+    const QJsonObject record = selectedArtifactRecord(lib.table);
+    if (record.isEmpty()) {
+        return;
+    }
+    const QString id =
+        QString::number(record.value(QStringLiteral("id")).toDouble(), 'f', 0);
+    appendConsole(QStringLiteral("%1 %2: %3 (%4 bytes, sha256 %5) — run with %6")
+                      .arg(lib.commandWord, id,
+                           record.value(QStringLiteral("name")).toString(),
+                           QString::number(record.value(QStringLiteral("size")).toDouble(),
+                                           'f', 0),
+                           record.value(QStringLiteral("sha256")).toString(),
+                           lib.runHint.arg(id)),
+                  kLogDebug);
+}
+
 // -------------------------------------------------------------------- bofs
 //
 // Stored COFF objects (docs/protocol.md "BOFs"). Upload manages the
@@ -4484,137 +4691,27 @@ void MainWindow::onBofsReceived(const QJsonArray &bofs)
 {
     m_bofs = bofs; // cached for the `bof <name>` command resolution
     updateStatusCounts();
-    populateBofsTable(bofs);
-}
-
-void MainWindow::populateBofsTable(const QJsonArray &bofs)
-{
-    m_bofsTable->setRowCount(static_cast<int>(bofs.size()));
-    int row = 0;
-    for (const QJsonValue &value : bofs) {
-        const QJsonObject bof = value.toObject();
-        const qint64 id = static_cast<qint64>(bof.value(QStringLiteral("id")).toDouble());
-
-        auto *idItem = new QTableWidgetItem(QString::number(id));
-        idItem->setData(Qt::UserRole, QString::number(id));
-        // The full record rides along so Run/Delete need no extra fetch.
-        idItem->setData(Qt::UserRole + 1, QVariant::fromValue(bof));
-        m_bofsTable->setItem(row, 0, idItem);
-        m_bofsTable->setItem(row, 1,
-                             new QTableWidgetItem(bof.value(QStringLiteral("name")).toString()));
-        const QString sha = bof.value(QStringLiteral("sha256")).toString();
-        auto *shaItem = new QTableWidgetItem(sha.left(16));
-        shaItem->setToolTip(sha); // elided; the full digest on hover
-        m_bofsTable->setItem(row, 2, shaItem);
-        m_bofsTable->setItem(
-            row, 3,
-            new QTableWidgetItem(QString::number(bof.value(QStringLiteral("size")).toDouble(),
-                                                 'f', 0)));
-        m_bofsTable->setItem(row, 4,
-                             new QTableWidgetItem(bof.value(QStringLiteral("created_at")).toString()));
-        row++;
-    }
+    populateArtifactTable(m_bofsTable, bofs);
 }
 
 void MainWindow::uploadBof()
 {
-    if (!m_api.isConfigured()) {
-        showStatusMessage(QStringLiteral("connect first"), 3000);
-        return;
-    }
-    const QString path = QFileDialog::getOpenFileName(
-        this, QStringLiteral("Upload BOF object"), QString(),
-        QStringLiteral("COFF object files (*.obj *.o);;All files (*)"));
-    if (path.isEmpty()) {
-        return;
-    }
-    QFile file{path};
-    if (!file.open(QIODevice::ReadOnly)) {
-        showStatusMessage(QStringLiteral("could not read %1").arg(path), 4000);
-        return;
-    }
-    const QByteArray raw = file.readAll();
-    file.close();
-    if (raw.isEmpty()) {
-        showStatusMessage(QStringLiteral("object is empty"), 4000);
-        return;
-    }
-    // Name after the file (the server enforces uniqueness and the 1 MiB
-    // cap; both surface as apiError lines on rejection).
-    m_api.uploadBof(QFileInfo{path}.fileName(), raw);
-    showStatusMessage(QStringLiteral("uploading %1...").arg(QFileInfo{path}.fileName()),
-                      4000);
+    uploadArtifact(bofLibrary());
 }
 
 void MainWindow::runSelectedBof()
 {
-    const QJsonObject bof = selectedBof();
-    if (bof.isEmpty()) {
-        showStatusMessage(QStringLiteral("select a bof first"), 3000);
-        return;
-    }
-    if (m_selectedAgentId.isEmpty()) {
-        showStatusMessage(QStringLiteral("select an implant first"), 3000);
-        return;
-    }
-    // The typed-command path: echoes "> bof <id>", registers the dispatch
-    // so the object's output renders beacon-style in the console.
-    runCommandLine(QStringLiteral("bof %1")
-                       .arg(QString::number(bof.value(QStringLiteral("id")).toDouble(),
-                                            'f', 0)));
+    runSelectedArtifact(bofLibrary());
 }
 
 void MainWindow::deleteBof()
 {
-    const QJsonObject bof = selectedBof();
-    if (bof.isEmpty()) {
-        showStatusMessage(QStringLiteral("select a bof first"), 3000);
-        return;
-    }
-    const qint64 id = static_cast<qint64>(bof.value(QStringLiteral("id")).toDouble());
-    const auto answer = QMessageBox::question(
-        this, QStringLiteral("Delete bof"),
-        QStringLiteral("Delete bof %1 (%2)? Tasks referencing it will "
-                       "dispatch without the object and fail on the implant.")
-            .arg(QString::number(id), bof.value(QStringLiteral("name")).toString()),
-        QMessageBox::Yes | QMessageBox::No, QMessageBox::No);
-    if (answer == QMessageBox::Yes) {
-        m_api.deleteBof(id);
-    }
-}
-
-QJsonObject MainWindow::selectedBof() const
-{
-    if (!m_bofsTable || m_bofsTable->currentRow() < 0) {
-        return {};
-    }
-    QTableWidgetItem *item = m_bofsTable->item(m_bofsTable->currentRow(), 0);
-    if (!item) {
-        return {};
-    }
-    return item->data(Qt::UserRole + 1).toJsonObject();
+    deleteArtifact(bofLibrary());
 }
 
 void MainWindow::onBofRowChanged(int row, int)
 {
-    if (row < 0) {
-        return;
-    }
-    const QJsonObject bof = selectedBof();
-    if (bof.isEmpty()) {
-        return;
-    }
-    // Show the object's full identity once per selection: the sha256 is
-    // elided in the table, and "run this" needs the name for the command.
-    appendConsole(QStringLiteral("bof %1: %2 (%3 bytes, sha256 %4) — run with "
-                                 "'bof %1' on the selected implant")
-                      .arg(QString::number(bof.value(QStringLiteral("id")).toDouble(),
-                                           'f', 0))
-                      .arg(bof.value(QStringLiteral("name")).toString())
-                      .arg(QString::number(bof.value(QStringLiteral("size")).toDouble(),
-                                           'f', 0))
-                      .arg(bof.value(QStringLiteral("sha256")).toString()),
-               kLogDebug);
+    onArtifactRowChanged(bofLibrary(), row);
 }
 
 // ------------------------------------------------------------------ dotnets
@@ -4637,142 +4734,27 @@ void MainWindow::onDotnetsReceived(const QJsonArray &dotnets)
 {
     m_dotnets = dotnets; // cached for the `dotnet <mode> <name>` resolution
     updateStatusCounts();
-    populateDotnetsTable(dotnets);
-}
-
-void MainWindow::populateDotnetsTable(const QJsonArray &dotnets)
-{
-    m_dotnetsTable->setRowCount(static_cast<int>(dotnets.size()));
-    int row = 0;
-    for (const QJsonValue &value : dotnets) {
-        const QJsonObject dotnet = value.toObject();
-        const qint64 id = static_cast<qint64>(dotnet.value(QStringLiteral("id")).toDouble());
-
-        auto *idItem = new QTableWidgetItem(QString::number(id));
-        idItem->setData(Qt::UserRole, QString::number(id));
-        // The full record rides along so Run/Delete need no extra fetch.
-        idItem->setData(Qt::UserRole + 1, QVariant::fromValue(dotnet));
-        m_dotnetsTable->setItem(row, 0, idItem);
-        m_dotnetsTable->setItem(row, 1,
-                                new QTableWidgetItem(dotnet.value(QStringLiteral("name")).toString()));
-        const QString sha = dotnet.value(QStringLiteral("sha256")).toString();
-        auto *shaItem = new QTableWidgetItem(sha.left(16));
-        shaItem->setToolTip(sha); // elided; the full digest on hover
-        m_dotnetsTable->setItem(row, 2, shaItem);
-        m_dotnetsTable->setItem(
-            row, 3,
-            new QTableWidgetItem(QString::number(dotnet.value(QStringLiteral("size")).toDouble(),
-                                                 'f', 0)));
-        m_dotnetsTable->setItem(row, 4,
-                                new QTableWidgetItem(dotnet.value(QStringLiteral("created_at")).toString()));
-        row++;
-    }
+    populateArtifactTable(m_dotnetsTable, dotnets);
 }
 
 void MainWindow::uploadDotnet()
 {
-    if (!m_api.isConfigured()) {
-        showStatusMessage(QStringLiteral("connect first"), 3000);
-        return;
-    }
-    const QString path = QFileDialog::getOpenFileName(
-        this, QStringLiteral("Upload .NET executable"), QString(),
-        QStringLiteral("Executable files (*.exe *.dll);;All files (*)"));
-    if (path.isEmpty()) {
-        return;
-    }
-    QFile file{path};
-    if (!file.open(QIODevice::ReadOnly)) {
-        showStatusMessage(QStringLiteral("could not read %1").arg(path), 4000);
-        return;
-    }
-    const QByteArray raw = file.readAll();
-    file.close();
-    if (raw.isEmpty()) {
-        showStatusMessage(QStringLiteral("file is empty"), 4000);
-        return;
-    }
-    // Name after the file (the server enforces uniqueness; there is no
-    // size cap - docs/protocol.md "Dotnet"). Rejections surface as
-    // apiError lines.
-    m_api.uploadDotnet(QFileInfo{path}.fileName(), raw);
-    showStatusMessage(QStringLiteral("uploading %1...").arg(QFileInfo{path}.fileName()),
-                      4000);
+    uploadArtifact(dotnetLibrary());
 }
 
 void MainWindow::runSelectedDotnet()
 {
-    const QJsonObject dotnet = selectedDotnet();
-    if (dotnet.isEmpty()) {
-        showStatusMessage(QStringLiteral("select a dotnet file first"), 3000);
-        return;
-    }
-    if (m_selectedAgentId.isEmpty()) {
-        showStatusMessage(QStringLiteral("select an implant first"), 3000);
-        return;
-    }
-    // The typed-command path with the combo's explicit mode: echoes
-    // "> dotnet <mode> <id>", registers the dispatch so the output
-    // renders beacon-style in the console.
-    const QString mode = m_dotnetModeCombo->currentData().toString();
-    runCommandLine(QStringLiteral("dotnet %1 %2")
-                       .arg(mode, QString::number(dotnet.value(QStringLiteral("id"))
-                                                      .toDouble(),
-                                                  'f', 0)));
+    runSelectedArtifact(dotnetLibrary());
 }
 
 void MainWindow::deleteDotnet()
 {
-    const QJsonObject dotnet = selectedDotnet();
-    if (dotnet.isEmpty()) {
-        showStatusMessage(QStringLiteral("select a dotnet file first"), 3000);
-        return;
-    }
-    const qint64 id = static_cast<qint64>(dotnet.value(QStringLiteral("id")).toDouble());
-    const auto answer = QMessageBox::question(
-        this, QStringLiteral("Delete dotnet"),
-        QStringLiteral("Delete dotnet %1 (%2)? Tasks referencing it will "
-                       "dispatch without the file and fail on the implant.")
-            .arg(QString::number(id), dotnet.value(QStringLiteral("name")).toString()),
-        QMessageBox::Yes | QMessageBox::No, QMessageBox::No);
-    if (answer == QMessageBox::Yes) {
-        m_api.deleteDotnet(id);
-    }
-}
-
-QJsonObject MainWindow::selectedDotnet() const
-{
-    if (!m_dotnetsTable || m_dotnetsTable->currentRow() < 0) {
-        return {};
-    }
-    QTableWidgetItem *item = m_dotnetsTable->item(m_dotnetsTable->currentRow(), 0);
-    if (!item) {
-        return {};
-    }
-    return item->data(Qt::UserRole + 1).toJsonObject();
+    deleteArtifact(dotnetLibrary());
 }
 
 void MainWindow::onDotnetRowChanged(int row, int)
 {
-    if (row < 0) {
-        return;
-    }
-    const QJsonObject dotnet = selectedDotnet();
-    if (dotnet.isEmpty()) {
-        return;
-    }
-    // Show the file's full identity once per selection: the sha256 is
-    // elided in the table, and "run this" needs the name for the command.
-    appendConsole(QStringLiteral("dotnet %1: %2 (%3 bytes, sha256 %4) — run with "
-                                 "'dotnet inline %1' (or subproc) on the selected "
-                                 "implant")
-                      .arg(QString::number(dotnet.value(QStringLiteral("id")).toDouble(),
-                                           'f', 0))
-                      .arg(dotnet.value(QStringLiteral("name")).toString())
-                      .arg(QString::number(dotnet.value(QStringLiteral("size")).toDouble(),
-                                           'f', 0))
-                      .arg(dotnet.value(QStringLiteral("sha256")).toString()),
-               kLogDebug);
+    onArtifactRowChanged(dotnetLibrary(), row);
 }
 
 // ---------------------------------------------------------------- websocket
@@ -4828,20 +4810,12 @@ void MainWindow::onWsEvent(const QJsonObject &event)
                        QStringLiteral("event: %1").arg(type), kLogDebug);
         scheduleAgentRefresh();
     } else if (type == QLatin1String("agent_deleted")) {
+        // Redundant-telemetry echo of the REST confirmation (which the
+        // originating client already saw at Info); Debug hides it at the
+        // default level. The cleanup is the shared one — the originating
+        // client runs it from both paths, idempotently.
         appendConsole(QStringLiteral("event: agent deleted — %1").arg(agentId), kLogDebug);
-        const bool wasSelected = agentId == m_selectedAgentId;
-        forgetAgent(agentId);
-        if (wasSelected) {
-            m_selectedAgentId.clear();
-            m_graphView->setSelectedAgent(QString());
-            populateTasksTable({});
-            m_commandBar->setVisible(false);
-            m_selectedAgentName.clear();
-            m_selectedAgentJson = QJsonObject{};
-            m_commandCwd.clear();
-            renderConsole();
-        }
-        scheduleAgentRefresh();
+        cleanupAgentDeletion(agentId);
     } else if (type == QLatin1String("listener_created") ||
                type == QLatin1String("listener_updated")) {
         const QJsonObject listener = event.value(QStringLiteral("listener")).toObject();
@@ -4856,13 +4830,12 @@ void MainWindow::onWsEvent(const QJsonObject &event)
         scheduleListenerRefresh();
     } else if (type == QLatin1String("listener_deleted")) {
         const QString listenerId = event.value(QStringLiteral("listener_id")).toString();
+        // Same level split as the listener REST confirmation; shared
+        // cleanup, run idempotently from both paths by the originating
+        // client.
         appendConsole(QStringLiteral("event: listener deleted — %1").arg(listenerId),
                       kLogDebug);
-        if (listenerId == m_selectedListenerId) {
-            m_selectedListenerId.clear();
-        }
-        scheduleListenerRefresh();
-        scheduleAgentRefresh(); // attribution nulled by ON DELETE SET NULL
+        cleanupListenerDeletion(listenerId);
     } else if (type == QLatin1String("listener_bind_error")) {
         const QString listenerId = event.value(QStringLiteral("listener_id")).toString();
         const QString error = event.value(QStringLiteral("error")).toString();
@@ -5050,10 +5023,76 @@ void MainWindow::onWsEvent(const QJsonObject &event)
 //     fetched on connect (onEventsReceived) — logins and task completions
 //     that happened before this client came up.
 //
+// The event kinds BOTH feeds carry — auth logins/failed attempts and
+// task completions — go through one shared row formatter
+// (formatSharedEventRow below), so a replayed row cannot drift from
+// the live one; every other kind is feed-specific.
+//
 // The buffer is capped like the console buffers; the category filter is
 // applied at render time, so switching it never loses entries. The
 // per-implant logs stay in the bottom console — this tab never shows
 // implant output, only server-side events.
+
+// The ONE row formatter for the event kinds both feeds carry (plan
+// §4.1): operator auth (logins / failed attempts) and task completions.
+// The live hub broadcast and the persisted audit history describe the
+// same events with the same fields — the hub puts them at the top
+// level (or under the record object), the audit row nests them under
+// "payload" — so one implementation renders both and the rows cannot
+// drift: same category, label, details shape and bad flag. *fields* is
+// the object the kind's fields live in for that feed (the hub event
+// itself, its nested task record, or the audit payload); *agentLabel*
+// is the task agent's display name where the feed has resolved one —
+// empty omits the clause, which is how the audit rows render (no agent
+// record to resolve, no caches consulted at seed time) the shorter
+// form of the same sentence. The kinds live here and nowhere else;
+// the call sites route to it by kind equality.
+static void formatSharedEventRow(const QString &kind, const QJsonObject &fields,
+                                 const QString &agentLabel,
+                                 QString &category, QString &label,
+                                 QString &details, bool &bad)
+{
+    if (kind == QLatin1String("user_login")) {
+        category = QStringLiteral("auth");
+        label = QStringLiteral("user login");
+        details = QStringLiteral("%1 logged in from %2")
+                      .arg(fields.value(QStringLiteral("username")).toString(),
+                           fields.value(QStringLiteral("ip")).toString());
+        return;
+    }
+    if (kind == QLatin1String("user_login_failed")) {
+        category = QStringLiteral("auth");
+        label = QStringLiteral("login failed");
+        bad = true;
+        details = QStringLiteral("bad credentials for '%1' from %2")
+                      .arg(fields.value(QStringLiteral("username")).toString(),
+                           fields.value(QStringLiteral("ip")).toString());
+        return;
+    }
+    // task_complete
+    category = QStringLiteral("tasks");
+    label = QStringLiteral("task complete");
+    const QString status = fields.value(QStringLiteral("status")).toString();
+    bad = status == QLatin1String("failed");
+    // The id spelling differs per feed: the hub's nested task record
+    // says "id", the audit payload persists "task_id". The type/agent
+    // clauses are live-only (the audit row keeps just id + status), so
+    // each renders when the feed carries it and the sentence shortens
+    // instead of forking the format.
+    QJsonValue idValue = fields.value(QStringLiteral("id"));
+    if (idValue.isNull()) {
+        idValue = fields.value(QStringLiteral("task_id"));
+    }
+    const QString type = fields.value(QStringLiteral("type")).toString();
+    details = QStringLiteral("task %1").arg(QString::number(idValue.toDouble(), 'f', 0));
+    if (!type.isEmpty()) {
+        details += QStringLiteral(" (%1)").arg(type);
+    }
+    details += QStringLiteral(" %1").arg(status);
+    if (!agentLabel.isEmpty()) {
+        details += QStringLiteral(" on %1").arg(agentLabel);
+    }
+}
 
 // Maps one hub broadcast onto an Event log row. Everything the server
 // emits has a human label here; unknown types fall back to the raw JSON
@@ -5162,15 +5201,13 @@ void MainWindow::recordServerEvent(const QJsonObject &event)
                       .arg(taskId(task), task.value(QStringLiteral("type")).toString(),
                            agentName(agentId));
     } else if (type == QLatin1String("task_complete")) {
-        category = QStringLiteral("tasks");
-        label = QStringLiteral("task complete");
+        // Shared with the history feed (plan §4.1): the nested task
+        // record carries the id/type/agent the audit row lacks, so the
+        // live row renders the full sentence and history the short one.
         const QJsonObject task = event.value(QStringLiteral("task")).toObject();
         agentId = task.value(QStringLiteral("agent_id")).toString();
-        const QString status = task.value(QStringLiteral("status")).toString();
-        bad = status == QLatin1String("failed");
-        details = QStringLiteral("task %1 (%2) %3 on %4")
-                      .arg(taskId(task), task.value(QStringLiteral("type")).toString(),
-                           status, agentName(agentId));
+        formatSharedEventRow(type, task, agentName(agentId), category, label,
+                             details, bad);
     } else if (type == QLatin1String("listener_created")) {
         category = QStringLiteral("listeners");
         label = QStringLiteral("listener created");
@@ -5256,21 +5293,14 @@ void MainWindow::recordServerEvent(const QJsonObject &event)
                           .arg(endpoint)
                           .arg(port);
         }
-    } else if (type == QLatin1String("user_login")) {
-        category = QStringLiteral("auth");
-        label = QStringLiteral("user login");
+    } else if (type == QLatin1String("user_login") ||
+               type == QLatin1String("user_login_failed")) {
+        // Shared with the history feed (plan §4.1): the hub event
+        // carries username/ip at the top level where the audit row
+        // nests them under "payload" — one formatter renders both.
         agentId.clear();
-        details = QStringLiteral("%1 logged in from %2")
-                      .arg(event.value(QStringLiteral("username")).toString(),
-                           event.value(QStringLiteral("ip")).toString());
-    } else if (type == QLatin1String("user_login_failed")) {
-        category = QStringLiteral("auth");
-        label = QStringLiteral("login failed");
-        bad = true;
-        agentId.clear();
-        details = QStringLiteral("bad credentials for '%1' from %2")
-                      .arg(event.value(QStringLiteral("username")).toString(),
-                           event.value(QStringLiteral("ip")).toString());
+        formatSharedEventRow(type, event, QString(), category, label, details,
+                             bad);
     } else {
         // Unknown hub event: keep it visible as compact JSON rather than
         // dropping it on the floor.
@@ -5327,11 +5357,12 @@ void MainWindow::setEventRow(int row, const EventEntry &entry)
         entry.agentId.isEmpty() ? QStringLiteral("-") : entry.agentId);
     auto *detailsItem = new QTableWidgetItem(entry.details);
     if (entry.bad) {
-        const QColor red(0xe0, 0x55, 0x55); // theme's error accent
-        timeItem->setForeground(red);
-        eventItem->setForeground(red);
-        agentItem->setForeground(red);
-        detailsItem->setForeground(red);
+        // The shared palette's error accent (palette.h) — the same red
+        // the theme QSS paints errors with, not a copied literal.
+        timeItem->setForeground(palette::kRed);
+        eventItem->setForeground(palette::kRed);
+        agentItem->setForeground(palette::kRed);
+        detailsItem->setForeground(palette::kRed);
     }
     m_eventLogTable->setItem(row, 0, timeItem);
     m_eventLogTable->setItem(row, 1, eventItem);
@@ -5389,29 +5420,21 @@ void MainWindow::onEventsReceived(const QJsonArray &events)
         QString details;
         bool bad = false;
 
-        if (kind == QLatin1String("user_login")) {
-            category = QStringLiteral("auth");
-            label = QStringLiteral("user login");
+        if (kind == QLatin1String("user_login") ||
+            kind == QLatin1String("user_login_failed")) {
+            // One formatter for the kinds both feeds carry (plan §4.1):
+            // the audit payload nests the same username/ip fields the
+            // hub event puts at the top level.
             agentId.clear();
-            details = QStringLiteral("%1 logged in from %2")
-                          .arg(payload.value(QStringLiteral("username")).toString(),
-                               payload.value(QStringLiteral("ip")).toString());
-        } else if (kind == QLatin1String("user_login_failed")) {
-            category = QStringLiteral("auth");
-            label = QStringLiteral("login failed");
-            bad = true;
-            agentId.clear();
-            details = QStringLiteral("bad credentials for '%1' from %2")
-                          .arg(payload.value(QStringLiteral("username")).toString(),
-                               payload.value(QStringLiteral("ip")).toString());
+            formatSharedEventRow(kind, payload, QString(), category, label,
+                                 details, bad);
         } else if (kind == QLatin1String("task_complete")) {
-            category = QStringLiteral("tasks");
-            label = QStringLiteral("task complete");
-            details = QStringLiteral("task %1 %2")
-                          .arg(QString::number(payload.value(QStringLiteral("task_id"))
-                                                   .toDouble(),
-                                               'f', 0),
-                               payload.value(QStringLiteral("status")).toString());
+            // Same formatter as the live feed, short form: the audit row
+            // persists just task_id + status, so the type/agent clauses
+            // the hub event adds are absent (the agent still shows in
+            // the Agent column from the row's agent_id).
+            formatSharedEventRow(kind, payload, QString(), category, label,
+                                 details, bad);
         } else if (kind == QLatin1String("orphan_result")) {
             category = QStringLiteral("tasks");
             label = QStringLiteral("orphan result");
@@ -5430,13 +5453,19 @@ void MainWindow::onEventsReceived(const QJsonArray &events)
 
 // ------------------------------------------------------------------- console
 
+// The named API-error notification (plan §3.1): every apiError lands
+// here — the console line and the bad event-log row are the persistent
+// record, the transient status repeats the server's text at the linger
+// tier (kStatusErrorMs). Operation context stays out of the message
+// itself: the apiError signal carries only the failure text, and
+// prefixing it at the call sites would need request/response plumbing.
 void MainWindow::onApiError(const QString &message)
 {
     appendConsole(QStringLiteral("API error: %1").arg(message));
     appendEventLog(QDateTime::currentDateTime().toString(QStringLiteral("HH:mm:ss")),
                    QStringLiteral("system"), QStringLiteral("API error"), QString(),
                    message, /*bad=*/true);
-    showStatusMessage(message, 6000);
+    showStatusMessage(message, kStatusErrorMs);
 }
 
 void MainWindow::appendConsole(const QString &line, int level)
@@ -5577,6 +5606,49 @@ void MainWindow::renderConsole()
     }
 }
 
+// Agent-deletion cleanup shared by both notification paths (plan §4.1):
+// the REST success callback and the ws agent_deleted handler. The
+// originating client gets both notifications (the hub fans out to every
+// socket, including the one whose REST call triggered the broadcast),
+// so this runs twice by design — every step is idempotent and the
+// second pass is a no-op. What each path SAYS stays with the caller:
+// the REST confirmation is operator-facing (Info), the ws echo is
+// redundant telemetry (Debug) — that level split is the existing
+// dedupe for the console note, and the Event log row is written by the
+// ws path alone (recordServerEvent), never here.
+void MainWindow::cleanupAgentDeletion(const QString &agentId)
+{
+    const bool wasSelected = agentId == m_selectedAgentId;
+    forgetAgent(agentId);
+    if (wasSelected) {
+        m_selectedAgentId.clear();
+        m_graphView->setSelectedAgent(QString());
+        populateTasksTable({});
+        m_commandBar->setVisible(false);
+        m_selectedAgentName.clear();
+        m_selectedAgentJson = QJsonObject{};
+        m_commandCwd.clear();
+        renderConsole();
+    }
+    scheduleAgentRefresh();
+}
+
+// Listener-deletion cleanup shared by both notification paths (plan
+// §4.1): the REST success callback and the ws listener_deleted handler.
+// Drops the stale selection and refreshes the two lists whose records
+// changed — the listeners feed loses the row, and the agents refresh
+// covers the attribution the server nulled (ON DELETE SET NULL). Same
+// level split and idempotence as cleanupAgentDeletion; the Event log
+// row again comes from the ws path alone.
+void MainWindow::cleanupListenerDeletion(const QString &listenerId)
+{
+    if (listenerId == m_selectedListenerId) {
+        m_selectedListenerId.clear();
+    }
+    scheduleListenerRefresh();
+    scheduleAgentRefresh(); // attribution nulled by ON DELETE SET NULL
+}
+
 // Drops every cached per-agent scrap for an implant that is gone: its
 // console buffer, working directory, pending dispatch matches, and the
 // Files/Processes/Screenshots/Downloads tabs' per-agent state.
@@ -5604,4 +5676,21 @@ void MainWindow::forgetAgent(const QString &agentId)
     m_processTree->dropAgent(agentId);
     m_screenshotsViewer->dropAgent(agentId);
     m_downloadsViewer->dropAgent(agentId);
+}
+
+// Headless demo driver hook (plan §4.2): route through the single
+// selection path (selectAgentRow — a no-op when the id matches no row)
+// and then check that the current row actually carries the id, so the
+// driver can tell "selected" from "not found" without duplicating the
+// table's id scan.
+bool MainWindow::selectAgentById(const QString &agentId)
+{
+    if (agentId.isEmpty()) {
+        return false;
+    }
+    selectAgentRow(agentId);
+    const int row = m_agentsTable->currentRow();
+    const QTableWidgetItem *item =
+        row >= 0 ? m_agentsTable->item(row, 0) : nullptr;
+    return item && item->data(Qt::UserRole).toString() == agentId;
 }

@@ -151,7 +151,9 @@ $(GEN):
 	mkdir -p $@
 
 clean:
-	rm -rf $(BUILD) $(PIC_BUILD)
+	# build-x86 is the x86 variant's alternate BUILD directory; wipe it
+	# even when BUILD points at its default (or somewhere else).
+	rm -rf $(BUILD) $(PIC_BUILD) build-x86
 
 # Header dependencies (crude but effective; regenerate with: make deps).
 # The generated $(GEN)/pic_hash.h and src/api_names.def are prerequisites of

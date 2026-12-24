@@ -1,35 +1,85 @@
+#include "palette.h"
 #include "theme.h"
 
 /*
  * Halite operator client — "neon grid" theme.
  *
- * Dark blue-black base with hot pink and cyan accents. Readability rules
- * applied here:
- *   - body/label text is #e6e8f5 on #0d0d1a/#12121f panels (~15:1 contrast)
- *   - neon colors are accents (borders, underlines, selection), never
- *     long-form text; the one exception is the console, which uses a pale
- *     cyan (~14:1) for a terminal feel
- *   - row selection is cyan with dark navy text (~13:1) so dense tables
- *     stay legible when highlighted
+ * The stylesheet is generated from the shared palette (palette.h): every
+ * colour in the QSS is an @role@ token resolved to one palette constant —
+ * the same constants GraphView custom-paints with, so one definition
+ * drives both surfaces. Dark blue-black base with hot pink and cyan
+ * accents. Readability rules applied here:
+ *   - body/label text is kText on the kBackground/kPanel surfaces
+ *     (~15:1 contrast)
+ *   - neon colours are accents (borders, underlines, selection), never
+ *     long-form text; the one exception is the console, which uses the
+ *     pale-cyan kConsoleText (~14:1) for a terminal feel
+ *   - row selection is kCyan with the dark-navy kSelectionText (~13:1)
+ *     so dense tables stay legible when highlighted
  */
+namespace {
+
+// The QSS template spells every colour as an @role@ token; this table
+// resolves the tokens to the shared palette. The order mirrors the
+// palette's grouping. A token missing from the table would render as a
+// literal "@role@" in the UI — the Q_ASSERT in cyberThemeQss catches
+// that. Table-only roles (kGraphGrid, kGold, the edge colours) are
+// graph-painted and have no token here.
+struct RoleToken {
+    const char *token;
+    const QColor *color;
+};
+
+constexpr RoleToken kRoleTokens[] = {
+    {"@background@", &palette::kBackground},
+    {"@panel@", &palette::kPanel},
+    {"@field@", &palette::kField},
+    {"@console@", &palette::kConsole},
+    {"@control@", &palette::kControl},
+    {"@controlHover@", &palette::kControlHover},
+    {"@altRow@", &palette::kAltRow},
+    {"@itemHover@", &palette::kItemHover},
+    {"@separator@", &palette::kSeparator},
+    {"@border@", &palette::kBorder},
+    {"@controlBorder@", &palette::kControlBorder},
+    {"@text@", &palette::kText},
+    {"@white@", &palette::kWhite},
+    {"@dimText@", &palette::kDimText},
+    {"@disabledText@", &palette::kDisabledText},
+    {"@disabledButtonText@", &palette::kDisabledButtonText},
+    {"@disabledBorder@", &palette::kDisabledBorder},
+    {"@consoleText@", &palette::kConsoleText},
+    {"@selectionText@", &palette::kSelectionText},
+    {"@titleBarGlyph@", &palette::kTitleBarGlyph},
+    {"@cyan@", &palette::kCyan},
+    {"@lightCyan@", &palette::kLightCyan},
+    {"@green@", &palette::kGreen},
+    {"@pink@", &palette::kPink},
+    {"@pinkSoft@", &palette::kPinkSoft},
+    {"@pinkDeep@", &palette::kPinkDeep},
+    {"@red@", &palette::kRed},
+};
+
+} // namespace
+
 QString cyberThemeQss()
 {
-    return QString::fromUtf8(R"QSS(
+    QString qss = QString::fromUtf8(R"QSS(
 /* ---------- base ---------- */
 QWidget {
-    background-color: #0d0d1a;
-    color: #e6e8f5;
-    selection-background-color: #00e5ff;
-    selection-color: #08121f;
+    background-color: @background@;
+    color: @text@;
+    selection-background-color: @cyan@;
+    selection-color: @selectionText@;
 }
 
 QMainWindow {
-    background-color: #0d0d1a;
+    background-color: @background@;
 }
 
 /* Dialogs are raised panels, same as QMessageBox below. */
 QDialog {
-    background-color: #12121f;
+    background-color: @panel@;
 }
 
 /* ---------- structural panels ----------
@@ -38,13 +88,13 @@ QDialog {
  * so the layout reads as one theme instead of flat colour patches. (The
  * tab pages are framed by the QTabWidget::pane border.) */
 QWidget#consolePane, QWidget#commandBar {
-    background-color: #12121f;
-    border: 1px solid #2c2c50;
+    background-color: @panel@;
+    border: 1px solid @border@;
     border-radius: 4px;
 }
 
 QWidget:disabled {
-    color: #666b8d;
+    color: @disabledText@;
 }
 
 /* ---------- labels ---------- */
@@ -59,23 +109,23 @@ QLabel {
  * the dynamic "connected" property (mainwindow.cpp re-polishes the label
  * on every change). Grey = never connected yet. */
 QLabel#connStatus {
-    color: #666b8d;
+    color: @disabledText@;
     background: transparent;
     padding: 0;
 }
 
 QLabel#connStatus[connected="true"] {
-    color: #00e676;
+    color: @green@;
 }
 
 QLabel#connStatus[connected="false"] {
-    color: #e05555;
+    color: @red@;
 }
 
 /* Status-bar collection counts, kept on one line so the separators stay
  * aligned as each cached collection refreshes. */
 QLabel#statusCounts {
-    color: #e6e8f5;
+    color: @text@;
     background: transparent;
     padding: 0;
 }
@@ -86,47 +136,47 @@ QLabel#statusCounts {
  * one step off the connection label's green so the two read as siblings
  * without shouting. */
 QLabel#hostingServer {
-    color: #00e5ff;
+    color: @cyan@;
     background: transparent;
     padding: 0;
 }
 
 /* Login failure text — the one red in the palette. */
 QLabel#loginError {
-    color: #e05555;
+    color: @red@;
     background: transparent;
 }
 
 /* ---------- text inputs ---------- */
 QLineEdit, QPlainTextEdit {
-    background-color: #101021;
-    border: 1px solid #2c2c50;
+    background-color: @field@;
+    border: 1px solid @border@;
     border-radius: 4px;
     padding: 4px 6px;
-    color: #e6e8f5;
+    color: @text@;
 }
 
 QLineEdit:focus, QPlainTextEdit:focus {
-    border-color: #00e5ff;
+    border-color: @cyan@;
 }
 
 QLineEdit:disabled, QPlainTextEdit:disabled {
-    background-color: #0d0d1a;
-    color: #666b8d;
+    background-color: @background@;
+    color: @disabledText@;
 }
 
 /* The console lives inside the consolePane panel, which provides the
  * border; the darker background alone sets it apart as a terminal. */
 QPlainTextEdit#console {
-    background-color: #0a0a16;
+    background-color: @console@;
     border: none;
     font-family: "DejaVu Sans Mono", "Courier New", monospace;
-    color: #9feaf9;
+    color: @consoleText@;
 }
 
 /* ---------- command bar (beacon-style prompt + input) ---------- */
 QLabel#commandPrompt {
-    color: #ff71ce;
+    color: @pinkSoft@;
     font-family: "DejaVu Sans Mono", "Courier New", monospace;
     font-weight: bold;
     background: transparent;
@@ -134,52 +184,52 @@ QLabel#commandPrompt {
 
 QLineEdit#commandEdit {
     font-family: "DejaVu Sans Mono", "Courier New", monospace;
-    background-color: #0a0a16;
-    color: #9feaf9;
+    background-color: @console@;
+    color: @consoleText@;
 }
 
 /* ---------- buttons ---------- */
 QPushButton {
-    background-color: #16162b;
-    border: 1px solid #3a3a63;
+    background-color: @control@;
+    border: 1px solid @controlBorder@;
     border-radius: 4px;
     padding: 5px 14px;
-    color: #e6e8f5;
+    color: @text@;
 }
 
 QPushButton:hover {
-    background-color: #1c1c36;
-    border-color: #00e5ff;
-    color: #ffffff;
+    background-color: @controlHover@;
+    border-color: @cyan@;
+    color: @white@;
 }
 
 QPushButton:pressed {
-    background-color: #e0245e;
-    border-color: #ff2e88;
-    color: #ffffff;
+    background-color: @pinkDeep@;
+    border-color: @pink@;
+    color: @white@;
 }
 
 QPushButton:checked {
-    border-color: #ff2e88;
-    color: #ff71ce;
+    border-color: @pink@;
+    color: @pinkSoft@;
 }
 
 QPushButton:disabled {
-    background-color: #101021;
-    border-color: #26264a;
-    color: #565b7a;
+    background-color: @field@;
+    border-color: @disabledBorder@;
+    color: @disabledButtonText@;
 }
 
 /* ---------- tabs ---------- */
 QTabWidget::pane {
-    border: 1px solid #2c2c50;
+    border: 1px solid @border@;
     border-radius: 4px;
 }
 
 QTabBar::tab {
-    background-color: #12121f;
-    color: #8b90b3;
-    border: 1px solid #2c2c50;
+    background-color: @panel@;
+    color: @dimText@;
+    border: 1px solid @border@;
     border-bottom: none;
     border-top-left-radius: 4px;
     border-top-right-radius: 4px;
@@ -188,13 +238,13 @@ QTabBar::tab {
 }
 
 QTabBar::tab:selected {
-    background-color: #16162b;
-    color: #ffffff;
-    border-bottom: 2px solid #ff2e88;
+    background-color: @control@;
+    color: @white@;
+    border-bottom: 2px solid @pink@;
 }
 
 QTabBar::tab:hover:!selected {
-    color: #7df9ff;
+    color: @lightCyan@;
 }
 
 /* The × on a closable tab — a themed QToolButton (the stock close button
@@ -205,27 +255,27 @@ QToolButton#tabCloseButton {
     background: transparent;
     border: none;
     border-radius: 3px;
-    color: #8b90b3;
+    color: @dimText@;
     font-size: 13px;
     font-weight: bold;
     padding: 0;
 }
 
 QToolButton#tabCloseButton:hover {
-    background-color: #2c2c50;
-    color: #ff71ce;
+    background-color: @border@;
+    color: @pinkSoft@;
 }
 
 QToolButton#tabCloseButton:pressed {
-    background-color: #e0245e;
-    color: #ffffff;
+    background-color: @pinkDeep@;
+    color: @white@;
 }
 
 /* ---------- menu bar ---------- */
 QMenuBar {
-    background-color: #12121f;
-    border-bottom: 1px solid #23233f;
-    color: #e6e8f5;
+    background-color: @panel@;
+    border-bottom: 1px solid @separator@;
+    color: @text@;
 }
 
 QMenuBar::item {
@@ -234,19 +284,19 @@ QMenuBar::item {
 }
 
 QMenuBar::item:selected {
-    background-color: #2c2c50;
-    color: #7df9ff;
+    background-color: @border@;
+    color: @lightCyan@;
 }
 
 QMenuBar::item:pressed {
-    background-color: #23233f;
-    color: #ff71ce;
+    background-color: @separator@;
+    color: @pinkSoft@;
 }
 
 QMenu {
-    background-color: #12121f;
-    border: 1px solid #2c2c50;
-    color: #e6e8f5;
+    background-color: @panel@;
+    border: 1px solid @border@;
+    color: @text@;
 }
 
 QMenu::item {
@@ -254,78 +304,60 @@ QMenu::item {
 }
 
 QMenu::item:selected {
-    background-color: #00e5ff;
-    color: #08121f;
+    background-color: @cyan@;
+    color: @selectionText@;
 }
 
 QMenu::item:disabled {
-    color: #666b8d;
+    color: @disabledText@;
 }
 
 QMenu::separator {
     height: 1px;
-    background: #23233f;
+    background: @separator@;
     margin: 4px 8px;
 }
 
-/* ---------- tables ---------- */
-QTableView, QTableWidget {
-    background-color: #101021;
-    alternate-background-color: #14142a;
-    gridline-color: #23233f;
-    border: 1px solid #2c2c50;
+/* ---------- tables & trees ----------
+ * Tree views (file browser, process tree) share the table rules: one
+ * selector list, identical declarations, one place to retune. */
+QTableView, QTableWidget, QTreeView {
+    background-color: @field@;
+    alternate-background-color: @altRow@;
+    gridline-color: @separator@;
+    border: 1px solid @border@;
     border-radius: 4px;
-    color: #e6e8f5;
+    color: @text@;
     outline: none;
 }
 
-QTableView::item:hover, QTableWidget::item:hover {
-    background-color: #1b1b33;
+QTableView::item:hover, QTableWidget::item:hover, QTreeView::item:hover {
+    background-color: @itemHover@;
 }
 
-QTableView::item:selected, QTableWidget::item:selected {
-    background-color: #00e5ff;
-    color: #08121f;
+QTableView::item:selected, QTableWidget::item:selected, QTreeView::item:selected {
+    background-color: @cyan@;
+    color: @selectionText@;
 }
 
 QHeaderView {
-    background-color: #16162b;
+    background-color: @control@;
     border: none;
 }
 
 QHeaderView::section {
-    background-color: #16162b;
-    color: #7df9ff;
+    background-color: @control@;
+    color: @lightCyan@;
     padding: 5px 8px;
     border: none;
-    border-right: 1px solid #23233f;
-    border-bottom: 1px solid #2c2c50;
+    border-right: 1px solid @separator@;
+    border-bottom: 1px solid @border@;
     font-weight: bold;
 }
 
 QTableCornerButton::section {
-    background-color: #16162b;
+    background-color: @control@;
     border: none;
-}
-
-/* Tree views (file browser, process tree) match the tables. */
-QTreeView {
-    background-color: #101021;
-    alternate-background-color: #14142a;
-    gridline-color: #23233f;
-    border: 1px solid #2c2c50;
-    border-radius: 4px;
-    color: #e6e8f5;
-    outline: none;
-}
-
-QTreeView::item:hover {
-    background-color: #1b1b33;
-}
-
-QTreeView::item:selected {
-    background-color: #00e5ff;
-    color: #08121f;
 }
 
 /* Bottom pane: the consolePane panel rule already frames it, so the tab
@@ -336,31 +368,31 @@ QTabWidget#bottomTabs::pane {
 }
 
 /* ---------- session graph ---------- */
-/* The GraphView paints its own dark canvas + faint grid (see graphview.cpp);
-   the QSS frames the widget like the other panels and dims the hint strip
-   beside its buttons. */
+/* The GraphView paints its own dark canvas + faint grid (see
+ * graphview.cpp / palette.h); the QSS frames the widget like the other
+ * panels and dims the hint strip beside its buttons. */
 QGraphicsView#graphView {
-    background-color: #0a0a16;
-    border: 1px solid #2c2c50;
+    background-color: @console@;
+    border: 1px solid @border@;
     border-radius: 4px;
 }
 
 QLabel#graphHint {
-    color: #8b90b3;
+    color: @dimText@;
     background: transparent;
 }
 
 /* ---------- combos & spinboxes ---------- */
 QComboBox {
-    background-color: #16162b;
-    border: 1px solid #2c2c50;
+    background-color: @control@;
+    border: 1px solid @border@;
     border-radius: 4px;
     padding: 4px 8px;
-    color: #e6e8f5;
+    color: @text@;
 }
 
 QComboBox:focus, QComboBox:on {
-    border-color: #00e5ff;
+    border-color: @cyan@;
 }
 
 QComboBox::drop-down {
@@ -374,41 +406,41 @@ QComboBox::down-arrow {
     height: 0;
     border-left: 4px solid transparent;
     border-right: 4px solid transparent;
-    border-top: 5px solid #7df9ff;
+    border-top: 5px solid @lightCyan@;
     margin-right: 8px;
 }
 
 QComboBox QAbstractItemView {
-    background-color: #12121f;
-    border: 1px solid #2c2c50;
-    color: #e6e8f5;
-    selection-background-color: #00e5ff;
-    selection-color: #08121f;
+    background-color: @panel@;
+    border: 1px solid @border@;
+    color: @text@;
+    selection-background-color: @cyan@;
+    selection-color: @selectionText@;
     outline: none;
 }
 
 QSpinBox, QDoubleSpinBox {
-    background-color: #16162b;
-    border: 1px solid #2c2c50;
+    background-color: @control@;
+    border: 1px solid @border@;
     border-radius: 4px;
     padding: 3px 4px;
-    color: #e6e8f5;
+    color: @text@;
 }
 
 QSpinBox:focus, QDoubleSpinBox:focus {
-    border-color: #00e5ff;
+    border-color: @cyan@;
 }
 
 QSpinBox::up-button, QSpinBox::down-button,
 QDoubleSpinBox::up-button, QDoubleSpinBox::down-button {
-    background-color: #1c1c36;
-    border: 1px solid #2c2c50;
+    background-color: @controlHover@;
+    border: 1px solid @border@;
     width: 16px;
 }
 
 QSpinBox::up-button:hover, QSpinBox::down-button:hover,
 QDoubleSpinBox::up-button:hover, QDoubleSpinBox::down-button:hover {
-    border-color: #ff2e88;
+    border-color: @pink@;
 }
 
 QSpinBox::up-arrow, QDoubleSpinBox::up-arrow {
@@ -417,7 +449,7 @@ QSpinBox::up-arrow, QDoubleSpinBox::up-arrow {
     height: 0;
     border-left: 4px solid transparent;
     border-right: 4px solid transparent;
-    border-bottom: 5px solid #7df9ff;
+    border-bottom: 5px solid @lightCyan@;
 }
 
 QSpinBox::down-arrow, QDoubleSpinBox::down-arrow {
@@ -426,7 +458,7 @@ QSpinBox::down-arrow, QDoubleSpinBox::down-arrow {
     height: 0;
     border-left: 4px solid transparent;
     border-right: 4px solid transparent;
-    border-top: 5px solid #7df9ff;
+    border-top: 5px solid @lightCyan@;
 }
 
 /* ---------- checkboxes ---------- */
@@ -438,137 +470,136 @@ QCheckBox {
 QCheckBox::indicator {
     width: 14px;
     height: 14px;
-    border: 1px solid #3a3a63;
+    border: 1px solid @controlBorder@;
     border-radius: 3px;
-    background-color: #101021;
+    background-color: @field@;
 }
 
 QCheckBox::indicator:hover {
-    border-color: #00e5ff;
+    border-color: @cyan@;
 }
 
 QCheckBox::indicator:checked {
-    background-color: #ff2e88;
-    border-color: #ff2e88;
+    background-color: @pink@;
+    border-color: @pink@;
 }
 
-/* ---------- scrollbars ---------- */
+/* ---------- scrollbars ----------
+ * Vertical and horizontal share every identical declaration; the merged
+ * hover/no-page rules sit after the per-orientation base rules so the
+ * shared background wins under either cascade ordering. Only the
+ * thickness/min-size keys differ per orientation, so those stay
+ * separate. */
 QScrollBar:vertical {
-    background: #0d0d1a;
+    background: @background@;
     width: 10px;
     margin: 0;
     border: none;
 }
 
 QScrollBar::handle:vertical {
-    background: #2c2c50;
+    background: @border@;
     border-radius: 5px;
     min-height: 24px;
-}
-
-QScrollBar::handle:vertical:hover {
-    background: #ff2e88;
 }
 
 QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {
     height: 0;
 }
 
-QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical {
-    background: none;
-}
-
 QScrollBar:horizontal {
-    background: #0d0d1a;
+    background: @background@;
     height: 10px;
     margin: 0;
     border: none;
 }
 
 QScrollBar::handle:horizontal {
-    background: #2c2c50;
+    background: @border@;
     border-radius: 5px;
     min-width: 24px;
-}
-
-QScrollBar::handle:horizontal:hover {
-    background: #ff2e88;
 }
 
 QScrollBar::add-line:horizontal, QScrollBar::sub-line:horizontal {
     width: 0;
 }
 
+QScrollBar::handle:vertical:hover,
+QScrollBar::handle:horizontal:hover {
+    background: @pink@;
+}
+
+QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical,
 QScrollBar::add-page:horizontal, QScrollBar::sub-page:horizontal {
     background: none;
 }
 
 /* ---------- status bar, tooltips, dialogs ---------- */
 QSplitter::handle {
-    background-color: #23233f;
+    background-color: @separator@;
 }
 
 QSplitter::handle:hover {
-    background-color: #ff2e88;
+    background-color: @pink@;
 }
 
 QStatusBar {
-    background-color: #0d0d1a;
-    border-top: 1px solid #23233f;
-    color: #8b90b3;
+    background-color: @background@;
+    border-top: 1px solid @separator@;
+    color: @dimText@;
 }
 
 QStatusBar QLabel {
-    color: #8b90b3;
+    color: @dimText@;
     background: transparent;
 }
 
 QToolTip {
-    background-color: #16162b;
-    color: #e6e8f5;
-    border: 1px solid #00e5ff;
+    background-color: @control@;
+    color: @text@;
+    border: 1px solid @cyan@;
     padding: 4px 6px;
 }
 
 QMessageBox {
-    background-color: #12121f;
+    background-color: @panel@;
 }
 
 QMessageBox QLabel {
-    color: #e6e8f5;
+    color: @text@;
 }
 
 /* ---------- window frames ---------- */
 QWidget[themedWindow="true"] {
-    border: 1px solid #3a3a63;
+    border: 1px solid @controlBorder@;
 }
 
 QFrame#titleBar {
-    background-color: #16162b;
+    background-color: @control@;
     border: none;
-    border-bottom: 2px solid #ff2e88;
+    border-bottom: 2px solid @pink@;
 }
 
 QFrame#titleBar QToolButton {
     background: transparent;
-    color: #c9cdf0;
+    color: @titleBarGlyph@;
     font-size: 18px;
     border: none;
     border-radius: 3px;
 }
 
 QFrame#titleBar QToolButton:hover {
-    background-color: #2c2c50;
-    color: #7df9ff;
+    background-color: @border@;
+    color: @lightCyan@;
 }
 
 QFrame#titleBar QToolButton#windowClose:hover, QFrame#titleBar QToolButton:pressed {
-    background-color: #e0245e;
-    color: #ffffff;
+    background-color: @pinkDeep@;
+    color: @white@;
 }
 
 QLabel#windowTitle {
-    color: #7df9ff;
+    color: @lightCyan@;
     font-weight: bold;
     background: transparent;
 }
@@ -577,4 +608,11 @@ QPushButton#detachDockButton {
     padding: 2px 10px;
 }
 )QSS");
+    for (const RoleToken &role : kRoleTokens) {
+        qss.replace(QLatin1String(role.token), role.color->name());
+    }
+    // A token left unresolved would render as a literal "@role@" —
+    // fail loudly in debug builds instead.
+    Q_ASSERT(!qss.contains(QLatin1Char('@')));
+    return qss;
 }

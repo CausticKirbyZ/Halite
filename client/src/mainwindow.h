@@ -1,6 +1,7 @@
 #pragma once
 
 #include "apiclient.h"
+#include "uicommon.h"
 #include "wsclient.h"
 
 #include <functional>
@@ -68,14 +69,24 @@ public:
     // Processes-tab right-click → "Kill": terminate the row's process.
     void quickActionKillProcess(qint64 pid);
 
+    // Headless demo driver hook (plan §4.2): select an agent's row in
+    // the agents table by id, through the same selection path every
+    // surface funnels through (selectAgentRow — the table's current row
+    // IS the app's selection). Returns false when no row carries the id,
+    // so the driver can report a missing implant instead of silently
+    // doing nothing.
+    bool selectAgentById(const QString &agentId);
+
 private slots:
     void connectToServer();
     // Routes a transient status message through the LEFT-ANCHORED message
     // label (a normal status-bar widget) instead of QStatusBar::showMessage,
     // whose temporary message hides every non-permanent widget on the left
     // while it is up. Same signature/semantics: timeout ms, empty = until
-    // the next message.
-    void showStatusMessage(const QString &message, int timeoutMs = 3000);
+    // the next message. Pass the uicommon.h timeout tiers (kStatusGuardMs /
+    // kStatusNoticeMs / kStatusErrorMs) instead of raw millisecond
+    // literals, so a message's linger time follows its policy.
+    void showStatusMessage(const QString &message, int timeoutMs = kStatusGuardMs);
     void refreshAgents();
     void onAgentsReceived(const QJsonArray &agents);
     void onAgentRowChanged(int row, int column);
@@ -117,6 +128,10 @@ private slots:
     void configureHosting();
     void copyHostingUrl();
     void onHostingUpdated(const QJsonObject &hosting);
+    // BOFs / Dotnet tabs: refresh + received stay per resource (each
+    // caches its own list for command resolution and updates the status
+    // counts); the action slots delegate to the shared artifact-library
+    // methods — plan §3.4 — via bofLibrary()/dotnetLibrary().
     void refreshBofs();
     void onBofsReceived(const QJsonArray &bofs);
     void uploadBof();
@@ -186,8 +201,6 @@ private:
     void populateTasksTable(const QJsonArray &tasks);
     void populateListenersTable(const QJsonArray &listeners);
     void populatePayloadsTable(const QJsonArray &payloads);
-    void populateBofsTable(const QJsonArray &bofs);
-    void populateDotnetsTable(const QJsonArray &dotnets);
     void showTaskResult(const QJsonObject &task, const QJsonValue &result,
                         bool fromConsole);
     // Event log tab: server-side events (beacon check-ins/connections,
@@ -243,9 +256,56 @@ private:
     void applyHostingUpdate(const QJsonObject &hosting, bool announce);
     void updateStatusCounts();
     void updateStatusMessageLayout();
+    // Binds the transient status label for the shared policy guards
+    // (uicommon.h's requireConnection/requireSelection): the helpers take
+    // the message + timeout as a callable so the standard wording and
+    // tier live with the policy instead of drifting per call site.
+    ShowStatusMessage statusMessageSink();
+    // Named notification helpers (plan §3.1): each owns one notification's
+    // channel composition — the persistent console line, the transient
+    // status at its policy tier — so an equivalent notification cannot
+    // drift onto an extra channel or a different timeout at a later call
+    // site. (onApiError above already plays this role for API errors:
+    // console + event log + status.)
+    void notifySavedFile(const QString &path, const QString &consoleLine);
+    void notifyHostingUrlCopied(const QString &url);
+    void notifyHostingBindError(const QString &endpoint, int port,
+                                const QString &bindError);
     void updateHostingStatusLabel();
-    QJsonObject selectedBof() const;
-    QJsonObject selectedDotnet() const;
+    // One stored-artifact library (BOFs or Dotnet). Plan §3.4: the two
+    // tabs run the SAME flow — populate, upload, run-selected, delete
+    // confirmation, selection debug line — over different resources, so
+    // the descriptor carries every per-resource difference (table,
+    // wording, file filter, API calls, run-command syntax) and the
+    // *Artifact methods below are the single implementation. Built by
+    // bofLibrary()/dotnetLibrary() in mainwindow.cpp.
+    struct ArtifactLibrary {
+        QTableWidget *table = nullptr; // the library's records table
+        QString displayName;  // "BOF" / ".NET" — confirmation titles/prose
+        QString selectedWhat; // "a BOF" / "a .NET file" — guard noun phrase
+        QString emptyFileMessage; // "object is empty" / "file is empty"
+        QString dialogTitle;  // upload file-dialog caption
+        QString fileFilter;   // upload file-dialog filter
+        QString commandWord;  // "bof" / "dotnet" — selection debug prefix
+        QString runHint;      // the debug line's run-with clause, %1 = id
+        QString recordNoun;   // "object" / "file" — delete-confirmation prose
+        std::function<void(const QString &, const QByteArray &)> upload;
+        std::function<void(qint64)> remove;
+        std::function<QString(const QJsonObject &)> runCommand;
+    };
+    ArtifactLibrary bofLibrary();
+    ArtifactLibrary dotnetLibrary();
+    // Shared artifact-library flow (plan §3.4). populate/selected are
+    // table-only helpers — both libraries show the same five columns over
+    // the same record shape — the rest drive the guards, dialogs and
+    // console lines through the descriptor.
+    static void populateArtifactTable(QTableWidget *table,
+                                      const QJsonArray &records);
+    static QJsonObject selectedArtifactRecord(QTableWidget *table);
+    void uploadArtifact(const ArtifactLibrary &lib);
+    void runSelectedArtifact(const ArtifactLibrary &lib);
+    void deleteArtifact(const ArtifactLibrary &lib);
+    void onArtifactRowChanged(const ArtifactLibrary &lib, int row);
     void scheduleAgentRefresh();
     // Recolours the status-bar connection label from the event hub's live
     // state (green connected / red disconnected — the QSS keys off a
@@ -256,6 +316,17 @@ private:
     void schedulePayloadRefresh();
     void scheduleBofRefresh();
     void scheduleDotnetRefresh();
+    // Deletion cleanup shared by both notification paths (plan §4.1):
+    // the REST success callback and the ws broadcast handler for the
+    // same resource type. The originating client receives BOTH
+    // notifications (the hub fans out to every socket, including the
+    // one whose REST call triggered the broadcast), so the cleanup
+    // runs twice by design — both passes are idempotent and leave no
+    // stale selection or cached state. The console/event-log
+    // notifications stay with the callers: their wording and level
+    // differ on purpose (see the definitions).
+    void cleanupAgentDeletion(const QString &agentId);
+    void cleanupListenerDeletion(const QString &listenerId);
     // Drops every cached per-agent scrap for an implant that is gone
     // (console buffer, working directory, pending dispatch matches, and
     // the Files/Processes/Screenshots/Downloads tabs' per-agent state).
@@ -265,7 +336,7 @@ private:
     // the connection string, payload-hosting state, plus the transient-message
     // label every showStatusMessage() call routes through (QStatusBar::showMessage
     // would hide the other labels while a message is up).
-    QLabel *m_countsLabel = nullptr; // "Listeners: N | Agents: N | Bofs: N | .Net: N | Payloads: N"
+    QLabel *m_countsLabel = nullptr; // "Listeners: N | Agents: N | BOFs: N | .NET: N | Payloads: N"
     QLabel *m_connLabel = nullptr;
     QLabel *m_hostingServerLabel = nullptr; // "| PldSrv: On", shown while hosting serves
     QLabel *m_statusMessage = nullptr;    // transient messages, left-anchored

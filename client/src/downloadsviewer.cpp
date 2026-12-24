@@ -1,5 +1,8 @@
 #include "downloadsviewer.h"
 
+#include "uicommon.h"
+#include "uifmt.h"
+
 #include <QHBoxLayout>
 #include <QHeaderView>
 #include <QJsonArray>
@@ -9,41 +12,6 @@
 #include <QTableWidget>
 #include <QTableWidgetItem>
 #include <QVBoxLayout>
-
-namespace {
-
-// RFC3339 ("2026-12-11T16:29:33Z") -> "2026-12-11 16:29" for the table.
-// Anything shorter or oddly shaped is shown as-is.
-QString shortTimestamp(const QString &rfc3339)
-{
-    if (rfc3339.size() < 16) {
-        return rfc3339;
-    }
-    QString out = rfc3339.left(16);
-    out.replace(QLatin1Char('T'), QLatin1Char(' '));
-    return out;
-}
-
-// Human-readable size ("12.3 KiB"); the exact byte count rides the row's
-// tooltip.
-QString humanSize(qint64 bytes)
-{
-    if (bytes < 1024) {
-        return QStringLiteral("%1 B").arg(bytes);
-    }
-    double value = double(bytes);
-    static const char *const units[] = {"KiB", "MiB", "GiB", "TiB"};
-    int unit = -1;
-    while (value >= 1024.0 && unit < 3) {
-        value /= 1024.0;
-        ++unit;
-    }
-    return QStringLiteral("%1 %2")
-        .arg(value, 0, 'f', 1)
-        .arg(QLatin1String(units[unit]));
-}
-
-} // namespace
 
 DownloadsViewer::DownloadsViewer(QWidget *parent) : QWidget(parent)
 {
@@ -57,12 +25,12 @@ DownloadsViewer::DownloadsViewer(QWidget *parent) : QWidget(parent)
     m_refreshButton->setToolTip(QStringLiteral(
         "Re-fetch every file the selected implant has downloaded"));
     m_refreshButton->setEnabled(false);
-    m_saveButton = new QPushButton(QStringLiteral("Save…"));
+    m_saveButton = new QPushButton(QStringLiteral("Save..."));
     m_saveButton->setObjectName(QStringLiteral("downloadsSaveButton"));
     m_saveButton->setToolTip(QStringLiteral(
         "Write the selected download to a local file"));
     m_saveButton->setEnabled(false);
-    m_agentLabel = new QLabel(QStringLiteral("no agent selected"));
+    m_agentLabel = new QLabel(noAgentSelectedText());
     m_agentLabel->setObjectName(QStringLiteral("downloadsAgentLabel"));
     toolbar->addWidget(m_refreshButton);
     toolbar->addWidget(m_saveButton);
@@ -103,20 +71,27 @@ DownloadsViewer::DownloadsViewer(QWidget *parent) : QWidget(parent)
 void DownloadsViewer::setAgent(const QString &agentId,
                                const QString &displayName)
 {
-    if (agentId != m_agentId) {
+    const bool switched = agentId != m_agentId;
+    if (switched) {
         m_agentId = agentId;
         // Swap in the cached list (empty when the implant has no
         // downloads yet); the freshness refetch replaces it when it lands.
         m_entries = m_caches.value(agentId);
+    }
+    // Assign the name BEFORE any rebuild: the empty-state hint names the
+    // implant, so rebuilding first would leak the previous agent's name
+    // into the new one's hint.
+    m_agentName = displayName;
+    m_agentLabel->setText(agentId.isEmpty()
+                              ? noAgentSelectedText()
+                              : agentDisplayText(agentId, displayName));
+    m_refreshButton->setEnabled(!agentId.isEmpty());
+    // Rebuild when the selected implant changed, and while the hint is
+    // showing because it names the implant — that also covers a display
+    // name arriving for the implant already on screen.
+    if (switched || m_entries.isEmpty()) {
         rebuild();
     }
-    m_agentName = displayName;
-    m_agentLabel->setText(
-        displayName.isEmpty()
-            ? (agentId.isEmpty() ? QStringLiteral("no agent selected")
-                                 : agentId)
-            : displayName);
-    m_refreshButton->setEnabled(!agentId.isEmpty());
 }
 
 void DownloadsViewer::dropAgent(const QString &agentId)
@@ -171,26 +146,21 @@ void DownloadsViewer::emitSaveFor(int row)
 
 void DownloadsViewer::rebuild()
 {
-    const int columns = m_table->columnCount();
     // setRowCount(0) first: it wipes the rows AND any leftover spans, so
     // a previous rebuild's empty-state hint cannot linger over new rows.
     m_table->setRowCount(0);
 
     if (m_entries.isEmpty()) {
         // Empty-state hint as a single spanning row (the table keeps its
-        // frame; the hint names the implant when one is selected).
-        const QString who = m_agentName.isEmpty() ? m_agentId : m_agentName;
-        auto *hint = new QTableWidgetItem(
-            m_agentId.isEmpty()
-                ? QStringLiteral("no agent selected")
-                : QStringLiteral("no downloads for %1 yet — run the download "
-                                 "task on it")
-                      .arg(who));
-        hint->setFlags(Qt::ItemIsEnabled); // not selectable, not editable
-        hint->setTextAlignment(Qt::AlignCenter);
-        m_table->setRowCount(1);
-        m_table->setItem(0, 0, hint);
-        m_table->setSpan(0, 0, 1, columns);
+        // frame; the shared hint names the implant when one is selected,
+        // keyed off the id alone — an implant without a display name
+        // still gets its id, never "no agent selected").
+        showTableEmptyState(
+            m_table,
+            agentEmptyStateText(m_agentId, m_agentName,
+                                QStringLiteral("downloads"),
+                                QStringLiteral("run the download task on "
+                                               "it")));
         return;
     }
 
@@ -200,9 +170,9 @@ void DownloadsViewer::rebuild()
 
         auto *fileItem = new QTableWidgetItem(entry.filename);
         fileItem->setData(Qt::UserRole, entry.id);
-        fileItem->setToolTip(QStringLiteral("task #%1 — %2 bytes\n%3")
+        fileItem->setToolTip(QStringLiteral("task #%1 — %2\n%3")
                                  .arg(entry.taskId)
-                                 .arg(entry.size)
+                                 .arg(exactBytesText(entry.size))
                                  .arg(entry.path));
         m_table->setItem(row, 0, fileItem);
 
@@ -211,7 +181,7 @@ void DownloadsViewer::rebuild()
         m_table->setItem(row, 1, pathItem);
 
         auto *sizeItem = new QTableWidgetItem(humanSize(entry.size));
-        sizeItem->setToolTip(QStringLiteral("%1 bytes").arg(entry.size));
+        sizeItem->setToolTip(exactBytesText(entry.size));
         m_table->setItem(row, 2, sizeItem);
 
         auto *shaItem = new QTableWidgetItem(entry.sha256);

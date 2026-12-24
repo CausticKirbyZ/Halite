@@ -35,6 +35,11 @@ private slots:
     void onGenerateClicked();
 
 private:
+    // Shows *message* in the inline field-validation label (created by
+    // makeDialogErrorLabel) — the presentation the policy in uicommon.h
+    // requires for field-level problems.
+    void showError(const QString &message);
+
     QComboBox *m_listenerCombo = nullptr;
     QLabel *m_endpointLabel = nullptr;
     QComboBox *m_archCombo = nullptr;
@@ -46,4 +51,5 @@ private:
     QLineEdit *m_nameEdit = nullptr;
     QLineEdit *m_killDateEdit = nullptr;
     QCheckBox *m_debugCheck = nullptr;
+    QLabel *m_errorLabel = nullptr;
 };
