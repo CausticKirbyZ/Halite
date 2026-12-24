@@ -65,6 +65,7 @@
 #include "pic_alloc.h"
 #include "pic_fmt.h"
 #include "pivot.h"
+#include "profile.h"
 #include "sleep.h"
 #include "tasks.h"
 #include "transport.h"
@@ -1243,7 +1244,10 @@ static int beacon_loop(void)
             return 0;
         }
 
-        sleep_with_jitter(g_local_sleep, g_local_jitter);
+        /* checkin_delay (malleable profile): extra seconds added to the
+         * base sleep before the next check-in, applied before jitter. */
+        sleep_with_jitter(g_local_sleep + HALITE_PROFILE_CHECKIN_DELAY,
+                          g_local_jitter);
     }
 }
 

@@ -150,8 +150,8 @@ cmake --build build -j
 
 10. **BOFs** tab — stored COFF object files (BOFs) for in-memory
     execution in an implant. **Upload...** picks a local `.obj`/`.o` and
-    stores it server-side (unique name, 1 MiB cap); **Run on implant...**
-    dispatches the selected object to the selected agent — or type
+    stores it server-side (unique name, 1 MiB cap); its SHA256 column shows the full digest. Right-click a row for **Info**, **Delete**, or **Run on implant...**
+    The run dialog asks for the target agent id; **Info** opens a tabbed COFF viewer (summary, symbols, imports, sections, relocations). You can also type
     `bof <name-or-id> [args...]` in the command bar, with the object's
     argv as trailing tokens. Args are string fields by default; a token
     may carry a `i:`/`s:`/`Z:`/`b:`/`z:` prefix to pack it as an
@@ -164,13 +164,13 @@ cmake --build build -j
     `implant/README.md` for the authoring/tooling quick start.
 
 11. **Dotnet** tab — stored .NET executables. **Upload...** picks a local
-    file (unique name, no size cap — the transport is the limit); the
-    mode combo beside **Run on implant...** picks the explicit execution
+    file (unique name + parsed .NET version, no size cap — the transport is the limit); the table's **.net version** column distinguishes several runtimes for the same tool; its SHA256 column shows the full digest. Right-click a row for **Info**, **Delete**, or **Run on implant...**. The
+    right-click menu's **Run on implant...** dialog picks the explicit execution
     mode (`inline` hosts .NET Framework 4.x assemblies in the implant
     process via mscoree; `subproc` spawns the executable as a normal
-    process — any launchable exe). The command bar equivalent is
-    `dotnet inline|subproc <name-or-id> [args...]` (Tab completes modes
-    and stored names; a bare `dotnet <name>` shows usage — the mode is
+    process — any launchable exe) and the target agent id. **Info** opens a tabbed PE viewer (summary, .NET metadata, imports, exports, sections, directories). The command bar equivalent is
+    `dotnet inline|subproc <name[@version]-or-id> [args...]` (Tab completes modes
+    and version-qualified stored names; a bare `dotnet <name>` shows usage — the mode is
     never guessed). Output renders in the agent's console. See
     `docs/protocol.md` ("Dotnet") and `implant/README.md` ("Dotnet") for
     the hosting mechanics.

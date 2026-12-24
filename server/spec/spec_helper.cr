@@ -15,6 +15,11 @@ module Halite
   TEST_TCP_PORT = 39_326
   # Dedicated port for the pivot relay spec (same raw-tcp socket shape).
   TEST_TCP_PORT2 = 39_327
+  # Dedicated ports for the malleable-profile spec (kept clear of the
+  # dns_spec listener records, which occupy 39330-39339). The profile
+  # specs bind real HTTP listener sockets here.
+  TEST_PROFILE_PORT  = 39_340
+  TEST_PROFILE_PORT2 = 39_341
   # Ports for the payload-hosting specs (the second HTTP surface): the
   # seeded/default one and the rebind target.
   TEST_HOSTING_PORT  = 39_328

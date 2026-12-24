@@ -4,9 +4,14 @@ require "./models"
 
 module Halite
   # Answers the implant check-in on a single HTTP listener's socket. The
-  # implant speaks a fixed wire contract (POST /api/v1/implant/checkin with
-  # an X-Agent-Key header), so no other route is needed here — everything
-  # else 404s. Operator traffic lives on the main (Kemal) port.
+  # listener's malleable profile (if any) decides the wire shape: verb/uri
+  # matching, slot extraction (headers/params/body), whole-frame crypt and
+  # response placement. With no profile (or a default one) the shape IS the
+  # fixed legacy contract (POST /api/v1/implant/checkin + X-Agent-Key + the
+  # whole frame in the body), so one code path serves both. The profile and
+  # enabled flag are re-read per request — the socket may be mid-close after
+  # a disable, and a deleted listener must stop serving. Operator traffic
+  # lives on the main (Kemal) port, which stays legacy-only.
   class ListenerHandler
     include HTTP::Handler
 
@@ -17,12 +22,51 @@ module Halite
       request = context.request
       response = context.response
 
+      listener = Halite.store.listener(@listener_id)
+      if listener.nil? || !listener.enabled
+        # Kill switch: reject with a status the implant treats as a retryable
+        # miss (the legacy path uses 403 for this; 503 keeps it distinct).
+        response.content_type = "application/json"
+        response.status_code = 503
+        response.print(%({"error":"listener disabled"}))
+        response.close
+        return
+      end
+
+      body_io = request.body
+      body = IO::Memory.new
+      IO.copy(body_io, body) if body_io
+      body_slice = body.to_slice
+
+      profile = listener.profile
+
+      # Profile-shaped check-in first. The codec is lenient: a request that
+      # does not line up with the profile's shape yields nil and falls through
+      # to the legacy fixed contract below (pre-profile payloads keep working).
+      if profile && profile.match_verb?(request.method) && profile.match_uri?(request.path)
+        headers = {} of String => String
+        # HTTP::Headers is multi-valued; fold each header to its single
+        # ","-joined form (matching HTTP::Headers#[]) under a lowercased key
+        # (the codec lowercases header-slot lookups itself).
+        request.headers.each do |name, values|
+          headers[name.downcase] = values.join(",")
+        end
+        query = {} of String => String
+        request.query_params.each { |name, value| query[name] = value }
+        if (frame = profile.extract_checkin_frame(body_slice, headers, query))
+          reply = Halite.process_checkin(nil, frame, @listener_id,
+            Halite.client_ip(context))
+          write_placed(response, profile, reply)
+          response.close
+          return
+        end
+      end
+
+      # Legacy fixed contract (also the fallback when the profile shape did not
+      # line up). The agent key rides the X-Agent-Key header here.
       if request.method == "POST" && request.path == "/api/v1/implant/checkin"
-        body_io = request.body
-        body = IO::Memory.new
-        IO.copy(body_io, body) if body_io
         reply = Halite.process_checkin(request.headers["X-Agent-Key"]?,
-          body.to_slice, @listener_id, Halite.client_ip(context))
+          body_slice, @listener_id, Halite.client_ip(context))
         response.content_type = "application/octet-stream"
         response.status_code = reply.status
         # Pin the length: without it Crystal's ResponseWriter falls back to
@@ -40,12 +84,34 @@ module Halite
       end
       response.close
     end
+
+    # Place the complete response frame as ONE unit per the profile's
+    # http.response config (body, or a named header with an empty body) and
+    # pin Content-Length (the chunked-encoding gotcha above applies to the
+    # shaped path too).
+    private def write_placed(response : HTTP::Server::Response,
+                             profile : Profile, reply : CheckinReply) : Nil
+      placed = profile.place_response(reply.body)
+      response.content_type = "application/octet-stream"
+      # http.status shapes the shaped-path status code (the legacy path
+      # keeps whatever process_checkin returned); data_jitter padding, if
+      # configured, already rides inside placed.body.
+      response.status_code = profile.http_shape.status || reply.status
+      if (hdr = placed.header)
+        response.headers[hdr[0]] = hdr[1]
+      end
+      response.content_length = placed.body.bytesize.to_i64
+      response.write placed.body
+    end
   end
 
   # Answers the check-in on a raw TCP listener's socket (kind "tcp"): one
   # connection per exchange, the whole Halite frame sent verbatim — no HTTP
   # framing. There are no headers, so the agent key rides in the frame
-  # (CI_KEY), exactly like the DNS path.
+  # (CI_KEY), exactly like the DNS path. When the listener's profile enables
+  # crypt, the whole frame is replaced on the wire by a length-prefixed
+  # nonce||ct blob (both directions); otherwise the bare frame is used. The
+  # enabled flag and profile are re-read per connection.
   class RawTcpHandler
     # Ceiling on a *declared* body length: generous headroom over the 4 MiB
     # upload/download payload caps, bounding allocation before any body
@@ -55,10 +121,40 @@ module Halite
     def initialize(@listener_id : String)
     end
 
-    # Serves one connection: read the frame, answer, let the caller close.
+    # Serves one connection: read the check-in, answer, let the caller close.
     # A half-written exchange raises IO::EOFError/IO::Error — the implant
     # retries the whole check-in, so dropping the connection is fine.
     def handle(socket : TCPSocket) : Nil
+      listener = Halite.store.listener(@listener_id)
+      # Disabled (or deleted): close after accept, no reply.
+      return if listener.nil? || !listener.enabled
+      profile = listener.profile
+      crypting = !!profile && profile.crypt_enabled?
+
+      frame =
+        if crypting
+          blob = read_crypt_unit(socket)
+          ProfileCrypt.decrypt(profile.not_nil!.crypt_mode, profile.not_nil!.crypt_key, blob) ||
+            raise IO::Error.new("crypt unit too short")
+        else
+          read_plain_frame(socket)
+        end
+
+      remote = socket.remote_address
+      ip = remote.is_a?(Socket::IPAddress) ? remote.address : nil
+      reply = Halite.process_checkin(nil, frame, @listener_id, ip)
+
+      if crypting
+        unit = ProfileCrypt.encrypt(profile.not_nil!.crypt_mode, profile.not_nil!.crypt_key, reply.body)
+        write_crypt_unit(socket, unit)
+      else
+        socket.write reply.body
+      end
+    end
+
+    # Bare-frame framing: a 9-byte header whose declared body length says how
+    # much follows (the legacy raw-TCP contract).
+    private def read_plain_frame(socket : TCPSocket) : Bytes
       header = Bytes.new(Wire::HEADER_LEN)
       socket.read_fully(header)
       decl = IO::ByteFormat::LittleEndian.decode(UInt32, header[5, 4])
@@ -70,10 +166,27 @@ module Halite
         socket.read_fully(body)
         frame.write body
       end
-      remote = socket.remote_address
-      ip = remote.is_a?(Socket::IPAddress) ? remote.address : nil
-      reply = Halite.process_checkin(nil, frame.to_slice, @listener_id, ip)
-      socket.write reply.body
+      frame.to_slice
+    end
+
+    # Crypt framing: a 4-byte little-endian length, then that many bytes of
+    # nonce||ct (the encrypted frame). The length prefix replaces the frame's
+    # own (now encrypted) declared-length field.
+    private def read_crypt_unit(socket : TCPSocket) : Bytes
+      len_io = Bytes.new(4)
+      socket.read_fully(len_io)
+      decl = IO::ByteFormat::LittleEndian.decode(UInt32, len_io)
+      raise IO::Error.new("crypt unit too large") if decl > MAX_BODY + ProfileCrypt::NONCE_BYTES
+      unit = Bytes.new(decl)
+      socket.read_fully(unit)
+      unit
+    end
+
+    private def write_crypt_unit(socket : TCPSocket, unit : Bytes) : Nil
+      len = Bytes.new(4)
+      IO::ByteFormat::LittleEndian.encode(unit.bytesize.to_u32, len)
+      socket.write len
+      socket.write unit
     end
   end
 

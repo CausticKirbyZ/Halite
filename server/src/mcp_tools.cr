@@ -394,6 +394,9 @@ module Halite
           string :notes, description: "operator notes"
           string :kind, enum: ["http", "tcp", "dns"], description: "transport (default http)"
           string :domain, description: "DNS zone (required for kind dns)"
+          string :profile, description: "malleable traffic-shaping profile, a JSON " \
+            "object string (docs/protocol.md \"Malleable profiles\"); empty/absent = " \
+            "the default wire. Immutable once created."
         end
         call do |args, _ctx|
           body = Halite.tool_body do |b|
@@ -406,6 +409,7 @@ module Halite
               args.string?("notes").try { |v| b.field "notes", v }
               args.string?("kind").try { |v| b.field "kind", v }
               args.string?("domain").try { |v| b.field "domain", v }
+              args.string?("profile").try { |v| b.field "profile", v }
             end
           end
           Halite.tool_result(Halite.create_listener(body))
@@ -414,34 +418,19 @@ module Halite
 
       tool "update_listener" do
         description(
-          "Update a listener. Endpoint, transport or kill-switch changes " \
-          "reconcile the live socket; a dns listener needs a domain (from " \
-          "this call or the stored row)."
+          "Toggle a listener's kill switch. Listeners are immutable " \
+          "(docs/protocol.md \"Malleable profiles\"): disabling closes the " \
+          "socket and rejects check-ins, enabling re-binds it; any other " \
+          "change means delete + recreate."
         )
         input do
           string :listener_id, required: true, description: "listener id"
-          string :name, description: "new name"
-          string :host, description: "new bind address"
-          integer :port, minimum: 1, maximum: 65_535, description: "new bind port"
-          integer :sleep, minimum: 1, description: "beacon sleep seconds"
-          integer :jitter, minimum: 0, maximum: 100, description: "beacon jitter percent"
-          boolean :enabled, description: "kill switch: false closes the socket"
-          string :notes, description: "operator notes"
-          string :kind, enum: ["http", "tcp", "dns"], description: "transport"
-          string :domain, description: "DNS zone"
+          boolean :enabled, required: true, description: "kill switch: false closes the socket"
         end
         call do |args, _ctx|
           body = Halite.tool_body do |b|
             b.object do
-              args.string?("name").try { |v| b.field "name", v }
-              args.string?("host").try { |v| b.field "host", v }
-              args.int?("port").try { |v| b.field "port", v }
-              args.int?("sleep").try { |v| b.field "sleep", v }
-              args.int?("jitter").try { |v| b.field "jitter", v }
-              args.bool?("enabled").try { |v| b.field "enabled", v }
-              args.string?("notes").try { |v| b.field "notes", v }
-              args.string?("kind").try { |v| b.field "kind", v }
-              args.string?("domain").try { |v| b.field "domain", v }
+              b.field "enabled", args.bool("enabled")
             end
           end
           Halite.tool_result(Halite.update_listener(args.string("listener_id"), body))
@@ -614,6 +603,17 @@ module Halite
         end
       end
 
+      tool "get_bof_info" do
+        description "Parsed COFF info for one stored BOF (header, sections, symbols, imports, relocations)"
+        annotations read_only: true
+        input do
+          integer :bof_id, required: true, description: "bof id"
+        end
+        call do |args, _ctx|
+          Halite.tool_result(Halite.get_bof_info(args.int("bof_id")))
+        end
+      end
+
       tool "delete_bof" do
         description "Delete a stored BOF"
         annotations destructive: true
@@ -683,6 +683,17 @@ module Halite
         end
         call do |args, _ctx|
           Halite.tool_result(Halite.get_dotnet(args.int("dotnet_id")))
+        end
+      end
+
+      tool "get_dotnet_info" do
+        description "Parsed PE info for one stored .NET file (headers, sections, imports, exports, CLI metadata)"
+        annotations read_only: true
+        input do
+          integer :dotnet_id, required: true, description: "dotnet id"
+        end
+        call do |args, _ctx|
+          Halite.tool_result(Halite.get_dotnet_info(args.int("dotnet_id")))
         end
       end
 

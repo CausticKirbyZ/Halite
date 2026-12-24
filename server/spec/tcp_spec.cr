@@ -94,6 +94,39 @@ describe "Halite raw tcp listener" do
     client.delete("/api/v1/listeners/#{listener_id}", headers).status_code.should eq 200
     client.delete("/api/v1/listeners/#{other.id}", headers).status_code.should eq 200
   end
+
+  it "closes the socket on disable and rebinds it on enable" do
+    client = api_client
+    headers = auth_headers
+    port = Halite::TEST_TCP_PORT
+
+    response = client.post("/api/v1/listeners", headers,
+      %({"name":"spec-tcp-toggle","host":"127.0.0.1","port":#{port},"sleep":30,"jitter":10,"kind":"tcp"}))
+    response.status_code.should eq 201
+    listener_id = JSON.parse(response.body)["listener"]["id"].as_s
+
+    agent = Halite.provision_agent("tcp-toggle", listener_id)
+    body = implant_checkin_body(agent_id: agent.id, key: agent.key)
+
+    # Enabled: the bare-frame exchange works.
+    _, _, info = tcp_exchange_parsed(port, body)
+    info.error.should be_nil
+
+    # Disabled: the manager closes the listening socket synchronously
+    # with the PATCH, so the next connect is refused (the implant treats
+    # that as a retryable miss).
+    client.patch("/api/v1/listeners/#{listener_id}", headers,
+      %({"enabled":false})).status_code.should eq 200
+    expect_raises(Socket::ConnectError) { tcp_exchange(port, body) }
+
+    # Re-enabled: the socket is back and serving again.
+    client.patch("/api/v1/listeners/#{listener_id}", headers,
+      %({"enabled":true})).status_code.should eq 200
+    _, _, info = tcp_exchange_parsed(port, body)
+    info.error.should be_nil
+
+    client.delete("/api/v1/listeners/#{listener_id}", headers).status_code.should eq 200
+  end
 end
 
 def api_client

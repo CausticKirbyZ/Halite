@@ -479,6 +479,19 @@ void ApiClient::uploadBof(const QString &name, const QByteArray &raw)
     });
 }
 
+void ApiClient::getBofInfo(qint64 bofId)
+{
+    QNetworkReply *reply = send(
+        QStringLiteral("GET"), QStringLiteral("/api/v1/bofs/%1/info").arg(bofId));
+    handle(reply, [this, bofId](int status, const QJsonDocument &doc, const QByteArray &) {
+        if (status / 100 == 2 && doc.isObject()) {
+            emit bofInfoReceived(bofId, doc.object());
+        } else {
+            emit apiError(describeFailure(status, doc));
+        }
+    });
+}
+
 void ApiClient::deleteBof(qint64 bofId)
 {
     QNetworkReply *reply =
@@ -516,6 +529,19 @@ void ApiClient::uploadDotnet(const QString &name, const QByteArray &raw)
     handle(reply, [this](int status, const QJsonDocument &doc, const QByteArray &) {
         if (status / 100 == 2 && doc.isObject()) {
             emit dotnetUploaded(doc.object().value(QStringLiteral("dotnet")).toObject());
+        } else {
+            emit apiError(describeFailure(status, doc));
+        }
+    });
+}
+
+void ApiClient::getDotnetInfo(qint64 dotnetId)
+{
+    QNetworkReply *reply = send(
+        QStringLiteral("GET"), QStringLiteral("/api/v1/dotnets/%1/info").arg(dotnetId));
+    handle(reply, [this, dotnetId](int status, const QJsonDocument &doc, const QByteArray &) {
+        if (status / 100 == 2 && doc.isObject()) {
+            emit dotnetInfoReceived(dotnetId, doc.object());
         } else {
             emit apiError(describeFailure(status, doc));
         }

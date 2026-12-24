@@ -1,5 +1,7 @@
 require "./spec_helper"
 require "./wire_frames"
+require "./bof_coff_fixture"
+require "./dotnet_pe_fixture"
 
 def api_client
   HTTP::Client.new("127.0.0.1", port: Halite::TEST_PORT, tls: false)
@@ -607,6 +609,63 @@ describe "Halite HTTP API" do
     client.delete("/api/v1/bofs/#{clone_id}", headers)
   end
 
+  it "serves parsed COFF info for a bof" do
+    client = api_client
+    headers = auth_headers
+    object = BofCoffFixture.object
+
+    response = client.post("/api/v1/bofs", headers,
+      %({"name":"spec-bof-info","data_b64":"#{Base64.strict_encode(object)}"}))
+    response.status_code.should eq 201
+    bof_id = JSON.parse(response.body)["bof"]["id"].as_i64
+
+    response = client.get("/api/v1/bofs/#{bof_id}/info", headers)
+    response.status_code.should eq 200
+    body = JSON.parse(response.body)
+    body["bof"]["id"].as_i64.should eq bof_id
+    coff = body["coff"]
+    coff["valid"].as_bool.should be_true
+    coff["machine"].as_s.should eq "x64"
+    coff["machine_raw"].as_i.should eq 0x8664
+    coff["loader_supported"].as_bool.should be_true
+    coff["has_go_entry"].as_bool.should be_true
+    coff["image_size"].as_i.should eq 48
+    coff["number_of_sections"].as_i.should eq 2
+    coff["sections"][0]["name"].as_s.should eq ".text"
+    coff["sections"][0]["layout_offset"].as_i.should eq 0
+    coff["sections"][1]["layout_offset"].as_i.should eq 32
+    coff["imports"].as_a.size.should eq 1
+    coff["imports"][0]["name"].as_s.should eq "Sleep"
+    coff["relocations"][0]["type_name"].as_s.should eq "REL32"
+    coff["relocations"][0]["symbol"].as_s.should eq "Sleep"
+    coff["entry_point"]["name"].as_s.should eq "go"
+
+    # A non-COFF upload still has metadata; its COFF view degrades cleanly.
+    response = client.post("/api/v1/bofs", headers,
+      %({"name":"spec-bof-info-native","data_b64":"#{Base64.strict_encode(Bytes[0x4d, 0x5a] + Bytes.new(64))}"}))
+    response.status_code.should eq 201
+    native_id = JSON.parse(response.body)["bof"]["id"].as_i64
+    response = client.get("/api/v1/bofs/#{native_id}/info", headers)
+    response.status_code.should eq 200
+    JSON.parse(response.body)["coff"]["valid"].as_bool.should be_false
+
+    # The loader only accepts x64 objects; info says so without rejecting
+    # the stored row.
+    response = client.post("/api/v1/bofs", headers,
+      %({"name":"spec-bof-info-x86","data_b64":"#{Base64.strict_encode(BofCoffFixture.object(0x014c_u16))}"}))
+    response.status_code.should eq 201
+    x86_id = JSON.parse(response.body)["bof"]["id"].as_i64
+    response = client.get("/api/v1/bofs/#{x86_id}/info", headers)
+    response.status_code.should eq 200
+    JSON.parse(response.body)["coff"]["loader_supported"].as_bool.should be_false
+
+    client.delete("/api/v1/bofs/#{bof_id}", headers)
+    client.delete("/api/v1/bofs/#{native_id}", headers)
+    client.delete("/api/v1/bofs/#{x86_id}", headers)
+    response = client.get("/api/v1/bofs/#{bof_id}/info", headers)
+    response.status_code.should eq 404
+  end
+
   it "runs a bof task end to end" do
     client = api_client
     headers = auth_headers
@@ -737,8 +796,9 @@ describe "Halite HTTP API" do
     client = api_client
     headers = auth_headers
 
-    # A minimal synthetic "file" (an MZ header + padding) — the CRUD
-    # layer never parses it, and unlike bofs there is NO size cap.
+    # A minimal synthetic "file" (an MZ header + padding) — the CRUD layer
+    # treats it as a native image with no .NET version, and unlike bofs there
+    # is NO size cap.
     blob = Bytes[0x4d, 0x5a | 0x90] + Bytes.new(128) { |i| i.to_u8 }
     b64 = Base64.strict_encode(blob)
 
@@ -752,10 +812,12 @@ describe "Halite HTTP API" do
     dotnet["name"].as_s.should eq "spec-dotnet-crud"
     dotnet["size"].as_i.should eq blob.bytesize
     dotnet["sha256"].as_s.should eq sha256_hex(blob)
+    dotnet["dotnet_version"].raw.should be_nil
     dotnet["created_at"].as_s.should_not be_empty
     dotnet.as_h.has_key?("bytes").should be_false
 
-    # Duplicate names are rejected (strict 409, bof precedent).
+    # A duplicate name/version pair is rejected (strict 409, bof precedent);
+    # null versions share one identity bucket.
     response = client.post("/api/v1/dotnets", headers,
       %({"name":"spec-dotnet-crud","data_b64":"#{b64}"}))
     response.status_code.should eq 409
@@ -791,6 +853,7 @@ describe "Halite HTTP API" do
     listed.each do |d|
       d.as_h.has_key?("bytes").should be_false
       d.as_h.has_key?("sha256").should be_true
+      d.as_h.has_key?("dotnet_version").should be_true
     end
 
     # Detail, download (with the payload-style disposition and the ?token=
@@ -823,6 +886,88 @@ describe "Halite HTTP API" do
     response.status_code.should eq 404
 
     client.delete("/api/v1/dotnets/#{clone_id}", headers)
+  end
+
+  it "keys dotnet identity by name and .net version" do
+    client = api_client
+    headers = auth_headers
+    name = "spec-dotnet-versioned"
+    # .NET Framework 3.5 uses CLR metadata v2.0; .NET Framework 4.x uses v4.0.
+    framework35 = DotnetPEFixture.managed("v2.0.50727")
+    framework40 = DotnetPEFixture.managed("v4.0.30319")
+
+    response = client.post("/api/v1/dotnets", headers,
+      %({"name":"#{name}","data_b64":"#{Base64.strict_encode(framework35)}"}))
+    response.status_code.should eq 201
+    first = JSON.parse(response.body)["dotnet"]
+    first["dotnet_version"].as_s.should eq "v2.0.50727"
+    first_id = first["id"].as_i64
+
+    # The same tool name is accepted when its .NET version differs.
+    response = client.post("/api/v1/dotnets", headers,
+      %({"name":"#{name}","data_b64":"#{Base64.strict_encode(framework40)}"}))
+    response.status_code.should eq 201
+    second = JSON.parse(response.body)["dotnet"]
+    second["dotnet_version"].as_s.should eq "v4.0.30319"
+    second_id = second["id"].as_i64
+
+    # Both the version and the null-version bucket remain unique.
+    response = client.post("/api/v1/dotnets", headers,
+      %({"name":"#{name}","data_b64":"#{Base64.strict_encode(framework40)}"}))
+    response.status_code.should eq 409
+
+    response = client.get("/api/v1/dotnets", headers)
+    response.status_code.should eq 200
+    versions = JSON.parse(response.body)["dotnets"].as_a
+      .select { |d| d["name"].as_s == name }
+      .map { |d| d["dotnet_version"].raw }
+    versions.should eq ["v2.0.50727", "v4.0.30319"]
+
+    client.delete("/api/v1/dotnets/#{first_id}", headers)
+    client.delete("/api/v1/dotnets/#{second_id}", headers)
+  end
+
+  it "serves parsed PE info for a dotnet" do
+    client = api_client
+    headers = auth_headers
+    blob = DotnetPEFixture.managed("v4.0.30319")
+
+    response = client.post("/api/v1/dotnets", headers,
+      %({"name":"spec-dotnet-info","data_b64":"#{Base64.strict_encode(blob)}"}))
+    response.status_code.should eq 201
+    dotnet_id = JSON.parse(response.body)["dotnet"]["id"].as_i64
+
+    response = client.get("/api/v1/dotnets/#{dotnet_id}/info", headers)
+    response.status_code.should eq 200
+    body = JSON.parse(response.body)
+    body["dotnet"]["id"].as_i64.should eq dotnet_id
+    pe = body["pe"]
+    pe["valid"].as_bool.should be_true
+    pe["managed"].as_bool.should be_true
+    pe["machine"].as_s.should eq "x86"
+    pe["optional_format"].as_s.should eq "PE32"
+    pe["number_of_sections"].as_i.should eq 1
+    pe["sections"].as_a.size.should eq 1
+    pe["sections"][0]["name"].as_s.should eq ".text"
+    pe["imports"].as_a.should be_empty
+    pe["exports"]["functions"].as_a.should be_empty
+    dotnet = pe["dotnet"]
+    dotnet["clr_version"].as_s.should eq "v2.5"
+    dotnet["metadata_version"].as_s.should eq "v4.0.30319"
+
+    # A non-PE stored blob still has metadata; its PE view degrades cleanly.
+    response = client.post("/api/v1/dotnets", headers,
+      %({"name":"spec-dotnet-info-native","data_b64":"#{Base64.strict_encode(Bytes[0x4d, 0x5a] + Bytes.new(128))}"}))
+    response.status_code.should eq 201
+    native_id = JSON.parse(response.body)["dotnet"]["id"].as_i64
+    response = client.get("/api/v1/dotnets/#{native_id}/info", headers)
+    response.status_code.should eq 200
+    JSON.parse(response.body)["pe"]["valid"].as_bool.should be_false
+
+    client.delete("/api/v1/dotnets/#{dotnet_id}", headers)
+    client.delete("/api/v1/dotnets/#{native_id}", headers)
+    response = client.get("/api/v1/dotnets/#{dotnet_id}/info", headers)
+    response.status_code.should eq 404
   end
 
   it "runs a dotnet task end to end" do
@@ -1331,46 +1476,56 @@ describe "Halite HTTP API" do
     response = client.get("/api/v1/listeners/#{listener_id}", headers)
     JSON.parse(response.body)["listener"]["listening"].as_bool.should be_true
 
-    # Moving the endpoint rebinds the socket.
-    response = client.patch("/api/v1/listeners/#{conflict_id}", headers,
+    # Listeners are immutable: any PATCH field but `enabled` is a 400, and the
+    # row is left untouched.
+    response = client.patch("/api/v1/listeners/#{listener_id}", headers,
       %({"port":#{Halite::TEST_LISTENER_PORT2}}))
-    response.status_code.should eq 200
-    rebound = JSON.parse(response.body)["listener"]
-    rebound["port"].as_i.should eq Halite::TEST_LISTENER_PORT2
-    rebound["listening"].as_bool.should be_true
-    rebound["bind_error"].raw.should be_nil
+    response.status_code.should eq 400
+    response = client.patch("/api/v1/listeners/#{listener_id}", headers, %({"host":"10.0.0.1"}))
+    response.status_code.should eq 400
+    response = client.patch("/api/v1/listeners/#{listener_id}", headers, %({"name":"renamed"}))
+    response.status_code.should eq 400
+    response = client.patch("/api/v1/listeners/#{listener_id}", headers, %({"sleep":60}))
+    response.status_code.should eq 400
+    response = client.patch("/api/v1/listeners/#{listener_id}", headers, %({"kind":"tcp"}))
+    response.status_code.should eq 400
+    response = client.patch("/api/v1/listeners/#{listener_id}", headers, %({"notes":"x"}))
+    response.status_code.should eq 400
+    response = client.get("/api/v1/listeners/#{listener_id}", headers)
+    untouched = JSON.parse(response.body)["listener"]
+    untouched["port"].as_i.should eq port
+    untouched["host"].as_s.should eq "127.0.0.1"
+    untouched["name"].as_s.should eq "spec-main"
 
-    # Disable closes the socket, enable brings it back.
-    response = client.patch("/api/v1/listeners/#{conflict_id}", headers, %({"enabled":false}))
+    # Clear the bind-conflicted row so it does not shadow the listing below.
+    client.delete("/api/v1/listeners/#{conflict_id}", headers).status_code.should eq 200
+
+    # The enabled toggle is the only mutable field: disabling closes the
+    # socket, enabling re-binds it.
+    response = client.patch("/api/v1/listeners/#{listener_id}", headers, %({"enabled":false}))
     JSON.parse(response.body)["listener"]["enabled"].as_bool.should be_false
     raised = false
     begin
-      HTTP::Client.get("http://127.0.0.1:#{Halite::TEST_LISTENER_PORT2}/api/v1/agents")
+      HTTP::Client.get("http://127.0.0.1:#{port}/api/v1/agents")
     rescue IO::Error
       raised = true
     end
     raised.should be_true
-    response = client.patch("/api/v1/listeners/#{conflict_id}", headers, %({"enabled":true}))
+    response = client.patch("/api/v1/listeners/#{listener_id}", headers, %({"enabled":true}))
     JSON.parse(response.body)["listener"]["enabled"].as_bool.should be_true
-    response = HTTP::Client.get("http://127.0.0.1:#{Halite::TEST_LISTENER_PORT2}/api/v1/agents")
+    response = HTTP::Client.get("http://127.0.0.1:#{port}/api/v1/agents")
     response.status_code.should eq 404
 
-    # Listing shows both with counts and runtime status. Other spec files
-    # may have created listeners before this one runs (the suite shares a
-    # single database and the spec-file load order is not fixed), so
-    # filter to the two this example created.
-    response = client.get("/api/v1/listeners", headers)
-    response.status_code.should eq 200
-    listed = JSON.parse(response.body)["listeners"].as_a
-      .select { |l| ["spec-main", "spec-conflict"].includes?(l["name"].as_s) }
-    listed.size.should eq 2
-    listed.all? { |l| l["listening"].as_bool? }
-
-    # Delete closes the socket and removes the record.
-    response = client.delete("/api/v1/listeners/#{conflict_id}", headers)
+    # Delete closes the socket and removes the record. (spec-main stays for
+    # the check-in specs, so use a throwaway listener for this.)
+    response = client.post("/api/v1/listeners", headers,
+      %({"name":"spec-temp","host":"127.0.0.1","port":#{Halite::TEST_LISTENER_PORT2}}))
+    response.status_code.should eq 201
+    temp_id = JSON.parse(response.body)["listener"]["id"].as_s
+    response = client.delete("/api/v1/listeners/#{temp_id}", headers)
     response.status_code.should eq 200
     JSON.parse(response.body)["ok"].as_bool.should be_true
-    response = client.get("/api/v1/listeners/#{conflict_id}", headers)
+    response = client.get("/api/v1/listeners/#{temp_id}", headers)
     response.status_code.should eq 404
     raised = false
     begin
@@ -1379,6 +1534,17 @@ describe "Halite HTTP API" do
       raised = true
     end
     raised.should be_true
+
+    # Listing shows the listeners with counts and runtime status. Other spec
+    # files may have created listeners before this one runs (the suite shares
+    # a single database and the spec-file load order is not fixed), so filter
+    # to the one this example left behind.
+    response = client.get("/api/v1/listeners", headers)
+    response.status_code.should eq 200
+    listed = JSON.parse(response.body)["listeners"].as_a
+      .select { |l| l["name"].as_s == "spec-main" }
+    listed.size.should eq 1
+    listed.all? { |l| l["listening"].as_bool? }
 
     # spec-main stays for the check-in specs; the next test cleans it up.
   end
@@ -1477,6 +1643,62 @@ describe "Halite HTTP API" do
       .find { |p| p["id"].as_i64? == overridden["id"].as_i64? }
     survivor.should_not be_nil
     survivor.not_nil!["listener_id"].raw.should be_nil
+  end
+
+  it "snapshots the listener profile or a per-build override" do
+    client = api_client
+    headers = auth_headers
+
+    response = client.post("/api/v1/listeners", headers,
+      %({"name":"spec-profile-override","host":"10.0.0.6","port":4444,
+         "profile":{"checkin_delay":60,"http":{"uri":"/api/v1/imp/checkin"}}}))
+    response.status_code.should eq 201
+    listener_id = JSON.parse(response.body)["listener"]["id"].as_s
+
+    # No profile field: the payload snapshots the listener's profile.
+    response = client.post("/api/v1/listeners/#{listener_id}/payloads", headers,
+      %({"name":"inherited.exe"}))
+    response.status_code.should eq 202
+    inherited = JSON.parse(response.body)["payload"]
+    inherited["profile"]["checkin_delay"].as_i.should eq 60
+    inherited["profile"]["http"]["uri"].as_s.should eq "/api/v1/imp/checkin"
+
+    # A per-build override (object form) replaces it for THIS build only.
+    response = client.post("/api/v1/listeners/#{listener_id}/payloads", headers,
+      %({"name":"overridden.exe","profile":{"checkin_delay":90,"http":{"uri":"/other"}}}))
+    response.status_code.should eq 202
+    overridden = JSON.parse(response.body)["payload"]
+    overridden["profile"]["checkin_delay"].as_i.should eq 90
+    overridden["profile"]["http"]["uri"].as_s.should eq "/other"
+    overridden_id = overridden["id"].as_i64
+    wait_for_payload(client, headers, overridden_id)
+
+    # The builder baked the OVERRIDE's profile into the build's gen header.
+    gen = File.read(File.join(Halite::Builder.payload_dir(overridden_id),
+      "gen", "pic_profile.h"))
+    gen.should contain "#define HALITE_PROFILE_CHECKIN_DELAY 90"
+
+    # ... and the JSON-string form is accepted the same way (same
+    # acceptance as the listener route).
+    response = client.post("/api/v1/listeners/#{listener_id}/payloads", headers,
+      %q({"name":"stringed.exe","profile":"{\"checkin_delay\":30}"}))
+    response.status_code.should eq 202
+    JSON.parse(response.body)["payload"]["profile"]["checkin_delay"].as_i.should eq 30
+
+    # The listener itself is untouched: a later bare build still inherits.
+    response = client.post("/api/v1/listeners/#{listener_id}/payloads", headers,
+      %({"name":"again.exe"}))
+    response.status_code.should eq 202
+    JSON.parse(response.body)["payload"]["profile"]["checkin_delay"].as_i.should eq 60
+
+    # A bad override is a 400 before anything persists.
+    response = client.post("/api/v1/listeners/#{listener_id}/payloads", headers,
+      %({"name":"broken.exe","profile":{"checkin_delay":99999}}))
+    response.status_code.should eq 400
+
+    # Cleanup (deleting the listener nulls the payload attribution).
+    response = client.delete("/api/v1/listeners/#{listener_id}", headers)
+    response.status_code.should eq 200
   end
 
   it "accepts an optional kill date on payload builds" do

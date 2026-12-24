@@ -1,5 +1,6 @@
 require "file_utils"
 require "./models"
+require "./profile"
 
 module Halite
   # Compiles the implant tree into a standalone payload. Builds are serialized
@@ -87,6 +88,15 @@ module Halite
       # objects live under BUILD/pic, inside the same wipe.)
       FileUtils.rm_rf(dir)
       FileUtils.mkdir_p(dir)
+
+      # Malleable profile header (docs/protocol.md "Malleable profiles"): the
+      # generated gen/pic_profile.h the implant's profile.c/http.c consume. A
+      # NULL payload profile emits the all-defaults header (one code path — the
+      # defaults ARE today's wire). The dir wipe above guarantees a fresh copy.
+      gen_dir = File.join(dir, "gen")
+      FileUtils.mkdir_p(gen_dir)
+      profile = payload.profile || Profile.default
+      File.write(File.join(gen_dir, "pic_profile.h"), profile.to_c_header)
 
       args = ["-C", @config.implant_dir]
       args << "pic" if bin

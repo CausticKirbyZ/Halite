@@ -25,8 +25,8 @@ MCP_TOOL_NAMES = [
   "list_screenshots", "list_downloads", "get_download", "download_file",
   "list_listeners", "get_listener", "create_listener", "update_listener", "delete_listener",
   "list_payloads", "create_payload", "get_payload", "delete_payload", "download_payload",
-  "list_bofs", "upload_bof", "get_bof", "delete_bof", "download_bof",
-  "list_dotnets", "upload_dotnet", "get_dotnet", "delete_dotnet", "download_dotnet",
+  "list_bofs", "upload_bof", "get_bof", "get_bof_info", "delete_bof", "download_bof",
+  "list_dotnets", "upload_dotnet", "get_dotnet", "get_dotnet_info", "delete_dotnet", "download_dotnet",
   "list_events", "list_users", "add_user", "delete_user",
   "list_webhooks", "create_webhook", "update_webhook", "delete_webhook", "test_webhook",
 ]

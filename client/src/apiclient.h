@@ -66,11 +66,19 @@ public:
     // Uploads a raw COFF object (base64-encoded here); the server caps
     // the decoded size at 1 MiB and rejects duplicate names with 409.
     void uploadBof(const QString &name, const QByteArray &raw);
+    // Parsed COFF info for the BOFs tab's info dialog (header, sections,
+    // symbols, undefined-extern imports and relocations; computed server-side
+    // on read).
+    void getBofInfo(qint64 bofId);
     void deleteBof(qint64 bofId);
     void listDotnets();
     // Uploads a raw .NET executable (base64-encoded here); no size cap
-    // (docs/protocol.md "Dotnet"), duplicate names still 409.
+    // (docs/protocol.md "Dotnet"). Identity is name + .NET version, so a
+    // duplicate pair still 409s but different versions of one name are fine.
     void uploadDotnet(const QString &name, const QByteArray &raw);
+    // Parsed PE info for the Dotnet tab's info dialog (headers, sections,
+    // imports, exports and CLI metadata; computed server-side on read).
+    void getDotnetInfo(qint64 dotnetId);
     void deleteDotnet(qint64 dotnetId);
     // Payload hosting (docs/protocol.md "Payload hosting"): the second
     // HTTP surface that serves built payloads by id. Fetch reads the
@@ -111,9 +119,11 @@ signals:
     void fileSaved(const QString &savePath);
     void bofsReceived(const QJsonArray &bofs);
     void bofUploaded(const QJsonObject &bof);
+    void bofInfoReceived(qint64 bofId, const QJsonObject &info);
     void bofDeleted(qint64 bofId);
     void dotnetsReceived(const QJsonArray &dotnets);
     void dotnetUploaded(const QJsonObject &dotnet);
+    void dotnetInfoReceived(qint64 dotnetId, const QJsonObject &info);
     void dotnetDeleted(qint64 dotnetId);
     // The hosting settings object (enabled/bind/port/path/token + the
     // live listening/bind_error), from fetchHosting(), updateHosting()

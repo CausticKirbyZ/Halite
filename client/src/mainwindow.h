@@ -135,12 +135,18 @@ private slots:
     void refreshBofs();
     void onBofsReceived(const QJsonArray &bofs);
     void uploadBof();
+    void showBofsMenu(const QPoint &pos);
+    void onBofInfoReceived(qint64 bofId, const QJsonObject &info);
+    void showBofInfo(const QJsonObject &info);
     void runSelectedBof();
     void deleteBof();
     void onBofRowChanged(int row, int column);
     void refreshDotnets();
     void onDotnetsReceived(const QJsonArray &dotnets);
     void uploadDotnet();
+    void showDotnetsMenu(const QPoint &pos);
+    void onDotnetInfoReceived(qint64 dotnetId, const QJsonObject &info);
+    void showDotnetInfo(const QJsonObject &info);
     void runSelectedDotnet();
     void deleteDotnet();
     void onDotnetRowChanged(int row, int column);
@@ -294,13 +300,14 @@ private:
         std::function<QString(const QJsonObject &)> runCommand;
     };
     ArtifactLibrary bofLibrary();
-    ArtifactLibrary dotnetLibrary();
+    ArtifactLibrary dotnetLibrary(const QString &mode = QStringLiteral("inline"));
     // Shared artifact-library flow (plan §3.4). populate/selected are
-    // table-only helpers — both libraries show the same five columns over
-    // the same record shape — the rest drive the guards, dialogs and
+    // table-only helpers — BOFs show five columns and Dotnet adds its
+    // .net version column — the rest drive the guards, dialogs and
     // console lines through the descriptor.
     static void populateArtifactTable(QTableWidget *table,
-                                      const QJsonArray &records);
+                                      const QJsonArray &records,
+                                      bool includeDotnetVersion = false);
     static QJsonObject selectedArtifactRecord(QTableWidget *table);
     void uploadArtifact(const ArtifactLibrary &lib);
     void runSelectedArtifact(const ArtifactLibrary &lib);
@@ -452,22 +459,17 @@ private:
     QLabel *m_hostingStatusLabel = nullptr;
     QJsonObject m_hosting;
 
-    // bofs tab (stored COFF objects; run on the selected implant)
+    // bofs tab (stored COFF objects; row actions live in the right-click
+    // menu — docs/protocol.md "BOFs")
     QTableWidget *m_bofsTable = nullptr;
     QPushButton *m_refreshBofsButton = nullptr;
     QPushButton *m_uploadBofButton = nullptr;
-    QPushButton *m_runBofButton = nullptr;
-    QPushButton *m_deleteBofButton = nullptr;
 
-    // dotnet tab (stored .NET executables; the mode combo feeds the
-    // "Run on implant..." button - inline|subproc, docs/protocol.md
-    // "Dotnet")
+    // dotnet tab (stored .NET executables; row actions live in the
+    // right-click menu — docs/protocol.md "Dotnet")
     QTableWidget *m_dotnetsTable = nullptr;
     QPushButton *m_refreshDotnetsButton = nullptr;
     QPushButton *m_uploadDotnetButton = nullptr;
-    QPushButton *m_runDotnetButton = nullptr;
-    QPushButton *m_deleteDotnetButton = nullptr;
-    QComboBox *m_dotnetModeCombo = nullptr;
 
     // Detached panes: floating window -> re-dock callback. Driven from
     // eventFilter's Close handling (WA_DeleteOnClose destroys the window

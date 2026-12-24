@@ -1,29 +1,42 @@
 module Halite
   # DNS beacon transport, server side (docs/protocol.md "Transports").
   #
-  # A DNS check-in is one *exchange* of chunked TXT queries against the
+  # A DNS check-in is one *exchange* of chunked queries against the
   # listener's UDP socket:
   #
-  #   query name:  <sid>.<seq>.<data labels>.<zone>
+  #   query name (legacy):    <sid>.<seq>.<data labels>.<zone>
+  #   query name (shaped):    <prefix labels>.<sid>.<seq>.<data labels>.<zone>
   #
-  #   sid    4 hex chars, random per exchange; sessions are keyed by
-  #          (client ip, sid) with a ~60s TTL and a hard entry cap
-  #   seq    decimal chunk index; "f<seq>" selects a RESPONSE chunk
-  #   data   up to DNS_CHUNK_MAX base32 chars, split by the implant into
-  #          <= DNS_LABEL_MAX-char labels. A query whose data is short of
-  #          a full chunk (or empty) is the END marker.
+  #   sid    sid_chars hex chars (4 legacy), random per exchange; sessions
+  #          are keyed by (client ip, sid) with a ~60s TTL and a hard cap
+  #   seq    decimal chunk index; "f<seq>" selects a RESPONSE chunk,
+  #          "pu<total>" announces an upload up front
+  #   data   up to chunk_max encoded chars (label_max * labels_per_query;
+  #          189 legacy), split by the implant into <= label_max-char
+  #          labels. A query whose data is short of a full chunk (or empty)
+  #          is the END marker.
+  #
+  # The shaping knobs (profile `dns` section: qtype/rtype/encoding/
+  # label_max/labels_per_query/sid_chars/prefix_labels) plus the profile
+  # crypt decide the name layout, the char-stream codec and the answer
+  # record type; with no dns section (or a query that does not line up with
+  # the shaped layout) the fixed legacy contract — TXT queries, base32,
+  # 4-char sid, 189-char chunks, TXT answers — applies byte for byte, so
+  # pre-profile payloads keep working against a profiled listener.
   #
   # Reassembly appends each chunk's chars, then runs the check-in and
   # chunks the binary response frame back out the same way. Every query is
-  # answered with a TXT record: empty while the request is incomplete
-  # (doubles as the ACK), the marker query's reply carries response chunk
-  # 0 (fast path), later chunks are fetched with "f<seq>" until a
-  # short/empty chunk ends the response.
+  # answered per the resolved rtype ("same" follows the query's QTYPE):
+  # empty while the request is incomplete (doubles as the ACK), the marker
+  # query's reply carries response chunk 0 (fast path), later chunks are
+  # fetched with "f<seq>" until a short/empty chunk ends the response.
   #
   # The UDP socket lives in ListenerManager; .handle_datagram is pure
   # datagram logic so specs can drive it without a socket.
 
-  # Wire limits — must match implant/src/dns.c.
+  # Wire limits — must match implant/src/dns.c. These are the LEGACY
+  # defaults; a profiled listener derives its own from the dns section
+  # (label_max * labels_per_query, per-encoding stream caps).
   DNS_LABEL_MAX        = 63     # chars per label
   DNS_CHUNK_MAX        = 189    # DNS_LABEL_MAX * 3 data labels per query
   DNS_MAX_REQUEST      = 8192   # raw request body bytes, one exchange
@@ -51,6 +64,11 @@ module Halite
   DNS_SESSION_CAP      = 1024
 
   B32_ALPHABET = "abcdefghijklmnopqrstuvwxyz234567"
+
+  # DNS record-type codes (the profile names them, the wire carries
+  # numbers). The qtype/rtype vocabularies validated in profile.cr.
+  DNS_QTYPE_CODES = {"A" => 1_u16, "CNAME" => 5_u16, "NULL" => 10_u16,
+                     "MX" => 15_u16, "TXT" => 16_u16, "AAAA" => 28_u16}
 
   # One in-flight reassembly session: accumulated request chars, whether
   # the end marker arrived, and the chunked response once it does. A
@@ -87,6 +105,11 @@ module Halite
     end
   end
 
+  # The profile-shaped parameters for one exchange (resolved per query from
+  # the listener's profile; nil => the legacy fixed constants).
+  private record DnsShaping, profile : Profile, dns : ProfileDns,
+    chunk_max : Int32, request_cap : Int32, crypt : Bool
+
   # Mirrors implant/src/dns.c's dns_progress_due: ~20 checkpoints across the
   # transfer plus the final packet; phases under DNS_PROGRESS_MIN packets
   # (routine check-ins) stay silent.
@@ -119,16 +142,27 @@ module Halite
   @@dns_mutex = Mutex.new
 
   # A parsed check-in query: the question-section tid, the exchange sid,
-  # the seq label (decimal chunk index, or "f<k>" for a response fetch)
-  # and the data-label chars with the zone suffix stripped.
-  private record DnsQuery, tid : UInt16, sid : String, seq : String, data : String
+  # the seq label (decimal chunk index, "f<k>" for a response fetch,
+  # "pu<total>" for an upload announcement), the data-label chars with the
+  # zone suffix stripped, the question's QTYPE/QCLASS, and whether the name
+  # matched the profile-shaped layout (prefix labels + sid_chars) rather
+  # than the legacy fixed one.
+  private record DnsQuery, tid : UInt16, sid : String, seq : String,
+    data : String, qtype : UInt16, qclass : UInt16, shaped : Bool
 
   # Parses one datagram as a query for *zone_labels* (the listener's zone,
   # split on dots; empty when the listener is unknown/bypass). Returns nil
   # for anything else — wrong QR bit, missing question fields, no zone
   # suffix, compression pointers — the implant's retries cover dropped
   # datagrams.
-  private def self.parse_dns_query(data : Bytes, zone_labels : Array(String)) : DnsQuery?
+  #
+  # With a profile *dns* section the shaped name layout is tried first
+  # (fixed prefix labels, an sid label of exactly sid_chars, then seq and
+  # data; the QTYPE must be the configured one); anything else falls back
+  # to the legacy fixed layout (<sid>.<seq>.<data>, QTYPE-agnostic exactly
+  # like pre-profile servers) so legacy payloads keep working.
+  private def self.parse_dns_query(data : Bytes, zone_labels : Array(String),
+                                   dns : ProfileDns?) : DnsQuery?
     return nil if data.size < 12
     return nil unless (data[2] & 0x80_u8) == 0_u8 # response bit set: not a query
     tid = ((data[0].to_u16 << 8) | data[1].to_u16)
@@ -149,15 +183,71 @@ module Halite
       pos += len
     end
     return nil if pos + 4 > data.size # QTYPE + QCLASS must follow the name
+    qtype = (data[pos].to_u16 << 8) | data[pos + 1].to_u16
+    qclass = (data[pos + 2].to_u16 << 8) | data[pos + 3].to_u16
 
-    # Strip the zone suffix: everything between <seq> and <zone> is payload.
+    # Strip the zone suffix: everything between the session labels and the
+    # zone is payload. At least ONE middle label (the seq) is required; the
+    # sid label is optional because sid_chars 0 drops it.
     n_zone = zone_labels.size
-    return nil if labels.size < n_zone + 2
+    return nil if labels.size < n_zone + 1
     return nil unless labels.last(n_zone) == zone_labels
-    data_chars = String.build do |io|
-      labels[2...labels.size - n_zone].each { |label| io << label }
+    middle = labels[0, labels.size - n_zone]
+
+    if dns && dns_qtype_allowed?(dns, qtype)
+      if (parsed = parse_shaped_name(middle, dns))
+        return DnsQuery.new(tid: tid, sid: parsed[0], seq: parsed[1],
+          data: parsed[2], qtype: qtype, qclass: qclass, shaped: true)
+      end
     end
-    DnsQuery.new(tid: tid, sid: labels[0], seq: labels[1], data: data_chars)
+
+    # Legacy fixed layout (also the fallback for a shaped mismatch).
+    return nil if middle.size < 2
+    data_chars = String.build do |io|
+      middle[2..].each { |label| io << label }
+    end
+    DnsQuery.new(tid: tid, sid: middle[0], seq: middle[1], data: data_chars,
+      qtype: qtype, qclass: qclass, shaped: false)
+  end
+
+  # A shaped query may ride the primary QTYPE or any of the profile's
+  # fallback qtypes (dns.qtypes, dnscat2-style — the implant advances
+  # through the list when a query keeps failing); anything else does not
+  # line up with the shaped layout and falls back to the legacy one.
+  private def self.dns_qtype_allowed?(dns : ProfileDns, qtype : UInt16) : Bool
+    dns.allowed_qtypes.each do |name|
+      return true if DNS_QTYPE_CODES[name]? == qtype
+    end
+    false
+  end
+
+  # The profile-shaped name layout: <prefix labels>.<sid>.<seq>.<data...>.
+  # Returns {sid, seq, data} or nil when the labels do not line up (the
+  # caller then tries the legacy layout). The sid label is exactly
+  # sid_chars long; sid_chars 0 means the exchange carries no sid label.
+  private def self.parse_shaped_name(middle : Array(String),
+                                     dns : ProfileDns) : {String, String, String}?
+    prefixes = dns.prefix_labels
+    pos = 0
+    unless prefixes.empty?
+      return nil if middle.size < prefixes.size
+      return nil unless middle[0, prefixes.size] == prefixes
+      pos = prefixes.size
+    end
+    sid = ""
+    if dns.sid_chars > 0
+      return nil if pos >= middle.size
+      sid = middle[pos]
+      return nil unless sid.size == dns.sid_chars
+      pos += 1
+    end
+    return nil if pos >= middle.size
+    seq = middle[pos]
+    pos += 1
+    data = String.build do |io|
+      middle[pos..].each { |label| io << label }
+    end
+    {sid, seq, data}
   end
 
   # Offset just past the question-section QNAME (root label included) —
@@ -173,43 +263,136 @@ module Halite
     pos
   end
 
-  # Builds the reply datagram: echoes the question section verbatim and
-  # appends one TXT answer whose character string is *txt* ("" = empty
-  # TXT record = the ACK / fetch terminator).
-  private def self.build_dns_response(query : Bytes, tid : UInt16, txt : String) : Bytes
+  # Builds the reply datagram: echoes the question section verbatim (name,
+  # QTYPE, QCLASS exactly as queried) and appends the answer record(s)
+  # carrying *chunk* per *rtype*:
+  #
+  #   TXT    one or more character-strings (<= 255 chars each; an empty
+  #          chunk keeps the single empty character-string, so the legacy
+  #          ACK bytes never change)
+  #   CNAME  domain-name form: the chunk split into <= label_max-char labels
+  #   MX     a 16-bit preference (0) + the CNAME domain-name form
+  #   A      multi-record: a 2-byte BE chunk-char total, then the chars
+  #          split across 4-byte rdata records (record 0 carries the total
+  #          + 2 chars, the rest 4 each), zero-padded to the record width
+  #   AAAA   the A layout at 16-byte record width
+  #   NULL   one generic record: the chunk's bytes verbatim as RDATA
+  #
+  # An empty chunk is the ACK (request phase) / end marker (fetch phase):
+  # TXT keeps its single empty record; every other type answers ANCOUNT=0.
+  private def self.build_dns_response(query : Bytes, tid : UInt16,
+                                      chunk : String, rtype : UInt16,
+                                      label_max : Int32) : Bytes
+    # Question-section QTYPE/QCLASS as queried (the echo must match; the
+    # parser bounds-checked these, the defaults are belt-and-suspenders).
+    qend = qname_end(query)
+    qt, qc =
+      if qend + 4 <= query.size
+        {(query[qend].to_u16 << 8) | query[qend + 1].to_u16,
+         (query[qend + 2].to_u16 << 8) | query[qend + 3].to_u16}
+      else
+        {16_u16, 1_u16}
+      end
+
+    # The answer RDATA slices for one chunk.
+    rdatas = [] of Bytes
+    if chunk.empty?
+      # ACK / end marker: TXT keeps one empty character-string record
+      # (legacy bytes); other types answer with no records at all.
+      rdatas << Bytes.new(1) if rtype == 16_u16
+    else
+      case rtype
+      when 1_u16, 28_u16 # A / AAAA: multi-record, 2-byte char total first
+        width = rtype == 1_u16 ? 4 : 16
+        total = chunk.size
+        chunk_bytes = chunk.to_slice # ASCII char stream: byte view
+        data_off = 0
+        rec_off = 2 # record 0's chars start after the 2-byte total
+        first = true
+        loop do
+          cap = first ? width - 2 : width
+          rdata = Bytes.new(width)
+          if first
+            rdata[0] = ((total >> 8) & 0xFF).to_u8
+            rdata[1] = (total & 0xFF).to_u8
+            first = false
+          end
+          take = Math.min(cap, total - data_off)
+          take.times { |i| rdata[rec_off + i] = chunk_bytes[data_off + i] }
+          rdatas << rdata
+          data_off += take
+          break if data_off >= total
+          rec_off = 0
+        end
+      when 5_u16, 15_u16 # CNAME / MX: domain-name form
+        io_name = IO::Memory.new
+        io_name.write_bytes(0_u16, IO::ByteFormat::BigEndian) if rtype == 15_u16
+        offset = 0
+        while offset < chunk.size
+          take = Math.min(label_max, chunk.size - offset)
+          io_name.write_byte(take.to_u8)
+          io_name.write chunk[offset, take].to_slice
+          offset += take
+        end
+        io_name.write_byte(0_u8) # root label
+        rdatas << io_name.to_slice
+      when 10_u16 # NULL: generic rdata, the chars verbatim
+        rdatas << chunk.to_slice.dup
+      else # TXT (the default and the legacy shape): character-strings
+        io_txt = IO::Memory.new
+        offset = 0
+        while offset < chunk.size
+          take = Math.min(255, chunk.size - offset)
+          io_txt.write_byte(take.to_u8)
+          io_txt.write chunk[offset, take].to_slice
+          offset += take
+        end
+        io_txt.write_byte(0_u8) if offset == 0 # empty chunk: one empty string
+        rdatas << io_txt.to_slice
+      end
+    end
+
     io = IO::Memory.new
-    # header: id, flags (QR=1, RD=1), QDCOUNT=1, ANCOUNT=1, NSCOUNT=0, ARCOUNT=0
+    # header: id, flags (QR=1, RD=1), QDCOUNT=1, ANCOUNT=n, NSCOUNT=0, ARCOUNT=0
     io.write_bytes(tid, IO::ByteFormat::BigEndian)
     io.write_bytes(0x8100_u16, IO::ByteFormat::BigEndian)
     io.write_bytes(1_u16, IO::ByteFormat::BigEndian)
-    io.write_bytes(1_u16, IO::ByteFormat::BigEndian)
+    io.write_bytes(rdatas.size.to_u16, IO::ByteFormat::BigEndian)
     io.write_bytes(0_u16, IO::ByteFormat::BigEndian)
     io.write_bytes(0_u16, IO::ByteFormat::BigEndian)
-    # question section: the query name (raw bytes) + QTYPE=TXT QCLASS=IN
-    # (write, not <<: Slice#to_s(io) would emit the "Bytes[...]" form)
+    # question section: the query name (raw bytes) + QTYPE + QCLASS as queried
     io.write query[12...qname_end(query)]
-    io.write_bytes(16_u16, IO::ByteFormat::BigEndian)
-    io.write_bytes(1_u16, IO::ByteFormat::BigEndian)
-    # answer: name = compression pointer to the question name (offset 12),
-    # then TYPE=TXT CLASS=IN TTL=0 RDLENGTH RDATA
-    io.write_bytes(0xC00C_u16, IO::ByteFormat::BigEndian)
-    io.write_bytes(16_u16, IO::ByteFormat::BigEndian)
-    io.write_bytes(1_u16, IO::ByteFormat::BigEndian)
-    io.write_bytes(0_u32, IO::ByteFormat::BigEndian)
-    # RDATA is a single character-string: [len][chars...]. Chunks are at
-    # most DNS_CHUNK_MAX chars, so the length byte always fits.
-    rdata = Bytes.new(txt.bytesize + 1)
-    rdata[0] = txt.bytesize.to_u8
-    txt.to_slice.copy_to(rdata[1..]) if txt.bytesize > 0
-    io.write_bytes(rdata.bytesize.to_u16, IO::ByteFormat::BigEndian)
-    io.write rdata
+    io.write_bytes(qt, IO::ByteFormat::BigEndian)
+    io.write_bytes(qc, IO::ByteFormat::BigEndian)
+    # answer records: name = compression pointer to the question name
+    # (offset 12), then TYPE, CLASS (as queried), TTL=0, RDLENGTH, RDATA.
+    rdatas.each do |rdata|
+      io.write_bytes(0xC00C_u16, IO::ByteFormat::BigEndian)
+      io.write_bytes(rtype, IO::ByteFormat::BigEndian)
+      io.write_bytes(qc, IO::ByteFormat::BigEndian)
+      io.write_bytes(0_u32, IO::ByteFormat::BigEndian)
+      io.write_bytes(rdata.bytesize.to_u16, IO::ByteFormat::BigEndian)
+      io.write rdata
+    end
     io.to_slice
+  end
+
+  # The reply's answer record type for one query: "same" follows the
+  # query's QTYPE (shaped exchanges only — a legacy query always gets the
+  # legacy TXT answer), an explicit rtype overrides.
+  private def self.dns_response_rtype(query : DnsQuery,
+                                      shaping : DnsShaping?) : UInt16
+    return 16_u16 unless shaping
+    d = shaping.dns
+    return query.qtype if d.rtype == "same"
+    DNS_QTYPE_CODES[d.rtype]? || 16_u16
   end
 
   # base32 (RFC 4648, lowercase, unpadded) — mirrors the implant codec.
   # The check-in payload is a binary wire frame, so this operates on bytes
   # in both directions (the *char* accumulator in DnsSession stays a String:
-  # base32 chars are ASCII by construction).
+  # base32 chars are ASCII by construction). LEGACY path only; shaped
+  # exchanges run ProfileEncoding.
   private def self.b32_encode(src : Bytes) : String
     String.build do |io|
       bitbuf = 0_u32
@@ -243,7 +426,7 @@ module Halite
         when 'a' <= c <= 'z' then c.ord - 97
         when 'A' <= c <= 'Z' then c.ord - 65
         when '2' <= c <= '7' then c.ord - 50 + 26
-        else                       0
+        else                      0
         end
       bitbuf = (bitbuf << 5) | v.to_u32
       bitcount += 5
@@ -256,20 +439,32 @@ module Halite
     decoded[0, o]
   end
 
-  # Splits a base32 char stream into <= DNS_CHUNK_MAX-char chunks for the
+  # Char-stream capacity for the raw request cap under *encoding* (chars
+  # per raw byte: base32 8/5, base64url 4/3, hex/netbios* 2 — netbios IS
+  # hex, the CS name for it), with the same headroom the legacy uses.
+  # Mirrors the implant's DNS_STREAM_CAP macro (implant/src/dns.c).
+  private def self.dns_request_cap(encoding : String) : Int32
+    case encoding
+    when "hex", "netbios", "netbiosu" then (DNS_MAX_REQUEST + 256) * 2 + 16
+    when "base64url"                  then (DNS_MAX_REQUEST + 256) * 4 // 3 + 16
+    else                                  (DNS_MAX_REQUEST + 256) * 8 // 5 + 16
+    end
+  end
+
+  # Splits an encoded char stream into <= *chunk_max*-char chunks for the
   # response phase. An empty stream becomes a single short "A" chunk
-  # (decodes to empty, terminates the fetch loop); an exact multiple of
-  # the chunk size gets an empty final chunk so the fetch loop always
-  # ends on a short/empty reply.
-  private def self.chunk_dns_stream(stream : String) : Array(String)
+  # (decodes to empty, terminates the fetch loop); an exact multiple of the
+  # chunk size gets an empty final chunk so the fetch loop always ends on a
+  # short/empty reply.
+  private def self.chunk_dns_stream(stream : String, chunk_max : Int32) : Array(String)
     return ["A"] if stream.empty?
     chunks = [] of String
     offset = 0
     while offset < stream.size
-      chunks << stream[offset, Math.min(DNS_CHUNK_MAX, stream.size - offset)]
-      offset += DNS_CHUNK_MAX
+      chunks << stream[offset, Math.min(chunk_max, stream.size - offset)]
+      offset += chunk_max
     end
-    chunks << "" if stream.size % DNS_CHUNK_MAX == 0
+    chunks << "" if stream.size % chunk_max == 0
     chunks
   end
 
@@ -293,8 +488,23 @@ module Halite
       return nil unless listener && listener.enabled
     end
     zone = listener.try(&.domain) || ""
-    query = parse_dns_query(data, zone.split('.').reject(&.empty?))
+    dns = listener.try &.profile.try &.dns
+    query = parse_dns_query(data, zone.split('.').reject(&.empty?), dns)
     return nil unless query
+
+    # Shape parameters for this exchange: the profile's dns section when
+    # the query matched the shaped layout, the legacy constants otherwise.
+    shaping = nil
+    if (profile = listener.try &.profile) && (d = profile.dns) && query.shaped
+      shaping = DnsShaping.new(profile: profile, dns: d,
+        chunk_max: d.label_max * d.labels_per_query,
+        request_cap: dns_request_cap(d.encoding),
+        crypt: profile.crypt_enabled?)
+    end
+    chunk_max = shaping ? shaping.chunk_max : DNS_CHUNK_MAX
+    label_max = shaping ? shaping.dns.label_max : DNS_LABEL_MAX
+    request_cap = shaping ? shaping.request_cap : DNS_REQUEST_CAP
+    rtype = dns_response_rtype(query, shaping)
 
     @@dns_mutex.synchronize do
       prune_dns_sessions(Time.utc)
@@ -321,7 +531,7 @@ module Halite
           else
             ""
           end
-        return build_dns_response(data, query.tid, chunk)
+        return build_dns_response(data, query.tid, chunk, rtype, label_max)
       end
 
       # ---- upload progress announcement: "pu<total>" ----
@@ -329,13 +539,14 @@ module Halite
       # request: the seq label carries the packet total, the data label the
       # agent id (the session cannot be attributed from the check-in body
       # until the end marker). Progress then streams from the chunk queries
-      # below; the announcement itself just answers the empty ACK.
+      # below; the announcement itself just answers the empty ACK. The id
+      # rides plaintext (transport metadata, like HTTP's static params).
       if query.seq.starts_with?("pu")
-        if total = query.seq[2..]?.try(&.to_i64?)
+        if total = query.seq[2..]?.try &.to_i64?
           session.upload_total = total if total > 0_i64
           session.agent_id = query.data unless query.data.empty?
         end
-        return build_dns_response(data, query.tid, "")
+        return build_dns_response(data, query.tid, "", rtype, label_max)
       end
 
       return nil unless query.seq.matches?(/^\d+$/)
@@ -345,20 +556,20 @@ module Halite
         # Request-phase query on a finished session: a retried (lost
         # reply) marker query. Answer empty; the implant self-heals by
         # fetching chunk 0.
-        return build_dns_response(data, query.tid, "")
+        return build_dns_response(data, query.tid, "", rtype, label_max)
       end
 
       if seq_num < session.expected
         # Retransmission of a chunk already folded in (its empty-ACK
         # reply was lost): answer again WITHOUT re-appending, or the
         # reassembled body would carry that chunk twice.
-        return build_dns_response(data, query.tid, "")
+        return build_dns_response(data, query.tid, "", rtype, label_max)
       end
 
       # ---- request phase ----
       # Reassemble: append this chunk's chars, capped at the request
       # stream limit so a rogue implant cannot grow a session unbounded.
-      room = DNS_REQUEST_CAP - session.chars.size
+      room = request_cap - session.chars.size
       session.chars += query.data[0, room] if room > 0
       session.expected = seq_num + 1
 
@@ -370,24 +581,49 @@ module Halite
         broadcast_dns_progress(agent, "upload", seq_num.to_i64 + 1, total)
       end
 
-      unless query.data.size == DNS_CHUNK_MAX
+      unless query.data.size == chunk_max
         # Short or empty chunk = end marker: the request is complete.
-        # Decode, run the check-in, chunk the response frame back out.
+        # Decode (shaped: the profile's encoding + crypt, falling back to
+        # the legacy base32 codec when the stream does not line up), run
+        # the check-in, chunk the response frame back out.
         session.completed = true
-        body = b32_decode(session.chars)
+        body =
+          if shaping
+            decoded = ProfileEncoding.decode(shaping.dns.encoding, session.chars)
+            if decoded && shaping.crypt
+              ProfileCrypt.decrypt(shaping.profile.crypt_mode,
+                shaping.profile.crypt_key, decoded) || b32_decode(session.chars)
+            else
+              decoded || b32_decode(session.chars)
+            end
+          else
+            b32_decode(session.chars)
+          end
+        # Mapped listeners carry the components' TLV records with no frame
+        # header: re-wrap a fresh check-in frame (passthrough when the
+        # stream already carries one or does not walk cleanly).
+        body = shaping.profile.dns_rebuild_frame(body) if shaping
         reply = process_checkin(nil, body, listener_id, remote, DNS_TASK_BUDGET)
         # Attribute the session's response fetches to this check-in's agent
         # (the announcement already did for the upload direction; this also
         # covers exchanges too small to announce).
         session.agent_id = reply.agent_id if reply.agent_id
-        session.chunks = chunk_dns_stream(b32_encode(reply.body))
+        # Response unit: the complete frame, profile-crypted and encoded
+        # per the shaping (legacy: base32, no crypt).
+        unit = reply.body
+        if shaping && shaping.crypt
+          unit = ProfileCrypt.encrypt(shaping.profile.crypt_mode,
+            shaping.profile.crypt_key, unit)
+        end
+        chars = shaping ? ProfileEncoding.encode(shaping.dns.encoding, unit) : b32_encode(unit)
+        session.chunks = chunk_dns_stream(chars, chunk_max)
         # Fast path: this reply carries response chunk 0. The implant
         # only fetches f1.. when chunk 0 was full-length.
-        return build_dns_response(data, query.tid, session.chunks.first)
+        return build_dns_response(data, query.tid, session.chunks.first, rtype, label_max)
       end
 
-      # Incomplete request chunk: an empty TXT doubles as the ACK.
-      build_dns_response(data, query.tid, "")
+      # Incomplete request chunk: an empty ACK doubles as the keep-alive.
+      build_dns_response(data, query.tid, "", rtype, label_max)
     end
   end
 end

@@ -3,6 +3,7 @@
 #include <QDialog>
 #include <QJsonObject>
 
+class ProfileEditor;
 class QCheckBox;
 class QComboBox;
 class QLabel;
@@ -16,6 +17,11 @@ class QSpinBox;
  * edit mode (setListener) prefills from the existing record. fields()
  * returns the JSON body for POST /api/v1/listeners or
  * PATCH /api/v1/listeners/:id.
+ *
+ * Listeners are immutable after creation (docs/protocol.md "Malleable
+ * profiles"): in edit mode every field but the enabled kill switch is
+ * read-only, and fields() returns just {"enabled": ...} — a new shape means
+ * a new listener.
  */
 class ListenerDialog : public QDialog
 {
@@ -44,5 +50,7 @@ private:
     QSpinBox *m_jitterSpin = nullptr;
     QCheckBox *m_enabledCheck = nullptr;
     QPlainTextEdit *m_notesEdit = nullptr;
+    ProfileEditor *m_profileEditor = nullptr;
     QLabel *m_errorLabel = nullptr;
+    bool m_editMode = false;
 };

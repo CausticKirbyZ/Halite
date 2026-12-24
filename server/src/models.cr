@@ -36,6 +36,16 @@ module Halite
     end
   end
 
+  # listeners.profile / payloads.profile store a normalized malleable-profile
+  # JSON blob as TEXT (NULL == the default wire). Profile.from_stored is lenient
+  # (corrupt JSON -> nil), so a bad row degrades to "unprofiled" rather than
+  # breaking every listener read.
+  module ProfileConverter
+    def self.from_rs(rs : DB::ResultSet) : Profile?
+      Profile.from_stored(rs.read(String?))
+    end
+  end
+
   # A row of `listeners` — a named callback endpoint implants check into.
   # Each enabled listener owns a dedicated socket on the server (see
   # ListenerManager); payloads are generated against a listener and inherit
@@ -70,10 +80,16 @@ module Halite
     getter kind : String
     @[JSON::Field(emit_null: true)]
     getter domain : String?
+    # Malleable traffic-shaping profile (docs/protocol.md "Malleable profiles").
+    # NULL == the default (today's fixed wire). Immutable once the listener
+    # exists; payloads snapshot it at build time. Read through ProfileConverter.
+    @[JSON::Field(emit_null: true)]
+    @[DB::Field(converter: Halite::ProfileConverter)]
+    getter profile : Profile?
 
     def initialize(@id, @name, @host, @port, @sleep, @jitter, @enabled, @notes,
                    @created_at, @agent_count = 0, @payload_count = 0,
-                   @kind = "http", @domain = nil)
+                   @kind = "http", @domain = nil, @profile = nil)
     end
 
     def endpoint : String
@@ -98,6 +114,7 @@ module Halite
         json.field "payload_count", payload_count
         json.field "kind", kind
         json.field "domain", domain
+        json.field "profile", profile
         yield
       end
     end
@@ -256,11 +273,17 @@ module Halite
     # foliage) and the in-memory mask axis (none/xor/rc4).
     getter sleep_tech : String
     getter sleep_mask : String
+    # Malleable-profile snapshot of the listener at build time (the builder
+    # bakes it into gen/pic_profile.h). NULL == the default wire. Read through
+    # ProfileConverter.
+    @[DB::Field(converter: Halite::ProfileConverter)]
+    getter profile : Profile?
 
     def initialize(@id, @agent_id, @listener_id, @artifact, @arch, @host, @port, @sleep,
                    @jitter, @name, @status, @size, @log, @created_at,
                    @transport = "http", @dns_domain = nil, @debug = false,
-                   @kill_date = nil, @sleep_tech = "win32", @sleep_mask = "none")
+                   @kill_date = nil, @sleep_tech = "win32", @sleep_mask = "none",
+                   @profile = nil)
     end
 
     def to_json(json : JSON::Builder)
@@ -285,6 +308,7 @@ module Halite
         json.field "kill_date", kill_date
         json.field "sleep_tech", sleep_tech
         json.field "sleep_mask", sleep_mask
+        json.field "profile", profile
       end
     end
   end
@@ -628,9 +652,10 @@ module Halite
     getter name : String
     getter sha256 : String
     getter size : Int64
+    getter dotnet_version : String?
     getter created_at : String
 
-    def initialize(@id, @name, @sha256, @size, @created_at)
+    def initialize(@id, @name, @sha256, @size, @dotnet_version, @created_at)
     end
 
     def to_json(json : JSON::Builder)
@@ -639,6 +664,7 @@ module Halite
         json.field "name", name
         json.field "sha256", sha256
         json.field "size", size
+        json.field "dotnet_version", dotnet_version
         json.field "created_at", created_at
       end
     end

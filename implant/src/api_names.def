@@ -194,6 +194,11 @@ HALITE_API_MOD(setsockopt, ws2_32)
 HALITE_API_MOD(closesocket, ws2_32)
 HALITE_API_MOD(inet_pton, ws2_32)
 HALITE_API_MOD(htons, ws2_32)
+/* profile rotation hosts are DNS names: http.c resolves them when the
+ * host is not an IPv4 literal. Position is load-bearing: implant_api in
+ * pic_api.h mirrors this list field-for-field. */
+HALITE_API_MOD(getaddrinfo, ws2_32)
+HALITE_API_MOD(freeaddrinfo, ws2_32)
 /* pivot.c: the TCP listener side of the beacon->beacon relay. Position is
  * load-bearing: implant_api in pic_api.h mirrors this list field-for-field. */
 HALITE_API_MOD(bind, ws2_32)

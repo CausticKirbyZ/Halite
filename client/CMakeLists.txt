@@ -30,6 +30,8 @@ set(HALITE_CLIENT_SOURCES
     src/downloadsviewer.h
     src/payloadgenerator.cpp
     src/payloadgenerator.h
+    src/profileeditor.cpp
+    src/profileeditor.h
     src/processtree.cpp
     src/processtree.h
     src/screenshotsviewer.cpp

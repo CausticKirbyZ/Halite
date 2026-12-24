@@ -185,6 +185,240 @@ def dns_exchange(listener_id : String, remote : String, sid : String, body : Byt
   dns_b32_decode(received)
 end
 
+# ---- malleable-profile (shaped) DNS helpers --------------------------------
+#
+# Mirror of the profile-shaped wire in implant/src/dns.c: prefix labels,
+# an sid label of sid_chars, data labels of label_max, the profile QTYPE,
+# a per-encoding char stream and per-rtype answer records. Together with
+# the legacy helpers above they cross-check server/src/dns.cr's shaped
+# path (and its legacy fallback).
+
+SHAPED_QTYPE_CODES = {"A" => 1_u16, "CNAME" => 5_u16, "NULL" => 10_u16,
+                      "MX" => 15_u16, "TXT" => 16_u16, "AAAA" => 28_u16}
+
+# One answer record exactly as the wire carries it (TYPE + RDATA).
+record ShapedDnsRecord, rtype : UInt16, rdata : Bytes
+
+def shaped_encode(encoding : String, bytes : Bytes) : String
+  case encoding
+  when "base32"    then dns_b32_encode(bytes)
+  when "base64url" then Base64.urlsafe_encode(bytes, padding: false)
+  when "hex"       then bytes.hexstring
+  when "netbios"   then bytes.hexstring        # CS name for lowercase hex
+  when "netbiosu"  then bytes.hexstring.upcase
+  else raise ArgumentError.new("unknown shaping encoding #{encoding}")
+  end
+end
+
+def shaped_decode(encoding : String, chars : String) : Bytes
+  case encoding
+  when "base32"    then dns_b32_decode(chars)
+  when "base64url" then Base64.decode(chars) # decodes both alphabets
+  when "hex", "netbios", "netbiosu"
+    # The whole hex family decodes case-insensitively on both edges.
+    raise ArgumentError.new("odd hex stream") unless chars.size.even?
+    out = Bytes.new(chars.size // 2)
+    (0...out.size).each { |i| out[i] = chars[i * 2, 2].to_u8(16) }
+    out
+  else raise ArgumentError.new("unknown shaping encoding #{encoding}")
+  end
+end
+
+# The spec's fixed 32-byte crypt key (its hex form goes into the profile
+# JSON; the implant-side mirror uses the same bytes via the header).
+def shaped_crypt_key : Bytes
+  Bytes.new(32) { |i| ((i * 31 + 7) % 251).to_u8 }
+end
+
+# Builds a profile-shaped query datagram:
+# <prefix labels>.<sid>.<seq>[.<data labels>].<zone>, QTYPE per profile.
+# Data splits into <= label_max-char labels exactly like the implant's
+# build_query; an empty *sid* emits no sid label (sid_chars 0).
+def dns_shaped_query(sid : String, seq : String, data : String, zone : String,
+                     qtype : String, tid : UInt16, prefixes : Array(String),
+                     label_max : Int32) : Bytes
+  io = IO::Memory.new
+  io.write_bytes(tid, IO::ByteFormat::BigEndian)
+  io.write_bytes(0x0100_u16, IO::ByteFormat::BigEndian) # flags: RD=1, query
+  io.write_bytes(1_u16, IO::ByteFormat::BigEndian)      # QDCOUNT=1
+  3.times { io.write_bytes(0_u16, IO::ByteFormat::BigEndian) }
+  label = ->(text : String) {
+    io.write_byte(text.bytesize.to_u8)
+    io << text
+  }
+  prefixes.each { |p| label.call(p) }
+  label.call(sid) unless sid.empty?
+  label.call(seq)
+  offset = 0
+  while offset < data.size
+    take = Math.min(label_max, data.size - offset)
+    label.call(data[offset, take])
+    offset += take
+  end
+  zone.split('.').each { |part| label.call(part) }
+  io.write_byte(0_u8) # root label
+  io.write_bytes(SHAPED_QTYPE_CODES[qtype].not_nil!, IO::ByteFormat::BigEndian)
+  io.write_bytes(1_u16, IO::ByteFormat::BigEndian) # QCLASS=IN
+  io.to_slice
+end
+
+# Parses one shaped reply: verifies QR/tid, the question-section echo
+# (QTYPE/QCLASS exactly as queried) and returns the answer records
+# (TYPE + RDATA) in wire order. Mirrors implant/src/dns.c's record walk.
+def dns_shaped_records(reply : Bytes, tid : UInt16,
+                       expect_qtype : UInt16,
+                       expect_rtype : UInt16) : Array(ShapedDnsRecord)
+  (reply[2] & 0x80_u8).should_not eq 0_u8
+  ((reply[0].to_u16 << 8) | reply[1].to_u16).should eq tid
+  qd = (reply[4].to_u16 << 8) | reply[5].to_u16
+  an = (reply[6].to_u16 << 8) | reply[7].to_u16
+  qd.should eq 1
+  skip_name = ->(p : Int32) {
+    loop do
+      len = reply[p].to_i
+      p += 1
+      if len == 0
+        break
+      elsif (len & 0xC0) != 0
+        p += 1 # second byte of the compression pointer
+        break
+      end
+      p += len
+    end
+    p
+  }
+  pos = skip_name.call(12) # question qname
+  ((reply[pos].to_u16 << 8) | reply[pos + 1].to_u16).should eq expect_qtype
+  ((reply[pos + 2].to_u16 << 8) | reply[pos + 3].to_u16).should eq 1 # QCLASS=IN
+  pos += 4
+  records = [] of ShapedDnsRecord
+  an.times do
+    pos = skip_name.call(pos) # answer name (compression pointer)
+    rtype = (reply[pos].to_u16 << 8) | reply[pos + 1].to_u16
+    rtype.should eq expect_rtype
+    pos += 8 # TYPE + CLASS + TTL
+    rdlen = (reply[pos].to_u16 << 8) | reply[pos + 1].to_u16
+    pos += 2
+    rdata = Bytes.new(rdlen)
+    rdlen.times { |i| rdata[i] = reply[pos + i] }
+    records << ShapedDnsRecord.new(rtype: rtype.to_u16, rdata: rdata)
+    pos += rdlen
+  end
+  records
+end
+
+# Reassembles the answer chars from ONE reply's records, dispatching on
+# each record's TYPE exactly like implant/src/dns.c's parse_response:
+# TXT character-strings concatenate; CNAME/MX domain-name labels rejoin
+# (MX skips its 2-byte preference); A/AAAA multi-record carries a 2-byte
+# BE char total in record 0 (zero padding stripped); NULL is verbatim.
+def dns_shaped_chars(records : Array(ShapedDnsRecord)) : String
+  declared_total = -1
+  chars = String.build do |io|
+    records.each_with_index do |rec, idx|
+      case rec.rtype
+      when 16_u16 # TXT: one or more character-strings
+        ro = 0
+        while ro < rec.rdata.bytesize
+          slen = rec.rdata[ro].to_i
+          ro += 1
+          slen = rec.rdata.bytesize - ro if slen > rec.rdata.bytesize - ro
+          io << String.new(rec.rdata[ro, slen])
+          ro += slen
+        end
+      when 5_u16, 15_u16 # CNAME / MX: domain-name form
+        ro = (rec.rtype == 15_u16 && rec.rdata.bytesize >= 2) ? 2 : 0
+        while ro < rec.rdata.bytesize
+          l = rec.rdata[ro].to_i
+          ro += 1
+          break if l == 0
+          io << String.new(rec.rdata[ro, l])
+          ro += l
+        end
+      when 1_u16, 28_u16 # A / AAAA: multi-record, record 0 carries the total
+        width = rec.rtype == 1_u16 ? 4 : 16
+        coff = idx == 0 ? 2 : 0
+        if idx == 0 && rec.rdata.bytesize >= 2
+          declared_total = (rec.rdata[0].to_i << 8) | rec.rdata[1].to_i
+        end
+        avail = Math.min(rec.rdata.bytesize - coff, width - coff)
+        io << String.new(rec.rdata[coff, avail])
+      when 10_u16 # NULL: generic rdata, the chars verbatim
+        io << String.new(rec.rdata)
+      end
+    end
+  end
+  chars = chars[0, declared_total] if declared_total >= 0 && declared_total < chars.size
+  chars
+end
+
+# Runs one profile-shaped DNS exchange the way implant/src/dns.c does:
+# prefix labels + sid + seq + label_max-char data labels, the profile
+# QTYPE, a per-encoding char stream (optionally whole-frame crypt), and
+# answers parsed per the resolved rtype ("same" follows the query).
+# Returns the decoded response frame, the per-reply answer records and
+# the accumulated (still encoded) answer chars.
+def dns_shaped_exchange(listener_id : String, remote : String, sid : String,
+                        body : Bytes, zone : String, tid : UInt16 = 0x4242_u16,
+                        qtype : String = "TXT", rtype : String = "same",
+                        encoding : String = "base32", label_max : Int32 = 63,
+                        labels_per_query : Int32 = 3,
+                        prefixes : Array(String) = [] of String,
+                        crypt_mode : String? = nil, crypt_key : Bytes? = nil,
+                        announce_agent : String? = nil) : {frame: Bytes, replies: Array(Array(ShapedDnsRecord)), chars: String}
+  chunk_max = label_max * labels_per_query
+  qcode = SHAPED_QTYPE_CODES[qtype].not_nil!
+  rcode = SHAPED_QTYPE_CODES[rtype == "same" ? qtype : rtype].not_nil!
+
+  # Shape the request unit: crypt wraps the whole frame, then the codec
+  # encodes it into the char stream.
+  unit = body
+  if (mode = crypt_mode) && (key = crypt_key)
+    unit = Halite::ProfileCrypt.encrypt(mode, key, body)
+  end
+  stream = shaped_encode(encoding, unit)
+
+  received = String.new
+  replies = [] of Array(ShapedDnsRecord)
+  n_queries = stream.size // chunk_max + 1
+  if (agent = announce_agent) && n_queries >= Halite::DNS_PROGRESS_MIN
+    Halite.handle_datagram(
+      dns_shaped_query(sid, "pu#{n_queries}", agent, zone, qtype, tid, prefixes, label_max),
+      remote, listener_id)
+  end
+  fetch_from = 0
+  (0...n_queries).each do |i|
+    off = i * chunk_max
+    data = stream[off, Math.min(chunk_max, stream.size - off)]
+    reply = Halite.handle_datagram(
+      dns_shaped_query(sid, i.to_s, data, zone, qtype, tid, prefixes, label_max),
+      remote, listener_id).not_nil!
+    recs = dns_shaped_records(reply, tid, qcode, rcode)
+    replies << recs
+    txt = dns_shaped_chars(recs)
+    received += txt
+    fetch_from = txt.empty? ? 0 : 1 if i == n_queries - 1
+  end
+  k = fetch_from
+  while true
+    reply = Halite.handle_datagram(
+      dns_shaped_query(sid, "f#{k}", "", zone, qtype, tid, prefixes, label_max),
+      remote, listener_id).not_nil!
+    recs = dns_shaped_records(reply, tid, qcode, rcode)
+    replies << recs
+    txt = dns_shaped_chars(recs)
+    received += txt
+    break if txt.size < chunk_max
+    k += 1
+  end
+
+  decoded = shaped_decode(encoding, received)
+  if (mode = crypt_mode) && (key = crypt_key)
+    decoded = Halite::ProfileCrypt.decrypt(mode, key, decoded).not_nil!
+  end
+  {frame: decoded, replies: replies, chars: received}
+end
+
 describe "DNS transport" do
   it "reassembles a chunked check-in and returns a chunked response" do
     listener = Halite.store.create_listener("spec-dns-ex", "127.0.0.1", 39_330,
@@ -646,17 +880,257 @@ describe "DNS transport" do
     listener["domain"].as_s.should eq "ok.example"
     listener["listening"].as_bool.should be_true
 
-    # Switching back to http keeps the stored domain (still valid), and a
-    # bad PATCH value is rejected without touching the row.
+    # Listeners are immutable: kind/domain cannot change after creation.
     response = client.patch("/api/v1/listeners/#{listener_id}", headers, %({"kind":"http"}))
-    response.status_code.should eq 200
-    JSON.parse(response.body)["listener"]["kind"].as_s.should eq "http"
-    response = client.patch("/api/v1/listeners/#{listener_id}", headers, %({"domain":"bad_domain!"}))
     response.status_code.should eq 400
-    response = client.patch("/api/v1/listeners/#{listener_id}", headers, %({"kind":"dns"}))
-    response.status_code.should eq 200
+    response = client.patch("/api/v1/listeners/#{listener_id}", headers, %({"domain":"other.example"}))
+    response.status_code.should eq 400
+    # The stored kind/domain survive the rejected PATCHes.
+    response = client.get("/api/v1/listeners/#{listener_id}", headers)
+    unchanged = JSON.parse(response.body)["listener"]
+    unchanged["kind"].as_s.should eq "dns"
+    unchanged["domain"].as_s.should eq "ok.example"
 
     client.delete("/api/v1/listeners/#{listener_id}", headers).status_code.should eq 200
+  end
+
+  it "drops queries for a disabled listener" do
+    listener = Halite.store.create_listener("spec-dns-toggle", "127.0.0.1", 39_342,
+      kind: "dns", domain: "toggle.example")
+    agent = Halite.provision_agent("dns-toggle", listener.id)
+    body = implant_checkin_body(agent_id: agent.id, key: agent.key)
+    query = dns_query("tg01", "0", dns_b32_encode(body), "toggle.example")
+
+    # Enabled: the query gets an answer.
+    Halite.handle_datagram(query, "10.9.0.1", listener.id).should_not be_nil
+
+    # Disabled: the datagram is dropped outright (the implant retries on
+    # its next beacon; a UDP listener has no connection to refuse).
+    Halite.store.update_listener(listener.id, enabled: false)
+    Halite.handle_datagram(query, "10.9.0.1", listener.id).should be_nil
+
+    # Re-enabled: answering resumes.
+    Halite.store.update_listener(listener.id, enabled: true)
+    Halite.handle_datagram(query, "10.9.0.1", listener.id).should_not be_nil
+
+    Halite.store.delete_listener(listener.id)
+  end
+end
+
+describe "DNS shaping (malleable profiles)" do
+  it "runs a fully shaped exchange (prefixes, sid_chars, label layout, hex)" do
+    profile_json = %({"dns":{"qtype":"TXT","rtype":"same","encoding":"hex","label_max":20,"labels_per_query":2,"sid_chars":8,"prefix_labels":["v1","nx"]}})
+    profile = Halite::Profile.parse(JSON.parse(profile_json), "dns")
+    listener = Halite.store.create_listener("spec-dns-shape-hex", "127.0.0.1", 39_343,
+      kind: "dns", domain: "shapehex.example", profile: profile.to_json)
+    agent = Halite.provision_agent("dns-shape-hex", listener.id)
+    body = implant_checkin_body(agent_id: agent.id, key: agent.key)
+
+    # 20-char labels x 2 per query = 40-char chunks: the (hex) stream
+    # spans several request chunks. The prefix labels make the shaped
+    # layout unmistakable — a legacy parse would read "v1" as the sid and
+    # "nx" as a non-numeric seq and drop the query.
+    ex = dns_shaped_exchange(listener.id, "10.3.0.1", "abcdef01", body,
+      "shapehex.example", 0x5348_u16,
+      qtype: "TXT", rtype: "same", encoding: "hex", label_max: 20,
+      labels_per_query: 2, prefixes: ["v1", "nx"])
+    info = Halite::Wire.parse_checkin_reply(ex[:frame])
+    info.sleep.should eq 30
+    info.jitter.should eq 20
+    info.tasks.should be_empty
+    # The answer stream rides the shaped codec (hex), not legacy base32.
+    ex[:chars].should match /\A[0-9a-f]+\z/
+  end
+
+  it "answers per the resolved rtype, including multi-record A/AAAA" do
+    cases = [
+      {"A", "A", 1_u16, 4},
+      {"AAAA", "AAAA", 28_u16, 16},
+      {"CNAME", "CNAME", 5_u16, 0},
+      {"MX", "MX", 15_u16, 0},
+      {"NULL", "NULL", 10_u16, 0},
+      {"TXT", "AAAA", 28_u16, 16}, # an explicit rtype overrides "same"
+    ]
+    cases.each_with_index do |(qtype, rtype_name, rcode, width), i|
+      profile = Halite::Profile.parse(
+        JSON.parse(%({"dns":{"qtype":"#{qtype}","rtype":"#{rtype_name}"}})), "dns")
+      listener = Halite.store.create_listener("spec-dns-rt-#{i}", "127.0.0.1",
+        39_344 + i, kind: "dns", domain: "rt#{i}.example",
+        profile: profile.to_json)
+      agent = Halite.provision_agent("dns-rt-#{i}", listener.id)
+      body = implant_checkin_body(agent_id: agent.id, key: agent.key)
+      ex = dns_shaped_exchange(listener.id, "10.3.1.#{i}", "000#{i}", body,
+        "rt#{i}.example", (0x6060 + i).to_u16,
+        qtype: qtype, rtype: rtype_name)
+      Halite::Wire.parse_checkin_reply(ex[:frame]).tasks.should be_empty
+
+      data_replies = ex[:replies].reject { |recs| recs.empty? }
+      data_replies.should_not be_empty
+      data_replies.each do |recs|
+        recs.each { |r| r.rtype.should eq rcode }
+        if width > 0 # A / AAAA: fixed-width records, char total in record 0
+          recs.each { |r| r.rdata.bytesize.should eq width }
+          total = (recs.first.rdata[0].to_i << 8) | recs.first.rdata[1].to_i
+          dns_shaped_chars(recs).size.should eq total
+        elsif rtype_name == "MX"
+          # MX rdata starts with the 16-bit preference (0).
+          recs.first.rdata[0].should eq 0_u8
+          recs.first.rdata[1].should eq 0_u8
+        elsif rtype_name == "NULL"
+          # One generic record per chunk, the chars verbatim.
+          recs.size.should eq 1
+          String.new(recs.first.rdata).should eq dns_shaped_chars(recs)
+        end
+      end
+    end
+  end
+
+  it "crypts the whole exchange when the profile enables crypt" do
+    key = shaped_crypt_key
+    profile_json = %({"dns":{"qtype":"CNAME","rtype":"same","encoding":"base64url"},"crypt":{"enabled":true,"mode":"aes","key":"#{key.hexstring}"}})
+    profile = Halite::Profile.parse(JSON.parse(profile_json), "dns")
+    listener = Halite.store.create_listener("spec-dns-crypt", "127.0.0.1", 39_350,
+      kind: "dns", domain: "crypt1.example", profile: profile.to_json)
+    agent = Halite.provision_agent("dns-crypt", listener.id)
+    body = implant_checkin_body(agent_id: agent.id, key: agent.key)
+
+    ex = dns_shaped_exchange(listener.id, "10.3.2.1", "cy01", body,
+      "crypt1.example", 0x6372_u16,
+      qtype: "CNAME", rtype: "same", encoding: "base64url",
+      crypt_mode: "aes", crypt_key: key)
+    Halite::Wire.parse_checkin_reply(ex[:frame]).tasks.should be_empty
+    # The wire chars are the CIPHERTEXT's encoding, not the frame's, and
+    # stay inside the base64url alphabet.
+    ex[:chars].should_not eq shaped_encode("base64url", ex[:frame])
+    ex[:chars].should match /\A[A-Za-z0-9_-]+\z/
+  end
+
+  it "supports sid_chars 0 (the shaped layout drops the sid label)" do
+    profile = Halite::Profile.parse(JSON.parse(%({"dns":{"sid_chars":0,"encoding":"hex"}})), "dns")
+    listener = Halite.store.create_listener("spec-dns-nosid", "127.0.0.1", 39_351,
+      kind: "dns", domain: "nosid.example", profile: profile.to_json)
+    agent = Halite.provision_agent("dns-nosid", listener.id)
+    body = implant_checkin_body(agent_id: agent.id, key: agent.key)
+
+    # An empty sid emits no sid label; the shaped name is
+    # <seq>.<data labels>.<zone> and the session keys on the client ip.
+    ex = dns_shaped_exchange(listener.id, "10.3.3.1", "", body,
+      "nosid.example", 0x6e30_u16, qtype: "TXT", encoding: "hex")
+    Halite::Wire.parse_checkin_reply(ex[:frame]).tasks.should be_empty
+  end
+
+  it "falls back to the legacy wire for pre-profile payloads" do
+    # A strongly shaped profile: prefixes, 8-char sid, hex, AAAA, tiny
+    # labels. A legacy query (4-char sid, no prefixes, QTYPE TXT, base32)
+    # misses the shaped layout everywhere and must still get the fixed
+    # legacy contract: a full TXT/base32 exchange.
+    profile_json = %({"dns":{"qtype":"AAAA","rtype":"same","encoding":"hex","label_max":10,"labels_per_query":1,"sid_chars":8,"prefix_labels":["a","b"]}})
+    profile = Halite::Profile.parse(JSON.parse(profile_json), "dns")
+    listener = Halite.store.create_listener("spec-dns-legacyfb", "127.0.0.1", 39_352,
+      kind: "dns", domain: "legacyfb.example", profile: profile.to_json)
+    agent = Halite.provision_agent("dns-legacyfb", listener.id)
+    body = implant_checkin_body(agent_id: agent.id, key: agent.key)
+
+    response = dns_exchange(listener.id, "10.3.4.1", "lg01", body, "legacyfb.example")
+    info = Halite::Wire.parse_checkin_reply(response)
+    info.sleep.should eq 30
+    info.jitter.should eq 20
+    info.tasks.should be_empty
+  end
+
+  it "reassembles a multi-chunk shaped upload with progress announcement" do
+    profile = Halite::Profile.parse(
+      JSON.parse(%({"dns":{"qtype":"TXT","encoding":"base32","label_max":10,"labels_per_query":2,"sid_chars":6,"prefix_labels":["q"]}})), "dns")
+    listener = Halite.store.create_listener("spec-dns-multi", "127.0.0.1", 39_353,
+      kind: "dns", domain: "multi.example", profile: profile.to_json)
+    agent = Halite.provision_agent("dns-multi", listener.id)
+    body = implant_checkin_body(agent_id: agent.id, key: agent.key,
+      os_info: JSON::Any.new({"hostname" => JSON::Any.new("x" * 200)}))
+
+    # 10-char labels x 2 = 20-char chunks: the padded identity spans many
+    # request chunks, so the driver announces the packet total ("pu") with
+    # the agent id — the shaped analogue of the legacy progress test.
+    ex = dns_shaped_exchange(listener.id, "10.3.5.1", "abcdef", body,
+      "multi.example", 0x6d75_u16, qtype: "TXT", label_max: 10,
+      labels_per_query: 2, prefixes: ["q"], announce_agent: agent.id)
+    info = Halite::Wire.parse_checkin_reply(ex[:frame])
+    info.sleep.should eq 30
+    info.tasks.should be_empty
+  end
+end
+
+describe "DNS shaping P3 (qtypes fallback, label-allocation mapping)" do
+  it "rides the qtypes fallback list and falls back to legacy outside it" do
+    profile_json = %({"dns":{"qtype":"TXT","rtype":"same","encoding":"base32","qtypes":["A"]}})
+    profile = Halite::Profile.parse(JSON.parse(profile_json), "dns")
+    listener = Halite.store.create_listener("spec-dns-qtypes", "127.0.0.1", 39_354,
+      kind: "dns", domain: "qtypes.example", profile: profile.to_json)
+    agent = Halite.provision_agent("dns-qtypes", listener.id)
+    body = implant_checkin_body(agent_id: agent.id, key: agent.key)
+
+    # A fallback qtype (dns.qtypes, dnscat2-style) rides the shaped
+    # layout: the server accepts it, rtype "same" follows the query, so
+    # the answer records are A-typed and the check-in processes.
+    ex = dns_shaped_exchange(listener.id, "10.3.8.1", "qt01", body,
+      "qtypes.example", 0x7174_u16, qtype: "A", rtype: "same")
+    Halite::Wire.parse_checkin_reply(ex[:frame]).tasks.should be_empty
+    ex[:replies].reject { |recs| recs.empty? }.each do |recs|
+      recs.each { |r| r.rtype.should eq 1_u16 } # A
+    end
+
+    # NULL is OUTSIDE the allowed set: the shaped layout does not line
+    # up, so the fixed legacy contract answers (always TXT records) —
+    # the driver asks for TXT explicitly to pin that.
+    ex2 = dns_shaped_exchange(listener.id, "10.3.8.2", "qt02", body,
+      "qtypes.example", 0x7175_u16, qtype: "NULL", rtype: "TXT")
+    Halite::Wire.parse_checkin_reply(ex2[:frame]).tasks.should be_empty
+    ex2[:replies].reject { |recs| recs.empty? }.each do |recs|
+      recs.each { |r| r.rtype.should eq 16_u16 } # TXT: the legacy answer
+    end
+  end
+
+  it "carries a mapped check-in as the bare component stream" do
+    profile_json = %({"dns":{"qtype":"TXT","encoding":"base32"},"mapping":{"checkin":{"identity":"data","os_info":"data","results":"data","uploads":"data","relays":"data"}}})
+    profile = Halite::Profile.parse(JSON.parse(profile_json), "dns")
+    listener = Halite.store.create_listener("spec-dns-map", "127.0.0.1", 39_355,
+      kind: "dns", domain: "map1.example", profile: profile.to_json)
+    agent = Halite.provision_agent("dns-map", listener.id)
+    frame = implant_checkin_body(agent_id: agent.id, key: agent.key,
+      os_info: JSON::Any.new({"hostname" => JSON::Any.new("mapped-pc")}),
+      results: [JSON::Any.new({"task_id" => JSON::Any.new(3_i64), "status" => JSON::Any.new("done")})])
+
+    # The mapped wire carries the components' TLV records with NO frame
+    # header (the canonical stream): the server re-wraps a fresh
+    # check-in frame at reassembly, so a processed reply is the proof.
+    stream = profile.dns_checkin_stream(frame)
+    stream.should_not eq frame
+    ex = dns_shaped_exchange(listener.id, "10.3.9.1", "mp01", stream,
+      "map1.example", 0x6d30_u16)
+    reply = Halite::Wire.parse_checkin_reply(ex[:frame])
+    reply.sleep.should eq 30
+    reply.tasks.should be_empty
+  end
+
+  it "reassembles a netbiosu-shaped stream up to the full request cap" do
+    # netbios IS hex (the CS name for it), so shaped reassembly must size
+    # its char cap at 2 chars/raw byte — base64's 4/3 sizing would
+    # silently truncate the stream past ~5.6KB raw and the shaped parse
+    # would fall back to legacy. 6.9KB raw -> ~13.8K encoded chars: over
+    # the old cap (11280), under the fixed one (16896 = (8192+256)*2+16)
+    # and under DNS_MAX_REQUEST itself (8192 raw).
+    profile_json = %({"dns":{"qtype":"TXT","encoding":"netbiosu"}})
+    profile = Halite::Profile.parse(JSON.parse(profile_json), "dns")
+    listener = Halite.store.create_listener("spec-dns-nb", "127.0.0.1", 39_356,
+      kind: "dns", domain: "nb.example", profile: profile.to_json)
+    agent = Halite.provision_agent("dns-nb", listener.id)
+    body = implant_checkin_body(agent_id: agent.id, key: agent.key,
+      os_info: JSON::Any.new({"hostname" => JSON::Any.new("u" * 6900)}))
+
+    ex = dns_shaped_exchange(listener.id, "10.3.10.1", "nb01", body,
+      "nb.example", 0x6e30_u16, encoding: "netbiosu")
+    reply = Halite::Wire.parse_checkin_reply(ex[:frame])
+    reply.sleep.should eq 30
+    reply.tasks.should be_empty
   end
 end
 

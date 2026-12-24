@@ -31,6 +31,7 @@ OUT   ?= $(BUILD)/geode.exe
 SRC = src/main.c src/util.c src/wire.c src/pic_api.c src/pic_alloc.c src/pic_fmt.c \
       src/pic_mem.c src/sleep.c src/sleep_mask.c src/sleep_cipher.c src/sleep_rop.c \
       src/transport.c \
+      src/profile.c src/wirecrypt.c \
       src/http.c src/tcp.c src/dns.c \
       src/tasks.c src/keylog.c src/pivot.c src/bof.c src/dotnet.c src/token.c
 OBJ = $(SRC:src/%.c=$(BUILD)/%.o)
@@ -173,8 +174,10 @@ $(BUILD)/sleep_mask.o $(PIC_BUILD)/sleep_mask.o: src/sleep_mask.c src/sleep_mask
 $(BUILD)/sleep_cipher.o $(PIC_BUILD)/sleep_cipher.o: src/sleep_cipher.c src/sleep_cipher.h src/sleep_modes.h
 $(BUILD)/sleep_rop.o $(PIC_BUILD)/sleep_rop.o: src/sleep_rop.c src/sleep_rop.h src/pic_api.h src/sleep_mask.h src/sleep_modes.h src/sleep_cipher.h
 $(BUILD)/transport.o $(PIC_BUILD)/transport.o: src/transport.c src/implant.h src/transport.h src/wire.h src/http.h src/tcp.h src/dns.h src/pic_api.h
-$(BUILD)/http.o $(PIC_BUILD)/http.o: src/http.c src/implant.h src/util.h src/transport.h src/wire.h src/http.h src/pic_api.h
-$(BUILD)/tcp.o $(PIC_BUILD)/tcp.o: src/tcp.c src/implant.h src/util.h src/transport.h src/wire.h src/tcp.h src/pic_api.h
+$(BUILD)/profile.o $(PIC_BUILD)/profile.o: src/profile.c src/profile.h src/wire.h src/pic_alloc.h
+$(BUILD)/wirecrypt.o $(PIC_BUILD)/wirecrypt.o: src/wirecrypt.c src/wirecrypt.h src/sleep_cipher.h src/sleep_modes.h
+$(BUILD)/http.o $(PIC_BUILD)/http.o: src/http.c src/implant.h src/util.h src/transport.h src/wire.h src/http.h src/pic_api.h src/profile.h src/wirecrypt.h
+$(BUILD)/tcp.o $(PIC_BUILD)/tcp.o: src/tcp.c src/implant.h src/util.h src/transport.h src/wire.h src/tcp.h src/pic_api.h src/profile.h src/wirecrypt.h
 $(BUILD)/dns.o $(PIC_BUILD)/dns.o: src/dns.c src/implant.h src/util.h src/transport.h src/wire.h src/dns.h src/pic_api.h
 $(BUILD)/tasks.o $(PIC_BUILD)/tasks.o: src/tasks.c src/implant.h src/util.h src/tasks.h src/bof.h src/dotnet.h src/keylog.h src/token.h src/wire.h src/pic_api.h src/pic_alloc.h src/pic_fmt.h
 $(BUILD)/keylog.o $(PIC_BUILD)/keylog.o: src/keylog.c src/keylog.h src/implant.h src/wire.h src/pic_api.h src/pic_alloc.h src/pic_fmt.h

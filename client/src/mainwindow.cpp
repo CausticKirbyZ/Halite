@@ -1,6 +1,7 @@
 #include "mainwindow.h"
 #include "palette.h"
 #include "uicommon.h"
+#include "uifmt.h"
 #include "windowframe.h"
 
 #include "filesbrowser.h"
@@ -132,16 +133,10 @@ MainWindow::MainWindow(QWidget *parent)
     connect(m_deletePayloadButton, &QPushButton::clicked, this, &MainWindow::deletePayload);
     connect(m_refreshBofsButton, &QPushButton::clicked, this, &MainWindow::refreshBofs);
     connect(m_uploadBofButton, &QPushButton::clicked, this, &MainWindow::uploadBof);
-    connect(m_runBofButton, &QPushButton::clicked, this, &MainWindow::runSelectedBof);
-    connect(m_deleteBofButton, &QPushButton::clicked, this, &MainWindow::deleteBof);
     connect(m_refreshDotnetsButton, &QPushButton::clicked, this,
             &MainWindow::refreshDotnets);
     connect(m_uploadDotnetButton, &QPushButton::clicked, this,
             &MainWindow::uploadDotnet);
-    connect(m_runDotnetButton, &QPushButton::clicked, this,
-            &MainWindow::runSelectedDotnet);
-    connect(m_deleteDotnetButton, &QPushButton::clicked, this,
-            &MainWindow::deleteDotnet);
     connect(m_agentsTable, &QTableWidget::currentCellChanged, this,
             &MainWindow::onAgentRowChanged);
     // Right-click quick actions on the agents table (process tree, file
@@ -339,6 +334,7 @@ MainWindow::MainWindow(QWidget *parent)
         notifySavedFile(path, QStringLiteral("payload saved to %1").arg(path));
     });
     connect(&m_api, &ApiClient::bofsReceived, this, &MainWindow::onBofsReceived);
+    connect(&m_api, &ApiClient::bofInfoReceived, this, &MainWindow::onBofInfoReceived);
     connect(&m_api, &ApiClient::bofUploaded, this, [this](const QJsonObject &bof) {
         appendConsole(QStringLiteral("bof uploaded: %1 (%2 bytes, sha256 %3)")
                           .arg(bof.value(QStringLiteral("name")).toString())
@@ -352,9 +348,13 @@ MainWindow::MainWindow(QWidget *parent)
         scheduleBofRefresh();
     });
     connect(&m_api, &ApiClient::dotnetsReceived, this, &MainWindow::onDotnetsReceived);
+    connect(&m_api, &ApiClient::dotnetInfoReceived, this, &MainWindow::onDotnetInfoReceived);
     connect(&m_api, &ApiClient::dotnetUploaded, this, [this](const QJsonObject &dotnet) {
-        appendConsole(QStringLiteral("dotnet uploaded: %1 (%2 bytes, sha256 %3)")
+        const QString version = dotnet.value(QStringLiteral("dotnet_version")).toString();
+        appendConsole(QStringLiteral("dotnet uploaded: %1 (%2, %3 bytes, sha256 %4)")
                           .arg(dotnet.value(QStringLiteral("name")).toString())
+                          .arg(version.isEmpty() ? QStringLiteral("version N/A")
+                                                 : QStringLiteral("version %1").arg(version))
                           .arg(QString::number(dotnet.value(QStringLiteral("size")).toDouble(),
                                                'f', 0))
                           .arg(dotnet.value(QStringLiteral("sha256")).toString()));
@@ -620,69 +620,55 @@ void MainWindow::buildUi()
     m_rightTabs->addTab(payloadsTab, QStringLiteral("Payloads"));
 
     // ---- BOFs tab: stored COFF objects (docs/protocol.md "BOFs"). Upload
-    // here, run on the selected implant via "Run on implant..." or the
-    // command bar's `bof <name-or-id>` — both ride the same task path, so
-    // the output lands in the console like any other command.
+    // here; right-click a row for Info / Delete / Run on implant. The
+    // command bar also accepts `bof <name-or-id>` — both ride the same task
+    // path, so the output lands in the console like any other command.
     QWidget *bofsTab = nullptr;
     auto *bofsLayout = beginTabPage(bofsTab);
 
     auto *bofButtons = new QHBoxLayout;
     m_refreshBofsButton = new QPushButton(QStringLiteral("Refresh"));
     m_uploadBofButton = new QPushButton(QStringLiteral("Upload..."));
-    m_runBofButton = new QPushButton(QStringLiteral("Run on implant..."));
-    m_deleteBofButton = new QPushButton(QStringLiteral("Delete"));
     bofButtons->addWidget(m_refreshBofsButton);
     bofButtons->addWidget(m_uploadBofButton);
     bofButtons->addStretch(1);
-    bofButtons->addWidget(m_runBofButton);
-    bofButtons->addWidget(m_deleteBofButton);
     bofsLayout->addLayout(bofButtons);
 
     m_bofsTable = makeDataTable({QStringLiteral("ID"), QStringLiteral("Name"),
                                  QStringLiteral("SHA256"),
                                  QStringLiteral("Size"),
                                  QStringLiteral("Created")});
+    m_bofsTable->setContextMenuPolicy(Qt::CustomContextMenu);
+    connect(m_bofsTable, &QTableWidget::customContextMenuRequested, this,
+            &MainWindow::showBofsMenu);
     bofsLayout->addWidget(m_bofsTable);
 
     m_rightTabs->addTab(bofsTab, QStringLiteral("BOFs"));
 
     // ---- Dotnet tab: stored .NET executables (docs/protocol.md "Dotnet").
-    // Upload here, run on the selected implant via "Run on implant..." or
-    // the command bar's `dotnet inline|subproc <name-or-id>` — the mode is
-    // explicit everywhere (inline = .NET Framework hosting in the implant,
-    // subproc = a spawned process); the combo beside the button picks it
-    // for the typed path.
+    // Upload here; right-click a row for Info / Delete / Run on implant.
+    // The command bar also accepts `dotnet inline|subproc
+    // <name[@version]-or-id>` — the mode is explicit everywhere (inline =
+    // .NET Framework hosting in the implant, subproc = a spawned process).
     QWidget *dotnetsTab = nullptr;
     auto *dotnetsLayout = beginTabPage(dotnetsTab);
 
     auto *dotnetButtons = new QHBoxLayout;
     m_refreshDotnetsButton = new QPushButton(QStringLiteral("Refresh"));
     m_uploadDotnetButton = new QPushButton(QStringLiteral("Upload..."));
-    m_dotnetModeCombo = new QComboBox;
-    m_dotnetModeCombo->addItem(QStringLiteral("inline"),
-                               QStringLiteral("inline"));
-    m_dotnetModeCombo->addItem(QStringLiteral("subproc"),
-                               QStringLiteral("subproc"));
-    m_dotnetModeCombo->setToolTip(QStringLiteral(
-        "Execution mode for \"Run on implant...\":\n"
-        "inline hosts .NET Framework 4.x assemblies in the implant "
-        "process (mscoree);\nsubproc spawns the executable as a normal "
-        "process (any launchable\nexe: Framework, single-file modern .NET, "
-        "native)."));
-    m_runDotnetButton = new QPushButton(QStringLiteral("Run on implant..."));
-    m_deleteDotnetButton = new QPushButton(QStringLiteral("Delete"));
     dotnetButtons->addWidget(m_refreshDotnetsButton);
     dotnetButtons->addWidget(m_uploadDotnetButton);
-    dotnetButtons->addWidget(m_dotnetModeCombo);
     dotnetButtons->addStretch(1);
-    dotnetButtons->addWidget(m_runDotnetButton);
-    dotnetButtons->addWidget(m_deleteDotnetButton);
     dotnetsLayout->addLayout(dotnetButtons);
 
     m_dotnetsTable = makeDataTable({QStringLiteral("ID"), QStringLiteral("Name"),
                                     QStringLiteral("SHA256"),
                                     QStringLiteral("Size"),
-                                    QStringLiteral("Created")});
+                                    QStringLiteral("Created"),
+                                    QStringLiteral(".net version")});
+    m_dotnetsTable->setContextMenuPolicy(Qt::CustomContextMenu);
+    connect(m_dotnetsTable, &QTableWidget::customContextMenuRequested, this,
+            &MainWindow::showDotnetsMenu);
     dotnetsLayout->addWidget(m_dotnetsTable);
 
     m_rightTabs->addTab(dotnetsTab, QStringLiteral("Dotnet"));
@@ -2099,7 +2085,7 @@ const CommandSpec commandSpecs[] = {
     {"bof", "bof <name-or-id> [args...]",
      "run a stored BOF (COFF object file) in the implant; manage "
      "objects in the BOFs tab; Tab completes stored names"},
-    {"dotnet", "dotnet inline|subproc <name-or-id> [args...]",
+    {"dotnet", "dotnet inline|subproc <name[@version]-or-id> [args...]",
      "run a stored .NET executable on the implant. inline hosts .NET "
      "Framework 4.x assemblies in the implant process (mscoree); "
      "subproc spawns the executable as a normal process. Manage files "
@@ -2778,33 +2764,45 @@ void MainWindow::parseCommand(const QString &line, const QString &agentId,
         if (tokens.isEmpty() ||
             (tokens.first() != QLatin1String("inline") &&
              tokens.first() != QLatin1String("subproc"))) {
-            say(QStringLiteral("usage: dotnet inline|subproc <name-or-id> [args...]"));
+            say(QStringLiteral("usage: dotnet inline|subproc <name[@version]-or-id> [args...]"));
             return;
         }
         const QString mode = tokens.first();
         if (tokens.size() < 2) {
-            say(QStringLiteral("usage: dotnet inline|subproc <name-or-id> [args...] — "
+            say(QStringLiteral("usage: dotnet inline|subproc <name[@version]-or-id> [args...] — "
                                "or select a file in the Dotnet tab"));
             return;
         }
-        // Resolve <name-or-id> to a stored dotnet id. Numeric tokens are
-        // ids (the server re-checks the row at creation); anything else
-        // is a name looked up in the cached list — a miss asks for a
+        // Resolve <name[@version]-or-id> to a stored dotnet id. Numeric
+        // tokens are ids (the server re-checks the row at creation);
+        // anything else is a cached name, optionally qualified with its
+        // .NET version when the same tool is stored for several runtimes.
+        // A bare name still matches the first cached row; a miss asks for a
         // refresh so a just-uploaded file resolves on the second try.
         const QString source = tokens.at(1);
         bool ok = false;
         const qint64 dotnetId = source.toLongLong(&ok);
         qint64 resolvedId = ok && dotnetId > 0 ? dotnetId : 0;
         QString resolvedName;
+        const int separator = source.lastIndexOf(QLatin1Char('@'));
+        const QString sourceName = separator < 0 ? source : source.left(separator);
+        const QString sourceVersion = separator < 0 ? QString() : source.mid(separator + 1);
         if (resolvedId == 0) {
             for (const QJsonValue &value : m_dotnets) {
                 const QJsonObject dotnet = value.toObject();
-                if (dotnet.value(QStringLiteral("name")).toString() != source) {
+                if (dotnet.value(QStringLiteral("name")).toString() != sourceName) {
+                    continue;
+                }
+                const QString version =
+                    dotnet.value(QStringLiteral("dotnet_version")).toString();
+                if (!sourceVersion.isEmpty() && version != sourceVersion) {
                     continue;
                 }
                 resolvedId = static_cast<qint64>(
                     dotnet.value(QStringLiteral("id")).toDouble());
-                resolvedName = source;
+                resolvedName = separator < 0
+                                   ? source
+                                   : sourceName + QLatin1Char('@') + sourceVersion;
                 break;
             }
         }
@@ -3633,9 +3631,9 @@ bool MainWindow::eventFilter(QObject *watched, QEvent *event)
 
             // "dotnet <TAB>": the same first/second-argument completion
             // as bof, one token further along - argument 1 is the mode
-            // (inline | subproc), argument 2 a stored file name from the
-            // cached Dotnet list. Later tokens are the file's own args,
-            // which have no enumerable source.
+            // (inline | subproc), argument 2 a version-qualified stored
+            // file name from the cached Dotnet list. Later tokens are the
+            // file's own args, which have no enumerable source.
             if (firstWord == QLatin1String("dotnet") && space >= 0) {
                 const QString between = text.mid(space + 1, argStart - space - 1);
                 const QString betweenTrimmed = between.trimmed();
@@ -3653,11 +3651,16 @@ bool MainWindow::eventFilter(QObject *watched, QEvent *event)
                         }
                     } else {
                         for (const QJsonValue &value : m_dotnets) {
-                            const QString name = value.toObject()
-                                                     .value(QStringLiteral("name"))
-                                                     .toString();
-                            if (name.startsWith(token, Qt::CaseInsensitive)) {
-                                matches.append(name);
+                            const QJsonObject dotnet = value.toObject();
+                            QString candidate = dotnet.value(QStringLiteral("name"))
+                                                  .toString();
+                            const QString version =
+                                dotnet.value(QStringLiteral("dotnet_version")).toString();
+                            if (!version.isEmpty()) {
+                                candidate += QLatin1Char('@') + version;
+                            }
+                            if (candidate.startsWith(token, Qt::CaseInsensitive)) {
+                                matches.append(candidate);
                             }
                         }
                     }
@@ -4464,9 +4467,9 @@ void MainWindow::showPayloadDetails(const QJsonObject &payload)
 // ------------------------------------------------------- artifact libraries
 //
 // The BOFs and Dotnet tabs (docs/protocol.md "BOFs"/"Dotnet") are the
-// same flow over different stored resources: a records table, an
-// upload button, a Run-on-implant button, a delete button and a
-// selection debug line. Plan §3.4 keeps ONE implementation of that flow
+// same flow over different stored resources: a records table, an upload
+// button, right-click row actions, and a selection debug line. Plan §3.4
+// keeps ONE implementation of that flow
 // (the *Artifact methods below), parameterised by the ArtifactLibrary
 // descriptor; bofLibrary()/dotnetLibrary() are the per-resource
 // parameter table — everything the two flows do differently (file
@@ -4498,7 +4501,7 @@ MainWindow::ArtifactLibrary MainWindow::bofLibrary()
     return lib;
 }
 
-MainWindow::ArtifactLibrary MainWindow::dotnetLibrary()
+MainWindow::ArtifactLibrary MainWindow::dotnetLibrary(const QString &mode)
 {
     ArtifactLibrary lib;
     lib.table = m_dotnetsTable;
@@ -4511,28 +4514,28 @@ MainWindow::ArtifactLibrary MainWindow::dotnetLibrary()
     lib.runHint = QStringLiteral("'dotnet inline %1' (or subproc) on the selected implant");
     lib.recordNoun = QStringLiteral("file");
     lib.upload = [this](const QString &name, const QByteArray &raw) {
-        // Name uniqueness is enforced server-side; .NET uploads have NO
-        // size cap (docs/protocol.md "Dotnet"). Rejections surface as
-        // apiError lines.
+        // Name uniqueness is enforced server-side per (name, .NET version);
+        // .NET uploads have NO size cap (docs/protocol.md "Dotnet").
+        // Rejections surface as apiError lines.
         m_api.uploadDotnet(name, raw);
     };
     lib.remove = [this](qint64 dotnetId) { m_api.deleteDotnet(dotnetId); };
-    lib.runCommand = [this](const QJsonObject &dotnet) {
+    lib.runCommand = [this, mode](const QJsonObject &dotnet) {
         // `dotnet <mode> <id>` — the execution mode is ALWAYS explicit
-        // (inline|subproc); the toolbar combo beside the Run button picks
-        // it (docs/protocol.md "Dotnet").
-        const QString mode = m_dotnetModeCombo->currentData().toString();
+        // (inline|subproc); the run dialog picks it (docs/protocol.md
+        // "Dotnet"). The id is unambiguous even when several versions of
+        // one tool name are stored.
         return QStringLiteral("dotnet %1 %2")
             .arg(mode, QString::number(dotnet.value(QStringLiteral("id")).toDouble(),
-                                                   'f', 0));
+                                                 'f', 0));
     };
     return lib;
 }
 
-// Both libraries show the same five columns (ID/Name/SHA256/Size/
-// Created) over the same record shape, so the population logic is
-// identical — only the table differs.
-void MainWindow::populateArtifactTable(QTableWidget *table, const QJsonArray &records)
+// BOFs use the five original columns. Dotnet adds a sixth, .net version
+// column; the population logic is otherwise identical.
+void MainWindow::populateArtifactTable(QTableWidget *table, const QJsonArray &records,
+                                       bool includeDotnetVersion)
 {
     table->setRowCount(static_cast<int>(records.size()));
     int row = 0;
@@ -4548,15 +4551,21 @@ void MainWindow::populateArtifactTable(QTableWidget *table, const QJsonArray &re
         table->setItem(row, 1,
                          new QTableWidgetItem(record.value(QStringLiteral("name")).toString()));
         const QString sha = record.value(QStringLiteral("sha256")).toString();
-        auto *shaItem = new QTableWidgetItem(sha.left(16));
-        shaItem->setToolTip(sha); // elided; the full digest on hover
-        table->setItem(row, 2, shaItem);
+        // Both artifact libraries show the full digest; the row's cached
+        // record and selection debug line keep it available too.
+        table->setItem(row, 2, new QTableWidgetItem(sha));
         table->setItem(
             row, 3,
             new QTableWidgetItem(QString::number(record.value(QStringLiteral("size")).toDouble(),
                                                  'f', 0)));
         table->setItem(row, 4,
                          new QTableWidgetItem(record.value(QStringLiteral("created_at")).toString()));
+        if (includeDotnetVersion) {
+            const QString version =
+                record.value(QStringLiteral("dotnet_version")).toString();
+            table->setItem(row, 5, new QTableWidgetItem(
+                                       version.isEmpty() ? QStringLiteral("N/A") : version));
+        }
         row++;
     }
 }
@@ -4602,8 +4611,8 @@ void MainWindow::uploadArtifact(const ArtifactLibrary &lib)
         showStatusMessage(lib.emptyFileMessage, kStatusNoticeMs);
         return;
     }
-    // Name after the file. Rejections — duplicate names, and for BOFs
-    // the 1 MiB cap (.NET has none; docs/protocol.md) — surface as
+    // Name after the file. Rejections — duplicate name/version pairs, and for
+    // BOFs the 1 MiB cap (.NET has none; docs/protocol.md) — surface as
     // apiError lines from the API client.
     lib.upload(QFileInfo{path}.fileName(), raw);
     showStatusMessage(QStringLiteral("uploading %1...").arg(QFileInfo{path}.fileName()),
@@ -4674,10 +4683,10 @@ void MainWindow::onArtifactRowChanged(const ArtifactLibrary &lib, int row)
 
 // -------------------------------------------------------------------- bofs
 //
-// Stored COFF objects (docs/protocol.md "BOFs"). Upload manages the
-// server-side library; running rides the normal task path, so the "Run on
-// implant..." button simply synthesises the `bof <id>` command line —
-// echo, dispatch matching and console rendering come free.
+// Stored COFF objects (docs/protocol.md "BOFs"). Upload, Info, Delete and
+// Run-on-implant all live in the table's right-click menu; the toolbar
+// keeps only Refresh / Upload. Run asks for the target agent id, then rides
+// the normal typed-command path (`bof <id>`).
 
 void MainWindow::refreshBofs()
 {
@@ -4699,9 +4708,268 @@ void MainWindow::uploadBof()
     uploadArtifact(bofLibrary());
 }
 
+void MainWindow::showBofsMenu(const QPoint &pos)
+{
+    QTableWidgetItem *item = m_bofsTable->itemAt(pos);
+    if (!item) {
+        return;
+    }
+    // The menu applies to the row under the cursor: select it first so the
+    // shared delete/run flows target the right record.
+    m_bofsTable->setCurrentCell(item->row(), 0);
+    const QJsonObject record = selectedArtifactRecord(m_bofsTable);
+    const qint64 id = static_cast<qint64>(record.value(QStringLiteral("id")).toDouble());
+
+    QMenu menu(this);
+    auto *infoAction = menu.addAction(QStringLiteral("Info"));
+    infoAction->setToolTip(QStringLiteral("Parsed COFF info: header, sections, symbols, imports and relocations"));
+    connect(infoAction, &QAction::triggered, this, [this, id]() {
+        m_api.getBofInfo(id);
+    });
+    auto *deleteAction = menu.addAction(QStringLiteral("Delete"));
+    connect(deleteAction, &QAction::triggered, this, &MainWindow::deleteBof);
+    auto *runAction = menu.addAction(QStringLiteral("Run on implant..."));
+    runAction->setToolTip(QStringLiteral("Choose the target agent id"));
+    connect(runAction, &QAction::triggered, this, &MainWindow::runSelectedBof);
+    menu.exec(m_bofsTable->viewport()->mapToGlobal(pos));
+}
+
+void MainWindow::onBofInfoReceived(qint64, const QJsonObject &info)
+{
+    showBofInfo(info);
+}
+
+void MainWindow::showBofInfo(const QJsonObject &info)
+{
+    const QJsonObject bof = info.value(QStringLiteral("bof")).toObject();
+    const QJsonObject coff = info.value(QStringLiteral("coff")).toObject();
+    const QString name = bof.value(QStringLiteral("name")).toString();
+
+    QDialog dialog(this);
+    dialog.setObjectName(QStringLiteral("bofInfoDialog"));
+    frameDialog(&dialog, QStringLiteral("COFF info — %1").arg(name));
+
+    auto *tabs = new QTabWidget;
+    tabs->setMinimumSize(760, 460);
+
+    // Same read-only table-tab treatment as the Dotnet info dialog.
+    auto addTableTab = [&](const QString &title, const QStringList &headers,
+                           const QList<QStringList> &rows, const QString &emptyText) {
+        auto *page = new QWidget;
+        auto *layout = new QVBoxLayout(page);
+        auto *table = new QTableWidget(static_cast<int>(rows.size()),
+                                       static_cast<int>(headers.size()));
+        table->setHorizontalHeaderLabels(headers);
+        table->setEditTriggers(QAbstractItemView::NoEditTriggers);
+        table->setSelectionBehavior(QAbstractItemView::SelectRows);
+        table->horizontalHeader()->setStretchLastSection(true);
+        table->verticalHeader()->setVisible(false);
+        if (rows.isEmpty()) {
+            showTableEmptyState(table, emptyText);
+        } else {
+            for (int row = 0; row < rows.size(); ++row) {
+                for (int column = 0; column < static_cast<int>(rows.at(row).size()); ++column) {
+                    table->setItem(row, column, new QTableWidgetItem(rows.at(row).at(column)));
+                }
+            }
+            table->resizeColumnsToContents();
+        }
+        layout->setContentsMargins(0, 0, 0, 0);
+        layout->addWidget(table);
+        tabs->addTab(page, title);
+    };
+
+    const auto hex = [](const QJsonValue &value) {
+        return QStringLiteral("0x%1")
+            .arg(QString::number(value.toVariant().toLongLong(), 16).toUpper());
+    };
+    const auto number = [](const QJsonValue &value) {
+        return QString::number(value.toVariant().toLongLong(), 'f', 0);
+    };
+
+    QList<QStringList> summary;
+    summary << QStringList{QStringLiteral("ID"), number(bof.value(QStringLiteral("id")))}
+            << QStringList{QStringLiteral("Name"), name}
+            << QStringList{QStringLiteral("Size"),
+                           QStringLiteral("%1 (%2)")
+                               .arg(humanSize(static_cast<qint64>(bof.value(QStringLiteral("size")).toDouble())),
+                                    exactBytesText(static_cast<qint64>(bof.value(QStringLiteral("size")).toDouble())))}
+            << QStringList{QStringLiteral("Created"), bof.value(QStringLiteral("created_at")).toString()}
+            << QStringList{QStringLiteral("SHA256"), bof.value(QStringLiteral("sha256")).toString()};
+    if (coff.value(QStringLiteral("valid")).toBool()) {
+        summary << QStringList{QStringLiteral("Machine"), coff.value(QStringLiteral("machine")).toString()}
+                << QStringList{QStringLiteral("Loader supported"),
+                               coff.value(QStringLiteral("loader_supported")).toBool() ? QStringLiteral("yes — x64 COFF") : QStringLiteral("no — implant loader accepts x64 only")}
+                << QStringList{QStringLiteral("Timestamp"), coff.value(QStringLiteral("timestamp_utc")).toString()}
+                << QStringList{QStringLiteral("Characteristics"), hex(coff.value(QStringLiteral("characteristics")))}
+                << QStringList{QStringLiteral("Optional header size"), number(coff.value(QStringLiteral("size_of_optional_header")))}
+                << QStringList{QStringLiteral("Sections"), number(coff.value(QStringLiteral("number_of_sections")))}
+                << QStringList{QStringLiteral("Symbols"), number(coff.value(QStringLiteral("number_of_symbols")))}
+                << QStringList{QStringLiteral("Imports"), number(coff.value(QStringLiteral("number_of_imports")))}
+                << QStringList{QStringLiteral("Relocations"), number(coff.value(QStringLiteral("number_of_relocations")))}
+                << QStringList{QStringLiteral("Image size"), number(coff.value(QStringLiteral("image_size")))}
+                << QStringList{QStringLiteral("go entry point"),
+                               coff.value(QStringLiteral("has_go_entry")).toBool() ? QStringLiteral("yes") : QStringLiteral("no")};
+        const QJsonObject entry = coff.value(QStringLiteral("entry_point")).toObject();
+        if (!entry.isEmpty()) {
+            summary << QStringList{QStringLiteral("Entry section"), number(entry.value(QStringLiteral("section")))}
+                    << QStringList{QStringLiteral("Entry value"), number(entry.value(QStringLiteral("value")))};
+        }
+    } else {
+        summary << QStringList{QStringLiteral("COFF parse"), QStringLiteral("failed or not a COFF object")};
+    }
+    addTableTab(QStringLiteral("Summary"), {QStringLiteral("Field"), QStringLiteral("Value")},
+                summary, QStringLiteral("No summary"));
+
+    QList<QStringList> symbolRows;
+    const QJsonArray symbols = coff.value(QStringLiteral("symbols")).toArray();
+    for (const QJsonValue &value : symbols) {
+        const QJsonObject symbol = value.toObject();
+        symbolRows << QStringList{
+            number(symbol.value(QStringLiteral("index"))),
+            symbol.value(QStringLiteral("name")).toString(),
+            number(symbol.value(QStringLiteral("section"))),
+            symbol.value(QStringLiteral("section_name")).toString(),
+            number(symbol.value(QStringLiteral("value"))),
+            number(symbol.value(QStringLiteral("type"))),
+            symbol.value(QStringLiteral("storage_name")).toString()};
+    }
+    addTableTab(QStringLiteral("Symbols"),
+                {QStringLiteral("Index"), QStringLiteral("Name"), QStringLiteral("Section"),
+                 QStringLiteral("Section name"), QStringLiteral("Value"),
+                 QStringLiteral("Type"), QStringLiteral("Storage")},
+                symbolRows, QStringLiteral("No symbols"));
+
+    QList<QStringList> importRows;
+    const QJsonArray imports = coff.value(QStringLiteral("imports")).toArray();
+    for (const QJsonValue &value : imports) {
+        const QJsonObject import = value.toObject();
+        importRows << QStringList{
+            import.value(QStringLiteral("name")).toString(),
+            number(import.value(QStringLiteral("value"))),
+            number(import.value(QStringLiteral("type")))};
+    }
+    addTableTab(QStringLiteral("Imports"),
+                {QStringLiteral("Name"), QStringLiteral("Value"), QStringLiteral("Type")},
+                importRows, QStringLiteral("No undefined imports"));
+
+    QList<QStringList> sectionRows;
+    const QJsonArray sections = coff.value(QStringLiteral("sections")).toArray();
+    for (const QJsonValue &value : sections) {
+        const QJsonObject section = value.toObject();
+        sectionRows << QStringList{
+            section.value(QStringLiteral("name")).toString(),
+            number(section.value(QStringLiteral("virtual_size"))),
+            number(section.value(QStringLiteral("virtual_address"))),
+            number(section.value(QStringLiteral("size_of_raw_data"))),
+            hex(section.value(QStringLiteral("pointer_to_raw_data"))),
+            hex(section.value(QStringLiteral("pointer_to_relocations"))),
+            number(section.value(QStringLiteral("number_of_relocations"))),
+            number(section.value(QStringLiteral("number_of_line_numbers"))),
+            hex(section.value(QStringLiteral("characteristics"))),
+            number(section.value(QStringLiteral("layout_offset")))};
+    }
+    addTableTab(QStringLiteral("Sections"),
+                {QStringLiteral("Name"), QStringLiteral("VSize"), QStringLiteral("VAddr"),
+                 QStringLiteral("Raw size"), QStringLiteral("Raw pointer"),
+                 QStringLiteral("Reloc pointer"), QStringLiteral("Relocs"),
+                 QStringLiteral("Lines"), QStringLiteral("Characteristics"),
+                 QStringLiteral("Layout offset")},
+                sectionRows, QStringLiteral("No sections"));
+
+    QList<QStringList> relocationRows;
+    const QJsonArray relocations = coff.value(QStringLiteral("relocations")).toArray();
+    for (const QJsonValue &value : relocations) {
+        const QJsonObject relocation = value.toObject();
+        relocationRows << QStringList{
+            relocation.value(QStringLiteral("section")).toString(),
+            number(relocation.value(QStringLiteral("offset"))),
+            number(relocation.value(QStringLiteral("type"))),
+            relocation.value(QStringLiteral("type_name")).toString(),
+            number(relocation.value(QStringLiteral("symbol_index"))),
+            relocation.value(QStringLiteral("symbol")).toString()};
+    }
+    addTableTab(QStringLiteral("Relocations"),
+                {QStringLiteral("Section"), QStringLiteral("Offset"),
+                 QStringLiteral("Type"), QStringLiteral("Type name"),
+                 QStringLiteral("Symbol index"), QStringLiteral("Symbol")},
+                relocationRows, QStringLiteral("No relocations"));
+
+    auto *buttons = new QDialogButtonBox(QDialogButtonBox::Close);
+    buttons->button(QDialogButtonBox::Close)->setDefault(true);
+    connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::accept);
+
+    auto *root = new QVBoxLayout(&dialog);
+    root->addWidget(tabs);
+    root->addWidget(buttons);
+    dialog.resize(840, 560);
+    dialog.exec();
+}
+
 void MainWindow::runSelectedBof()
 {
-    runSelectedArtifact(bofLibrary());
+    const QJsonObject record = selectedArtifactRecord(m_bofsTable);
+    if (!requireSelection(statusMessageSink(), !record.isEmpty(),
+                          QStringLiteral("a BOF"))) {
+        return;
+    }
+
+    QDialog dialog(this);
+    dialog.setObjectName(QStringLiteral("bofRunDialog"));
+    frameDialog(&dialog, QStringLiteral("Run BOF"));
+
+    auto *form = new QFormLayout;
+    auto *fileLabel = new QLabel(QStringLiteral("%1  (#%2)")
+                                     .arg(record.value(QStringLiteral("name")).toString(),
+                                          QString::number(record.value(QStringLiteral("id")).toDouble(), 'f', 0)));
+    fileLabel->setTextInteractionFlags(Qt::TextSelectableByMouse);
+    fileLabel->setWordWrap(true);
+    form->addRow(QStringLiteral("Object"), fileLabel);
+
+    auto *agentEdit = new QLineEdit;
+    agentEdit->setObjectName(QStringLiteral("bofRunAgentEdit"));
+    agentEdit->setText(m_selectedAgentId);
+    agentEdit->setPlaceholderText(QStringLiteral("agent id"));
+    agentEdit->setToolTip(QStringLiteral("The implant that receives the bof task"));
+    form->addRow(QStringLiteral("Agent id"), agentEdit);
+
+    auto *hint = new QLabel(QStringLiteral(
+        "The stored object's raw bytes ride to the implant when the task "
+        "dispatches. Command-bar arguments can add a bof_pack schema and "
+        "typed argv."));
+    hint->setWordWrap(true);
+
+    auto *buttons = makeOkCancelBox(&dialog);
+    buttons->button(QDialogButtonBox::Ok)->setObjectName(QStringLiteral("bofRunOkButton"));
+    buttons->button(QDialogButtonBox::Cancel)->setObjectName(QStringLiteral("bofRunCancelButton"));
+    connect(buttons, &QDialogButtonBox::accepted, &dialog, &QDialog::accept);
+
+    auto *root = new QVBoxLayout(&dialog);
+    root->addLayout(form);
+    root->addWidget(hint);
+    root->addWidget(buttons);
+
+    if (dialog.exec() != QDialog::Accepted) {
+        return;
+    }
+
+    const QString agentId = agentEdit->text().trimmed();
+    if (agentId.isEmpty()) {
+        showStatusMessage(QStringLiteral("enter an agent id"), kStatusGuardMs);
+        return;
+    }
+    if (agentId != m_selectedAgentId) {
+        selectAgentRow(agentId);
+        if (selectedAgentId() != agentId) {
+            scheduleAgentRefresh();
+            showStatusMessage(QStringLiteral("unknown agent '%1'").arg(agentId),
+                              kStatusGuardMs);
+            return;
+        }
+    }
+    // Back through the typed-command path so the dispatch is echoed and
+    // registered exactly like `bof <id>`.
+    runCommandLine(bofLibrary().runCommand(record));
 }
 
 void MainWindow::deleteBof()
@@ -4716,11 +4984,10 @@ void MainWindow::onBofRowChanged(int row, int)
 
 // ------------------------------------------------------------------ dotnets
 //
-// Stored .NET executables (docs/protocol.md "Dotnet"). The upload side
-// manages the server-side library exactly like the bofs; the run side
-// differs in one respect - the execution mode is ALWAYS explicit
-// (`dotnet inline|subproc <name-or-id>`), so the "Run on implant..."
-// button synthesises the command from the mode combo next to it.
+// Stored .NET executables (docs/protocol.md "Dotnet"). Upload, Info,
+// Delete and Run-on-implant all live in the table's right-click menu; the
+// toolbar keeps only Refresh / Upload. Run asks for the explicit execution
+// mode and target agent id, then rides the normal typed-command path.
 
 void MainWindow::refreshDotnets()
 {
@@ -4734,7 +5001,7 @@ void MainWindow::onDotnetsReceived(const QJsonArray &dotnets)
 {
     m_dotnets = dotnets; // cached for the `dotnet <mode> <name>` resolution
     updateStatusCounts();
-    populateArtifactTable(m_dotnetsTable, dotnets);
+    populateArtifactTable(m_dotnetsTable, dotnets, true);
 }
 
 void MainWindow::uploadDotnet()
@@ -4742,9 +5009,295 @@ void MainWindow::uploadDotnet()
     uploadArtifact(dotnetLibrary());
 }
 
+void MainWindow::showDotnetsMenu(const QPoint &pos)
+{
+    QTableWidgetItem *item = m_dotnetsTable->itemAt(pos);
+    if (!item) {
+        return;
+    }
+    // The menu applies to the row under the cursor: select it first so the
+    // shared delete/run flows target the right record.
+    m_dotnetsTable->setCurrentCell(item->row(), 0);
+    const QJsonObject record = selectedArtifactRecord(m_dotnetsTable);
+    const qint64 id = static_cast<qint64>(record.value(QStringLiteral("id")).toDouble());
+
+    QMenu menu(this);
+    auto *infoAction = menu.addAction(QStringLiteral("Info"));
+    infoAction->setToolTip(QStringLiteral("Parsed PE info: headers, sections, imports, exports and .NET metadata"));
+    connect(infoAction, &QAction::triggered, this, [this, id]() {
+        m_api.getDotnetInfo(id);
+    });
+    auto *deleteAction = menu.addAction(QStringLiteral("Delete"));
+    connect(deleteAction, &QAction::triggered, this, &MainWindow::deleteDotnet);
+    auto *runAction = menu.addAction(QStringLiteral("Run on implant..."));
+    runAction->setToolTip(QStringLiteral("Choose the execution mode and target agent id"));
+    connect(runAction, &QAction::triggered, this, &MainWindow::runSelectedDotnet);
+    menu.exec(m_dotnetsTable->viewport()->mapToGlobal(pos));
+}
+
+void MainWindow::onDotnetInfoReceived(qint64, const QJsonObject &info)
+{
+    showDotnetInfo(info);
+}
+
+void MainWindow::showDotnetInfo(const QJsonObject &info)
+{
+    const QJsonObject dotnet = info.value(QStringLiteral("dotnet")).toObject();
+    const QJsonObject pe = info.value(QStringLiteral("pe")).toObject();
+    const QString name = dotnet.value(QStringLiteral("name")).toString();
+    const qint64 id = static_cast<qint64>(dotnet.value(QStringLiteral("id")).toDouble());
+
+    QDialog dialog(this);
+    dialog.setObjectName(QStringLiteral("dotnetInfoDialog"));
+    frameDialog(&dialog, QStringLiteral("PE info — %1").arg(name));
+
+    auto *tabs = new QTabWidget;
+    tabs->setMinimumSize(760, 460);
+
+    // One table-tab builder keeps the six pages visually identical. Empty
+    // pages use the shared centered empty state rather than a blank grid.
+    auto addTableTab = [&](const QString &title, const QStringList &headers,
+                           const QList<QStringList> &rows, const QString &emptyText) {
+        auto *page = new QWidget;
+        auto *layout = new QVBoxLayout(page);
+        auto *table = new QTableWidget(static_cast<int>(rows.size()),
+                                       static_cast<int>(headers.size()));
+        table->setHorizontalHeaderLabels(headers);
+        table->setEditTriggers(QAbstractItemView::NoEditTriggers);
+        table->setSelectionBehavior(QAbstractItemView::SelectRows);
+        table->horizontalHeader()->setStretchLastSection(true);
+        table->verticalHeader()->setVisible(false);
+        if (rows.isEmpty()) {
+            showTableEmptyState(table, emptyText);
+        } else {
+            for (int row = 0; row < rows.size(); ++row) {
+                for (int column = 0; column < static_cast<int>(rows.at(row).size()); ++column) {
+                    table->setItem(row, column, new QTableWidgetItem(rows.at(row).at(column)));
+                }
+            }
+            table->resizeColumnsToContents();
+        }
+        layout->setContentsMargins(0, 0, 0, 0);
+        layout->addWidget(table);
+        tabs->addTab(page, title);
+    };
+
+    const auto hex = [](const QJsonValue &value) {
+        return QStringLiteral("0x%1")
+            .arg(QString::number(value.toVariant().toLongLong(), 16).toUpper());
+    };
+    const auto number = [](const QJsonValue &value) {
+        return QString::number(value.toVariant().toLongLong(), 'f', 0);
+    };
+
+    QList<QStringList> summary;
+    summary << QStringList{QStringLiteral("ID"), number(dotnet.value(QStringLiteral("id")))}
+            << QStringList{QStringLiteral("Name"), name}
+            << QStringList{QStringLiteral(".NET version"),
+                           dotnet.value(QStringLiteral("dotnet_version")).toString().isEmpty()
+                               ? QStringLiteral("N/A")
+                               : dotnet.value(QStringLiteral("dotnet_version")).toString()}
+            << QStringList{QStringLiteral("Size"),
+                           QStringLiteral("%1 (%2)")
+                               .arg(humanSize(static_cast<qint64>(dotnet.value(QStringLiteral("size")).toDouble())),
+                                    exactBytesText(static_cast<qint64>(dotnet.value(QStringLiteral("size")).toDouble())))}
+            << QStringList{QStringLiteral("Created"), dotnet.value(QStringLiteral("created_at")).toString()}
+            << QStringList{QStringLiteral("SHA256"), dotnet.value(QStringLiteral("sha256")).toString()};
+    if (pe.value(QStringLiteral("valid")).toBool()) {
+        summary << QStringList{QStringLiteral("PE format"), pe.value(QStringLiteral("optional_format")).toString()}
+                << QStringList{QStringLiteral("Machine"), pe.value(QStringLiteral("machine")).toString()}
+                << QStringList{QStringLiteral("Managed"), pe.value(QStringLiteral("managed")).toBool() ? QStringLiteral("yes") : QStringLiteral("no")}
+                << QStringList{QStringLiteral("Subsystem"), pe.value(QStringLiteral("subsystem_name")).toString()}
+                << QStringList{QStringLiteral("Timestamp"), pe.value(QStringLiteral("timestamp_utc")).toString()}
+                << QStringList{QStringLiteral("Entry point"), hex(pe.value(QStringLiteral("entry_point_rva")))}
+                << QStringList{QStringLiteral("Image base"), hex(pe.value(QStringLiteral("image_base")))}
+                << QStringList{QStringLiteral("Size of image"), number(pe.value(QStringLiteral("size_of_image")))}
+                << QStringList{QStringLiteral("Sections"), number(pe.value(QStringLiteral("number_of_sections")))};
+    } else {
+        summary << QStringList{QStringLiteral("PE parse"), QStringLiteral("failed or not a PE image")};
+    }
+    addTableTab(QStringLiteral("Summary"), {QStringLiteral("Field"), QStringLiteral("Value")},
+                summary, QStringLiteral("No summary"));
+
+    QList<QStringList> dotnetRows;
+    const QJsonObject cli = pe.value(QStringLiteral("dotnet")).toObject();
+    if (cli.isEmpty()) {
+        dotnetRows << QStringList{QStringLiteral(".NET metadata"),
+                                  QStringLiteral("native image or metadata not parsed")};
+    } else {
+        dotnetRows << QStringList{QStringLiteral("CLR version"), cli.value(QStringLiteral("clr_version")).toString()}
+                   << QStringList{QStringLiteral("Metadata version"), cli.value(QStringLiteral("metadata_version")).toString()}
+                   << QStringList{QStringLiteral("Metadata RVA"), hex(cli.value(QStringLiteral("metadata_rva")))}
+                   << QStringList{QStringLiteral("Metadata size"), number(cli.value(QStringLiteral("metadata_size")))}
+                   << QStringList{QStringLiteral("Metadata header"),
+                                  QStringLiteral("%1.%2")
+                                      .arg(number(cli.value(QStringLiteral("metadata_major"))),
+                                           number(cli.value(QStringLiteral("metadata_minor"))))}
+                   << QStringList{QStringLiteral("Flags"), hex(cli.value(QStringLiteral("flags")))}
+                   << QStringList{QStringLiteral("Entry-point token"), hex(cli.value(QStringLiteral("entry_point_token")))}
+                   << QStringList{QStringLiteral("Streams"), [&cli]() {
+                          QStringList values;
+                          for (const QJsonValue &value :
+                               cli.value(QStringLiteral("streams")).toArray()) {
+                              values << value.toString();
+                          }
+                          return values.join(QStringLiteral(", "));
+                      }()};
+    }
+    addTableTab(QStringLiteral(".NET info"), {QStringLiteral("Field"), QStringLiteral("Value")},
+                dotnetRows, QStringLiteral("No .NET metadata"));
+
+    QList<QStringList> importRows;
+    const QJsonArray imports = pe.value(QStringLiteral("imports")).toArray();
+    for (const QJsonValue &value : imports) {
+        const QJsonObject import = value.toObject();
+        const QString dll = import.value(QStringLiteral("dll")).toString();
+        const QJsonArray functions = import.value(QStringLiteral("functions")).toArray();
+        if (functions.isEmpty()) {
+            importRows << QStringList{dll, QStringLiteral("(none)")};
+        } else {
+            for (const QJsonValue &function : functions) {
+                importRows << QStringList{dll, function.toString()};
+            }
+        }
+    }
+    addTableTab(QStringLiteral("Imports"), {QStringLiteral("DLL"), QStringLiteral("Function")},
+                importRows, QStringLiteral("No imports"));
+
+    QList<QStringList> exportRows;
+    const QJsonArray exportFunctions =
+        pe.value(QStringLiteral("exports")).toObject().value(QStringLiteral("functions")).toArray();
+    for (const QJsonValue &value : exportFunctions) {
+        const QJsonObject exportFunction = value.toObject();
+        exportRows << QStringList{
+            exportFunction.value(QStringLiteral("name")).toString(),
+            number(exportFunction.value(QStringLiteral("ordinal"))),
+            hex(exportFunction.value(QStringLiteral("function_rva")))};
+    }
+    addTableTab(QStringLiteral("Exports"),
+                {QStringLiteral("Name"), QStringLiteral("Ordinal"), QStringLiteral("Function RVA")},
+                exportRows, QStringLiteral("No exports"));
+
+    QList<QStringList> sectionRows;
+    const QJsonArray sections = pe.value(QStringLiteral("sections")).toArray();
+    for (const QJsonValue &value : sections) {
+        const QJsonObject section = value.toObject();
+        sectionRows << QStringList{
+            section.value(QStringLiteral("name")).toString(),
+            hex(section.value(QStringLiteral("virtual_address"))),
+            number(section.value(QStringLiteral("virtual_size"))),
+            number(section.value(QStringLiteral("size_of_raw_data"))),
+            hex(section.value(QStringLiteral("pointer_to_raw_data"))),
+            hex(section.value(QStringLiteral("characteristics")))};
+    }
+    addTableTab(QStringLiteral("Sections"),
+                {QStringLiteral("Name"), QStringLiteral("VA"), QStringLiteral("VSize"),
+                 QStringLiteral("Raw size"), QStringLiteral("Raw pointer"),
+                 QStringLiteral("Characteristics")},
+                sectionRows, QStringLiteral("No sections"));
+
+    QList<QStringList> directoryRows;
+    const QJsonArray directories = pe.value(QStringLiteral("directories")).toArray();
+    for (const QJsonValue &value : directories) {
+        const QJsonObject directory = value.toObject();
+        directoryRows << QStringList{
+            directory.value(QStringLiteral("name")).toString(),
+            hex(directory.value(QStringLiteral("virtual_address"))),
+            number(directory.value(QStringLiteral("size")))};
+    }
+    addTableTab(QStringLiteral("Directories"),
+                {QStringLiteral("Name"), QStringLiteral("RVA"), QStringLiteral("Size")},
+                directoryRows, QStringLiteral("No directories"));
+
+    auto *buttons = new QDialogButtonBox(QDialogButtonBox::Close);
+    buttons->button(QDialogButtonBox::Close)->setDefault(true);
+    connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::accept);
+
+    auto *root = new QVBoxLayout(&dialog);
+    root->addWidget(tabs);
+    root->addWidget(buttons);
+    dialog.resize(840, 560);
+    dialog.exec();
+}
+
 void MainWindow::runSelectedDotnet()
 {
-    runSelectedArtifact(dotnetLibrary());
+    const QJsonObject record = selectedArtifactRecord(m_dotnetsTable);
+    if (!requireSelection(statusMessageSink(), !record.isEmpty(),
+                          QStringLiteral("a .NET file"))) {
+        return;
+    }
+
+    QDialog dialog(this);
+    dialog.setObjectName(QStringLiteral("dotnetRunDialog"));
+    frameDialog(&dialog, QStringLiteral("Run .NET file"));
+
+    auto *form = new QFormLayout;
+    const QString version = record.value(QStringLiteral("dotnet_version")).toString();
+    auto *fileLabel = new QLabel(QStringLiteral("%1  (%2, .NET %3)")
+                                     .arg(record.value(QStringLiteral("name")).toString(),
+                                          QString::number(record.value(QStringLiteral("id")).toDouble(), 'f', 0),
+                                          version.isEmpty() ? QStringLiteral("version unknown") : version));
+    fileLabel->setTextInteractionFlags(Qt::TextSelectableByMouse);
+    fileLabel->setWordWrap(true);
+    form->addRow(QStringLiteral("File"), fileLabel);
+
+    auto *modeCombo = new QComboBox;
+    modeCombo->setObjectName(QStringLiteral("dotnetRunModeCombo"));
+    modeCombo->addItem(QStringLiteral("inline — host .NET Framework 4.x in the implant"),
+                       QStringLiteral("inline"));
+    modeCombo->addItem(QStringLiteral("subproc — spawn as a normal process"),
+                       QStringLiteral("subproc"));
+    modeCombo->setToolTip(QStringLiteral(
+        "inline hosts .NET Framework 4.x assemblies in the implant process;\n"
+        "subproc spawns the executable as a normal process (Framework, modern\n"
+        "single-file .NET, or native)."));
+    form->addRow(QStringLiteral("Mode"), modeCombo);
+
+    auto *agentEdit = new QLineEdit;
+    agentEdit->setObjectName(QStringLiteral("dotnetRunAgentEdit"));
+    agentEdit->setText(m_selectedAgentId);
+    agentEdit->setPlaceholderText(QStringLiteral("agent id"));
+    agentEdit->setToolTip(QStringLiteral("The implant that receives the dotnet task"));
+    form->addRow(QStringLiteral("Agent id"), agentEdit);
+
+    auto *hint = new QLabel(QStringLiteral(
+        "The selected file's stored bytes ride to the implant when the task "
+        "dispatches. The mode is always explicit."));
+    hint->setWordWrap(true);
+
+    auto *buttons = makeOkCancelBox(&dialog);
+    buttons->button(QDialogButtonBox::Ok)->setObjectName(QStringLiteral("dotnetRunOkButton"));
+    buttons->button(QDialogButtonBox::Cancel)->setObjectName(QStringLiteral("dotnetRunCancelButton"));
+    connect(buttons, &QDialogButtonBox::accepted, &dialog, &QDialog::accept);
+
+    auto *root = new QVBoxLayout(&dialog);
+    root->addLayout(form);
+    root->addWidget(hint);
+    root->addWidget(buttons);
+
+    if (dialog.exec() != QDialog::Accepted) {
+        return;
+    }
+
+    const QString agentId = agentEdit->text().trimmed();
+    if (agentId.isEmpty()) {
+        showStatusMessage(QStringLiteral("enter an agent id"), kStatusGuardMs);
+        return;
+    }
+    if (agentId != m_selectedAgentId) {
+        selectAgentRow(agentId);
+        if (selectedAgentId() != agentId) {
+            scheduleAgentRefresh();
+            showStatusMessage(QStringLiteral("unknown agent '%1'").arg(agentId),
+                              kStatusGuardMs);
+            return;
+        }
+    }
+    const QString mode = modeCombo->currentData().toString();
+    // Back through the typed-command path so the dispatch is echoed and
+    // registered exactly like `dotnet inline|subproc <id>`.
+    runCommandLine(dotnetLibrary(mode).runCommand(record));
 }
 
 void MainWindow::deleteDotnet()

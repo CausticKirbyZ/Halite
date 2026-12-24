@@ -281,6 +281,10 @@ typedef struct {
     int    (*closesocket)(UINT_PTR);
     int    (*inet_pton)(int, const char *, void *); /* in_addr* */
     unsigned short (*htons)(unsigned short);
+    /* profile rotation hosts: http.c resolves DNS names through these
+     * (hints = const struct addrinfo*, res = struct addrinfo**). */
+    int    (*getaddrinfo)(const char *, const char *, const void *, void *);
+    void   (*freeaddrinfo)(void *);
     /* pivot.c: the TCP listener side of the beacon->beacon relay. */
     int    (*bind)(UINT_PTR, const void *, int); /* sockaddr* */
     int    (*listen)(UINT_PTR, int);

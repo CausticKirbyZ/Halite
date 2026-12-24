@@ -297,12 +297,12 @@ The `dotnet` task (code 23) runs an uploaded .NET executable; the wire
 contract, storage table and REST endpoints live in
 `../docs/protocol.md` "Dotnet"; the short version:
 
-- `dotnet subproc <name-or-id> [args...]` — the file is written to
+- `dotnet subproc <name[@version]-or-id> [args...]` — the file is written to
   `%TEMP%` and spawned as a normal process (`src/dotnet.c` routes through
   the shared `run_captured` runner): any launchable exe works (Framework,
   single-file modern .NET, native), output is OEM-decoded, the 120 s
   timeout applies.
-- `dotnet inline <name-or-id> [args...]` — the .NET **Framework 4.x**
+- `dotnet inline <name[@version]-or-id> [args...]` — the .NET **Framework 4.x**
   CLR is hosted in the implant process via mscoree
   (`CorBindToRuntimeEx` + the classic `ICorRuntimeHost`, loaded once and
   reused — the Framework CLR can't be unloaded short of process exit;

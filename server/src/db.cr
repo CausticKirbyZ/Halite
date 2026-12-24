@@ -2,6 +2,7 @@ require "db"
 require "sqlite3"
 require "openssl" # create_bof: SHA256 of the stored object bytes
 require "./models"
+require "./dotnet_metadata"
 
 module Halite
   # SQLite-backed persistence: agents, tasks, results, events, API tokens,
@@ -14,11 +15,11 @@ module Halite
     AGENT_COLUMNS    = "a.id, a.name, a.key, a.status, a.tags, a.notes, a.hostname, a.username, a.ip, a.os_info, a.first_seen, a.last_seen, a.sleep, a.jitter, a.listener_id, a.parent_agent_id, (SELECT COUNT(*) FROM tasks t WHERE t.agent_id = a.id AND t.status = 'queued') AS pending_tasks"
     TASK_COLUMNS     = "id, agent_id, type, args, status, created_at, dispatched_at, completed_at"
     LOOP_COLUMNS     = "id, agent_id, type, args, count, interval_sec, iteration, status, created_at, next_run_at"
-    PAYLOAD_COLUMNS  = "id, agent_id, listener_id, artifact, arch, host, port, sleep, jitter, name, status, size, log, created_at, transport, dns_domain, debug, kill_date, sleep_tech, sleep_mask"
-    LISTENER_COLUMNS = "l.id, l.name, l.host, l.port, l.sleep, l.jitter, l.enabled, l.notes, l.created_at, l.kind, l.domain, (SELECT COUNT(*) FROM agents a WHERE a.listener_id = l.id) AS agent_count, (SELECT COUNT(*) FROM payloads p WHERE p.listener_id = l.id) AS payload_count"
+    PAYLOAD_COLUMNS  = "id, agent_id, listener_id, artifact, arch, host, port, sleep, jitter, name, status, size, log, created_at, transport, dns_domain, debug, kill_date, sleep_tech, sleep_mask, profile"
+    LISTENER_COLUMNS = "l.id, l.name, l.host, l.port, l.sleep, l.jitter, l.enabled, l.notes, l.created_at, l.kind, l.domain, l.profile, (SELECT COUNT(*) FROM agents a WHERE a.listener_id = l.id) AS agent_count, (SELECT COUNT(*) FROM payloads p WHERE p.listener_id = l.id) AS payload_count"
     WEBHOOK_COLUMNS  = "id, name, url, events, template, enabled, created_at"
     BOF_COLUMNS      = "id, name, sha256, size, created_at"
-    DOTNET_COLUMNS   = "id, name, sha256, size, created_at"
+    DOTNET_COLUMNS   = "id, name, sha256, size, dotnet_version, created_at"
     DOWNLOAD_COLUMNS = "id, agent_id, task_id, path, filename, size, sha256, created_at"
 
     def initialize(@db_path : String)
@@ -92,6 +93,16 @@ module Halite
       unless table_has_column?("agents", "parent_agent_id")
         db.exec "ALTER TABLE agents ADD COLUMN parent_agent_id TEXT"
       end
+      # Malleable payload profile (docs/protocol.md "Malleable profiles"): a
+      # normalized JSON snapshot, immutable once the listener exists. NULL ==
+      # the default (today's fixed wire). Listeners own the canonical profile;
+      # payloads snapshot their listener's at build time.
+      unless table_has_column?("listeners", "profile")
+        db.exec "ALTER TABLE listeners ADD COLUMN profile TEXT"
+      end
+      unless table_has_column?("payloads", "profile")
+        db.exec "ALTER TABLE payloads ADD COLUMN profile TEXT"
+      end
       db.exec "CREATE INDEX IF NOT EXISTS idx_agents_listener ON agents(listener_id)"
     end
 
@@ -162,8 +173,8 @@ module Halite
 
       db.exec "PRAGMA foreign_keys=OFF"
       db.transaction do
-        # transport/dns_domain/debug/kill_date/sleep_tech/sleep_mask were
-        # added by migrate_columns (which runs first) — the rebuild has to
+        # transport/dns_domain/debug/kill_date/sleep_tech/sleep_mask/profile
+        # were added by migrate_columns (which runs first) — the rebuild has to
         # carry them over or they vanish.
         db.exec <<-SQL
           CREATE TABLE payloads_rebuild (
@@ -186,18 +197,19 @@ module Halite
             debug       INTEGER NOT NULL DEFAULT 0,
             kill_date   TEXT,
             sleep_tech  TEXT NOT NULL DEFAULT 'win32',
-            sleep_mask  TEXT NOT NULL DEFAULT 'none'
+            sleep_mask  TEXT NOT NULL DEFAULT 'none',
+            profile     TEXT
           )
         SQL
         db.exec <<-SQL
           INSERT INTO payloads_rebuild
             (id, agent_id, listener_id, artifact, arch, host, port, sleep,
              jitter, name, status, size, log, created_at, transport, dns_domain,
-             debug, kill_date, sleep_tech, sleep_mask)
+             debug, kill_date, sleep_tech, sleep_mask, profile)
           SELECT
             id, agent_id, listener_id, artifact, arch, host, port, sleep,
             jitter, name, status, size, log, created_at, transport, dns_domain,
-            debug, kill_date, sleep_tech, sleep_mask
+            debug, kill_date, sleep_tech, sleep_mask, profile
           FROM payloads
         SQL
         db.exec "DROP TABLE payloads"
@@ -229,7 +241,8 @@ module Halite
         notes      TEXT NOT NULL DEFAULT '',
         created_at TEXT NOT NULL,
         kind       TEXT NOT NULL DEFAULT 'http',
-        domain     TEXT
+        domain     TEXT,
+        profile    TEXT
       );
 
       CREATE TABLE IF NOT EXISTS agents (
@@ -295,7 +308,8 @@ module Halite
         debug      INTEGER NOT NULL DEFAULT 0,
         kill_date  TEXT,
         sleep_tech TEXT NOT NULL DEFAULT 'win32',
-        sleep_mask TEXT NOT NULL DEFAULT 'none'
+        sleep_mask TEXT NOT NULL DEFAULT 'none',
+        profile    TEXT
       );
       CREATE INDEX IF NOT EXISTS idx_payloads_agent ON payloads(agent_id, id);
 
@@ -368,16 +382,20 @@ module Halite
        * uploaded. No size cap is imposed (Framework exes are small,
        * self-contained single-file exes are large — the SQLite blob and
        * the REST JSON body simply scale with it); *sha256* is computed
-       * server-side at insert. The API lists metadata only
-       * (DOTNET_COLUMNS); bytes are read on demand at task dispatch. */
+       * server-side at insert. Identity is (name, parsed .NET version),
+       * so the same tool may be stored once per runtime version; a null
+       * version counts as one shared empty bucket. The API lists metadata
+       * only (DOTNET_COLUMNS); bytes are read on demand at task dispatch. */
       CREATE TABLE IF NOT EXISTS dotnets (
         id         INTEGER PRIMARY KEY AUTOINCREMENT,
-        name       TEXT NOT NULL UNIQUE,
+        name       TEXT NOT NULL,
         sha256     TEXT NOT NULL,
         size       INTEGER NOT NULL,
+        dotnet_version TEXT,
         bytes      BLOB NOT NULL,
         created_at TEXT NOT NULL
       );
+      CREATE UNIQUE INDEX IF NOT EXISTS dotnets_name_version_idx ON dotnets (name, COALESCE(dotnet_version, ''));
 
       /* Persistent per-agent session state (docs/protocol.md "Session
        * state"): everything the operator client needs to rebuild an
@@ -502,11 +520,12 @@ module Halite
     def create_listener(name : String, host : String, port : Int32,
                         sleep_sec : Int32 = 30, jitter_pct : Int32 = 20,
                         notes : String = "", kind : String = "http",
-                        domain : String? = nil) : Listener
+                        domain : String? = nil,
+                        profile : String? = nil) : Listener
       id = Random::Secure.hex(8)
       db.exec(
-        "INSERT INTO listeners (id, name, host, port, sleep, jitter, notes, created_at, kind, domain) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-        id, name, host, port, sleep_sec, jitter_pct, notes, now, kind, domain,
+        "INSERT INTO listeners (id, name, host, port, sleep, jitter, notes, created_at, kind, domain, profile) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        id, name, host, port, sleep_sec, jitter_pct, notes, now, kind, domain, profile,
       )
       listener(id).not_nil!
     end
@@ -529,7 +548,8 @@ module Halite
                         port : Int32? = nil, sleep_sec : Int32? = nil,
                         jitter_pct : Int32? = nil, enabled : Bool? = nil,
                         notes : String? = nil, kind : String? = nil,
-                        domain : String? = nil) : Listener?
+                        domain : String? = nil,
+                        profile : String? = nil) : Listener?
       sets = [] of String
       args = [] of DB::Any
       if name
@@ -567,6 +587,10 @@ module Halite
       if domain
         sets << "domain = ?"
         args << domain
+      end
+      if profile
+        sets << "profile = ?"
+        args << profile
       end
       return nil if sets.empty?
       args << id
@@ -716,14 +740,15 @@ module Halite
     # Stores an uploaded .NET executable (docs/protocol.md "Dotnet"). Name
     # was validated by the caller (routes.cr); the sha256 is computed here so
     # the stored value always covers exactly the bytes the implant will
-    # receive. No size cap: the blob simply scales (SQLite BLOB + REST JSON
-    # body). A duplicate name raises SQLite3::Exception (UNIQUE).
+    # receive. Identity is (name, .NET version): a duplicate pair raises
+    # SQLite3::Exception (UNIQUE), while the same name with a different
+    # version is allowed.
     def create_dotnet(name : String, bytes : Bytes) : Dotnet
       digest = OpenSSL::Digest.new("SHA256")
       digest.update(bytes)
       result = db.exec(
-        "INSERT INTO dotnets (name, sha256, size, bytes, created_at) VALUES (?, ?, ?, ?, ?)",
-        name, digest.hexfinal, bytes.size.to_i64, bytes, now,
+        "INSERT INTO dotnets (name, sha256, size, dotnet_version, bytes, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+        name, digest.hexfinal, bytes.size.to_i64, DotnetMetadata.version(bytes), bytes, now,
       )
       dotnet(result.last_insert_id.to_i64).not_nil!
     end
@@ -737,7 +762,7 @@ module Halite
     end
 
     def list_dotnets : Array(Dotnet)
-      db.query_all("SELECT #{DOTNET_COLUMNS} FROM dotnets ORDER BY name", as: Dotnet)
+      db.query_all("SELECT #{DOTNET_COLUMNS} FROM dotnets ORDER BY name, dotnet_version", as: Dotnet)
     end
 
     # Raw file bytes for wire dispatch: wire.cr task_record resolves a
@@ -930,11 +955,12 @@ module Halite
                        debug : Bool = false,
                        kill_date : String? = nil,
                        sleep_tech : String = "win32",
-                       sleep_mask : String = "none") : Payload
+                       sleep_mask : String = "none",
+                       profile : String? = nil) : Payload
       result = db.exec(
-        "INSERT INTO payloads (listener_id, artifact, arch, host, port, sleep, jitter, name, created_at, transport, dns_domain, debug, kill_date, sleep_tech, sleep_mask) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        "INSERT INTO payloads (listener_id, artifact, arch, host, port, sleep, jitter, name, created_at, transport, dns_domain, debug, kill_date, sleep_tech, sleep_mask, profile) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         listener_id, artifact, arch, host, port, sleep_sec, jitter_pct, name, now,
-        transport, dns_domain, debug ? 1 : 0, kill_date, sleep_tech, sleep_mask,
+        transport, dns_domain, debug ? 1 : 0, kill_date, sleep_tech, sleep_mask, profile,
       )
       payload(result.last_insert_id.to_i64).not_nil!
     end

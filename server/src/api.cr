@@ -9,6 +9,8 @@ require "./builder"
 require "./webhook"
 require "./listener_manager"
 require "./payload_hosting"
+require "./bof_info"
+require "./dotnet_info"
 
 module Halite
   # The transport-agnostic operator API (docs/protocol.md "Operator API"):
@@ -464,10 +466,24 @@ module Halite
       return api_error(400, "dns listeners require a domain")
     end
 
+    # Malleable profile (object, a JSON string, or null/absent). NULL == the
+    # default wire. Profile.parse normalizes (mapping shorthand + tag keys),
+    # validates (enums/charsets/slot grammar) and mints a crypt key when the
+    # crypt block is enabled without one; the normalized JSON is stored.
+    profile_value = body["profile"]?
+    profile_json : String? = nil
+    if profile_value && !profile_value.raw.nil?
+      begin
+        profile_json = Profile.parse(profile_value, kind).to_json
+      rescue ex : ArgumentError
+        return api_error(400, ex.message.not_nil!)
+      end
+    end
+
     listener =
       begin
         store.create_listener(name, host, port, sleep_sec, jitter_pct, notes,
-          kind: kind, domain: domain)
+          kind: kind, domain: domain, profile: profile_json)
       rescue ex : SQLite3::Exception
         # Lost a name-uniqueness race against a concurrent create.
         return api_error(409, "listener name already exists")
@@ -488,83 +504,31 @@ module Halite
     end
   end
 
+  # Listeners are immutable after creation (docs/protocol.md "Malleable
+  # profiles"): a listener's wire shape can never change underneath running
+  # implants, so iterating on a shape means creating a new listener. The ONLY
+  # mutable field is the enabled kill switch — any other field in the PATCH
+  # body is a 400 ("delete and recreate"). Store#update_listener keeps its
+  # full signature for the config-file seed path (server.cr), which re-applies
+  # endpoint fields onto a stored row.
   def self.update_listener(id : String, body : JSON::Any) : APIResult
     old = store.listener(id)
     return api_error(404, "listener not found") unless old
 
-    name = body["name"]?.try &.as_s?
-    name = name.strip if name
-    if name.try &.empty?
-      return api_error(400, "name may not be empty")
+    h = body.as_h? || return api_error(400, "invalid JSON body")
+    unless h.keys.all? { |key| key == "enabled" }
+      return api_error(400, "listener fields are immutable; delete and recreate")
     end
+    enabled = h["enabled"]?.try &.as_bool?
+    return api_error(400, "enabled must be a boolean") if enabled.nil?
 
-    host = body["host"]?.try &.as_s?
-    host = host.strip if host
-    if host.try &.empty?
-      return api_error(400, "host may not be empty")
-    end
-    if host && !host.matches?(/^[A-Za-z0-9._-]+$/)
-      return api_error(400, "host may only contain letters, digits, dot, dash, underscore")
-    end
-
-    port = body["port"]?.try &.as_i?.try &.to_i
-    if port && (port <= 0 || port > 65535)
-      return api_error(400, "port must be 1-65535")
-    end
-
-    sleep_sec = body["sleep"]?.try &.as_i?.try &.to_i
-    if sleep_sec && sleep_sec <= 0
-      return api_error(400, "sleep must be positive")
-    end
-
-    jitter_pct = body["jitter"]?.try &.as_i?.try &.to_i
-    if jitter_pct && !(0..100).includes?(jitter_pct)
-      return api_error(400, "jitter must be 0-100")
-    end
-
-    enabled = body["enabled"]?.try &.as_bool?
-    notes = body["notes"]?.try &.as_s?
-
-    kind = body["kind"]?.try &.as_s?
-    if kind && !{"http", "tcp", "dns"}.includes?(kind)
-      return api_error(400, "kind must be http, tcp or dns")
-    end
-
-    domain = body["domain"]?.try &.as_s?
-    domain = domain.strip if domain
-    if domain.try &.empty?
-      return api_error(400, "domain may not be empty")
-    end
-    if domain && !domain.matches?(/^[A-Za-z0-9.-]+$/)
-      return api_error(400, "domain may only contain letters, digits, dot and dash")
-    end
-    if domain && domain.size > 127
-      return api_error(400, "domain too long (max 127 characters)")
-    end
-    # Cross-field: the *effective* (post-update) listener must be valid —
-    # a dns listener needs a domain, from this body or the stored row.
-    if (kind || old.kind) == "dns" && (domain || old.domain).nil?
-      return api_error(400, "dns listeners require a domain")
-    end
-
-    updated =
-      begin
-        store.update_listener(id, name: name, host: host, port: port,
-          sleep_sec: sleep_sec, jitter_pct: jitter_pct, enabled: enabled,
-          notes: notes, kind: kind, domain: domain)
-      rescue ex : SQLite3::Exception
-        return api_error(409, "listener name already exists")
-      end
+    updated = store.update_listener(id, enabled: enabled)
     return api_error(404, "listener not found") unless updated
 
-    # Reconcile the socket when the endpoint, transport or kill switch
-    # moved (a kind/domain change rebinds: the UDP listener captures the
-    # zone at bind time).
-    if updated.host != old.host || updated.port != old.port ||
-       updated.enabled != old.enabled || updated.kind != old.kind ||
-       updated.domain != old.domain
-      listener_manager.sync(updated)
-    end
+    # The kill switch is the only field that can move; toggling it rebinds the
+    # socket (disable closes it, enable re-binds). The handlers also re-read
+    # `enabled` per request/exchange, so this is belt-and-suspenders.
+    listener_manager.sync(updated) if updated.enabled != old.enabled
 
     hub.broadcast do |b|
       b.object do
@@ -668,12 +632,31 @@ module Halite
         "sleep_mask must be none, xor, rc4, aes, chacha20 or salsa20")
     end
 
-    # The payload snapshots its listener's transport (and DNS zone) so
-    # later listener edits do not rewrite build history.
+    # Per-build profile override: the payload snapshots its listener's
+    # malleable profile by default, but a build may carry a DIFFERENT
+    # profile (object, or a JSON string — same acceptance as the listener
+    # route) so one listener can serve several wire shapes across builds.
+    # Absent/null inherits the listener's profile.
+    profile_json : String? = nil
+    if (profile_value = body["profile"]?) && !profile_value.raw.nil?
+      begin
+        profile_json = Profile.parse(profile_value, listener.kind).to_json
+      rescue ex : ArgumentError
+        return api_error(400, ex.message.not_nil!)
+      end
+    else
+      profile_json = listener.profile.try &.to_json
+    end
+
+    # The payload snapshots its listener's transport (and DNS zone), so
+    # later listener changes do not rewrite build history (the profile is
+    # immutable anyway, but the snapshot keeps the build reproducible even
+    # if the row is deleted later).
     payload = store.create_payload(artifact, arch, listener.host, listener.port,
       sleep_sec, jitter_pct, payload_name, listener.id,
       transport: listener.kind, dns_domain: listener.domain, debug: debug,
-      kill_date: kill_date, sleep_tech: sleep_tech, sleep_mask: sleep_mask)
+      kill_date: kill_date, sleep_tech: sleep_tech, sleep_mask: sleep_mask,
+      profile: profile_json)
 
     hub.broadcast do |b|
       b.object do
@@ -807,6 +790,23 @@ module Halite
     end
   end
 
+  # Parsed COFF surface for the client's BOF info dialog. Computed on read
+  # from the stored bytes; a non-COFF upload still returns its row with
+  # coff.valid=false rather than failing the request.
+  def self.get_bof_info(id : Int64?) : APIResult
+    bof = id ? store.bof(id) : nil
+    return api_error(404, "bof not found") unless bof
+    bytes = store.bof_bytes(bof.id)
+    return api_error(404, "bof bytes not found") unless bytes
+
+    api_result do |b|
+      b.object do
+        b.field "bof" { bof.to_json(b) }
+        b.field "coff" { BofInfo.to_json(b, bytes) }
+      end
+    end
+  end
+
   def self.delete_bof(id : Int64?) : APIResult
     deleted = id ? store.delete_bof(id) : nil
     return api_error(404, "bof not found") unless deleted
@@ -856,9 +856,9 @@ module Halite
       begin
         store.create_dotnet(name, bytes)
       rescue ex : SQLite3::Exception
-        # Lost a name-uniqueness race against a concurrent create (same
-        # guard as bofs/webhooks: strict 409 on duplicate name).
-        return api_error(409, "dotnet name already exists")
+        # Lost a name/version-uniqueness race against a concurrent create
+        # (same guard as bofs/webhooks: strict 409 on the identity pair).
+        return api_error(409, "dotnet name and .net version already exist")
       end
     api_result(201) do |b|
       b.object do
@@ -874,6 +874,23 @@ module Halite
     api_result do |b|
       b.object do
         b.field "dotnet" { dotnet.to_json(b) }
+      end
+    end
+  end
+
+  # Parsed PE surface for the client's Dotnet info dialog. Computed on read
+  # from the stored bytes; malformed/native images degrade to pe.valid=false
+  # or an empty .NET block rather than failing the request.
+  def self.get_dotnet_info(id : Int64?) : APIResult
+    dotnet = id ? store.dotnet(id) : nil
+    return api_error(404, "dotnet not found") unless dotnet
+    bytes = store.dotnet_bytes(dotnet.id)
+    return api_error(404, "dotnet bytes not found") unless bytes
+
+    api_result do |b|
+      b.object do
+        b.field "dotnet" { dotnet.to_json(b) }
+        b.field "pe" { DotnetInfo.to_json(b, bytes) }
       end
     end
   end

@@ -30,3 +30,5 @@ dependencies:
   mcp:
     github: threez/mcp.cr
     version: ~> 1.0
+  crystalpe:
+    github: CausticKirbyZ/CrystalPE

@@ -899,6 +899,11 @@ module Halite
       api_write(env, Halite.get_bof(env.params.url["id"].to_i64?))
     end
 
+    # Parsed COFF metadata for the client's info dialog (computed on read).
+    get "/api/v1/bofs/:id/info" do |env|
+      api_write(env, Halite.get_bof_info(env.params.url["id"].to_i64?))
+    end
+
     # Streams the stored object. Auth accepts ?token= (see AuthHandler),
     # same fallback as the payload download.
     get "/api/v1/bofs/:id/download" do |env|
@@ -938,6 +943,11 @@ module Halite
 
     get "/api/v1/dotnets/:id" do |env|
       api_write(env, Halite.get_dotnet(env.params.url["id"].to_i64?))
+    end
+
+    # Parsed PE metadata for the client's info dialog (computed on read).
+    get "/api/v1/dotnets/:id/info" do |env|
+      api_write(env, Halite.get_dotnet_info(env.params.url["id"].to_i64?))
     end
 
     # Streams the stored file. Auth accepts ?token= (see AuthHandler),

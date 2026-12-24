@@ -1,4 +1,5 @@
 #include "listenerdialog.h"
+#include "profileeditor.h"
 #include "uicommon.h"
 #include "windowframe.h"
 
@@ -12,6 +13,7 @@
 #include <QRegularExpression>
 #include <QSpinBox>
 #include <QVBoxLayout>
+#include <QWidget>
 
 ListenerDialog::ListenerDialog(QWidget *parent)
     : QDialog(parent)
@@ -58,8 +60,9 @@ ListenerDialog::ListenerDialog(QWidget *parent)
     form->addRow(QStringLiteral("Domain"), m_domainEdit);
     connect(m_kindCombo, QOverload<int>::of(&QComboBox::currentIndexChanged), this,
             [this](int) {
-                m_domainEdit->setEnabled(m_kindCombo->currentData().toString() ==
-                                         QStringLiteral("dns"));
+                const QString kind = m_kindCombo->currentData().toString();
+                m_domainEdit->setEnabled(kind == QLatin1String("dns"));
+                m_profileEditor->setTransport(kind);
             });
 
     // PayloadGeneratorDialog validates its free-text timing fields against
@@ -86,6 +89,22 @@ ListenerDialog::ListenerDialog(QWidget *parent)
     m_notesEdit->setMaximumHeight(70);
     form->addRow(QStringLiteral("Notes"), m_notesEdit);
 
+    // Malleable traffic-shaping profile (docs/protocol.md "Malleable
+    // profiles"). setTransport() keeps the sections limited to what the
+    // selected listener kind can use; the editor keeps the structured
+    // form and the JSON tab in sync and omits default values, so an
+    // untouched form ships no profile at all — today's fixed wire. The
+    // server validates and normalizes whatever remains.
+    m_profileEditor = new ProfileEditor;
+    m_profileEditor->setMinimumSize(480, 340);
+    m_profileEditor->setTransport(m_kindCombo->currentData().toString());
+    m_profileEditor->setToolTip(QStringLiteral(
+        "Malleable profile: traffic shaping and optional crypt, plus\n"
+        "per-component placement where the selected transport supports it.\n"
+        "Immutable once the listener is created — a new shape means a new\n"
+        "listener."));
+    form->addRow(QStringLiteral("Profile"), m_profileEditor);
+
     // Field-level validation errors render inline between the form and
     // the buttons (policy in uicommon.h), never in a modal box.
     m_errorLabel = makeDialogErrorLabel(this);
@@ -104,11 +123,15 @@ ListenerDialog::ListenerDialog(QWidget *parent)
 
 void ListenerDialog::setListener(const QJsonObject &listener)
 {
-    setWindowTitle(QStringLiteral("Edit listener"));
+    m_editMode = true;
+    setWindowTitle(QStringLiteral("Edit listener (immutable)"));
     m_nameEdit->setText(listener.value(QStringLiteral("name")).toString());
     const QString kind = listener.value(QStringLiteral("kind")).toString(QStringLiteral("http"));
     const int kindIndex = m_kindCombo->findData(kind);
     m_kindCombo->setCurrentIndex(kindIndex >= 0 ? kindIndex : 0);
+    // Keep the profile editor on the stored listener kind even when the
+    // combo was already on that index (or an unknown kind fell back).
+    m_profileEditor->setTransport(m_kindCombo->currentData().toString());
     m_domainEdit->setText(listener.value(QStringLiteral("domain")).toString());
     m_hostEdit->setText(listener.value(QStringLiteral("host")).toString());
     m_portSpin->setValue(listener.value(QStringLiteral("port")).toInt(4444));
@@ -116,10 +139,32 @@ void ListenerDialog::setListener(const QJsonObject &listener)
     m_jitterSpin->setValue(listener.value(QStringLiteral("jitter")).toInt(20));
     m_enabledCheck->setChecked(listener.value(QStringLiteral("enabled")).toBool());
     m_notesEdit->setPlainText(listener.value(QStringLiteral("notes")).toString());
+
+    // Everything but the kill switch is immutable: show the stored shape
+    // for reference, read-only (null/absent == default wire). setTransport()
+    // above already hid the sections this listener kind cannot use; the
+    // editor's own read-only mode keeps the remaining tabs live so they
+    // stay browsable — disabling the whole widget would freeze it on HTTP.
+    const QJsonValue profileValue = listener.value(QStringLiteral("profile"));
+    m_profileEditor->setProfile(profileValue.isObject() ? profileValue.toObject()
+                                                        : QJsonObject{});
+    m_profileEditor->setReadOnly(true);
+    QWidget *const readonly[] = {
+        m_nameEdit, m_kindCombo, m_hostEdit,   m_portSpin, m_domainEdit,
+        m_sleepSpin, m_jitterSpin, m_notesEdit,
+    };
+    for (QWidget *w : readonly) {
+        w->setEnabled(false);
+    }
 }
 
 void ListenerDialog::onOkClicked()
 {
+    if (m_editMode) {
+        // Only the kill switch is mutable; nothing left to validate.
+        accept();
+        return;
+    }
     if (m_nameEdit->text().trimmed().isEmpty()) {
         showError(QStringLiteral("Name is required."));
         return;
@@ -144,6 +189,17 @@ void ListenerDialog::onOkClicked()
             return;
         }
     }
+    // The editor keeps the form and the JSON tab in sync; the only
+    // dialog-level check left is unapplied JSON-tab edits, which would
+    // otherwise drop on OK. Apply them now — text that is not a JSON
+    // object surfaces inline (policy in uicommon.h). The server validates
+    // and normalizes the shipped object (ranges, mapping shorthand,
+    // crypt-key minting), so nothing else is checked client-side.
+    QString jsonError;
+    if (m_profileEditor->jsonTabDirty() && !m_profileEditor->applyJsonTab(&jsonError)) {
+        showError(jsonError);
+        return;
+    }
     accept();
 }
 
@@ -162,6 +218,12 @@ void ListenerDialog::showError(const QString &message)
 QJsonObject ListenerDialog::fields() const
 {
     QJsonObject fields;
+    if (m_editMode) {
+        // PATCH contract: listeners are immutable, enabled is the only
+        // mutable field.
+        fields.insert(QStringLiteral("enabled"), m_enabledCheck->isChecked());
+        return fields;
+    }
     fields.insert(QStringLiteral("name"), m_nameEdit->text().trimmed());
     const QString kind = m_kindCombo->currentData().toString();
     fields.insert(QStringLiteral("kind"), kind);
@@ -176,5 +238,12 @@ QJsonObject ListenerDialog::fields() const
     fields.insert(QStringLiteral("jitter"), m_jitterSpin->value());
     fields.insert(QStringLiteral("enabled"), m_enabledCheck->isChecked());
     fields.insert(QStringLiteral("notes"), m_notesEdit->toPlainText());
+    const QJsonObject profile = m_profileEditor->profileObject();
+    if (!profile.isEmpty()) {
+        // Empty == the default wire: omit the field entirely so the
+        // created listener carries no profile at all. The editor already
+        // drops every default value, so what ships stays minimal.
+        fields.insert(QStringLiteral("profile"), profile);
+    }
     return fields;
 }
