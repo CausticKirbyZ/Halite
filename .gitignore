@@ -22,3 +22,4 @@ pic_sources.md
 *.png
 screenshots/
 docs/*.md
+ai-docs/*
