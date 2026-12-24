@@ -1,5 +1,7 @@
 #include "filesbrowser.h"
 
+#include "uifmt.h"
+
 #include <QAbstractItemModel>
 #include <QAction>
 #include <QApplication>
@@ -876,7 +878,10 @@ QVariant FileListModel::data(const QModelIndex &index, int role) const
         case 0:
             return node->name;
         case 1:
-            return QVariant::fromValue(node->size);
+            // Human-readable like the Downloads Size column; the exact
+            // byte count rides the tooltip (sorting compares the raw
+            // node->size values in FileListModel::sort, not this text).
+            return humanSize(node->size);
         case 2:
             return node->modified;
         case 3:
@@ -894,7 +899,10 @@ QVariant FileListModel::data(const QModelIndex &index, int role) const
         }
         return QVariant();
     case Qt::ToolTipRole:
-        return node->path;
+        // The Size cell carries the exact byte count (the human-readable
+        // display rounds); every other column keeps the full path.
+        return index.column() == 1 ? exactBytesText(node->size)
+                                   : node->path;
     case Qt::UserRole:
         return node->path;
     }
@@ -947,13 +955,13 @@ FilesBrowser::FilesBrowser(QWidget *parent) : QWidget(parent)
         "nothing is known about that folder yet)"));
     m_searchBox = new QLineEdit;
     m_searchBox->setObjectName(QStringLiteral("filesSearchBox"));
-    m_searchBox->setPlaceholderText(QStringLiteral("Search files…"));
+    m_searchBox->setPlaceholderText(QStringLiteral("Search files..."));
     m_searchBox->setClearButtonEnabled(true);
     m_searchBox->setMinimumWidth(200);
     m_searchBox->setToolTip(QStringLiteral(
         "Filter the file list of the selected folder by name\n"
         "(case-insensitive; clearing the box shows every file)"));
-    m_agentLabel = new QLabel(QStringLiteral("no agent selected"));
+    m_agentLabel = new QLabel(noAgentSelectedText());
     m_agentLabel->setObjectName(QStringLiteral("filesAgentLabel"));
     toolbar->addWidget(m_refreshButton);
     toolbar->addWidget(m_pathBox, 1);
@@ -1116,11 +1124,9 @@ void FilesBrowser::openAgent(const QString &agentId,
                              const QString &displayName, bool autoOpen)
 {
     auto labelFor = [this, agentId, displayName]() {
-        m_agentLabel->setText(
-            displayName.isEmpty()
-                ? (agentId.isEmpty() ? QStringLiteral("no agent selected")
-                                     : agentId)
-                : displayName);
+        m_agentLabel->setText(agentId.isEmpty()
+                                  ? noAgentSelectedText()
+                                  : agentDisplayText(agentId, displayName));
     };
 
     if (agentId == m_agentId) {
@@ -1161,16 +1167,12 @@ void FilesBrowser::openAgent(const QString &agentId,
 
 void FilesBrowser::setAgentName(const QString &displayName)
 {
-    if (displayName.isEmpty()) {
-        m_agentLabel->setText(m_agentId.isEmpty()
-                                  ? QStringLiteral("no agent selected")
-                                  : m_agentId);
-    } else {
-        m_agentLabel->setText(
-            m_agentId.isEmpty() ? displayName
-                                : QStringLiteral("%1 (%2)").arg(displayName,
-                                                                m_agentId));
-    }
+    // One label policy across the four agent-scoped viewers: the display
+    // name when there is one, otherwise the id — no "name (id)" suffix
+    // (the other viewers show the bare handle).
+    m_agentLabel->setText(m_agentId.isEmpty()
+                              ? noAgentSelectedText()
+                              : agentDisplayText(m_agentId, displayName));
 }
 
 void FilesBrowser::dropAgent(const QString &agentId)
@@ -1193,7 +1195,7 @@ void FilesBrowser::dropAgent(const QString &agentId)
         m_searchBox->blockSignals(false);
         m_pathBox->clear();
         m_refreshButton->setEnabled(false);
-        m_agentLabel->setText(QStringLiteral("no agent selected"));
+        m_agentLabel->setText(noAgentSelectedText());
     }
     model->deleteLater();
 }
@@ -1516,7 +1518,7 @@ void FilesBrowser::onFileListContextMenu(const QPoint &pos)
     QAction *download = menu.addAction(QStringLiteral("Download"));
     download->setToolTip("Read the file and send it back (base64); the "
                          "result offers a Save button");
-    QAction *upload = menu.addAction(QStringLiteral("Upload…"));
+    QAction *upload = menu.addAction(QStringLiteral("Upload..."));
     upload->setToolTip(QStringLiteral(
         "Place a local file in %1").arg(m_selectedFolder
                                             ? (m_selectedFolder->path.isEmpty()

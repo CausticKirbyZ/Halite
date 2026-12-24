@@ -53,8 +53,9 @@ public:
     explicit ProcessTree(QWidget *parent = nullptr);
 
     // Scope the tree to an implant: shows that implant's cached snapshot
-    // (empty state when it never ran `ps`) and restores its search text.
-    // Calling it again with the same id only refreshes the label, so the
+    // (empty-state hint when it never ran `ps`) and restores its search
+    // text. Calling it again with the same id only refreshes the label
+    // and the empty-state hint (which names the implant), so the
     // agent-detail arrival can hand over the real name without dropping
     // the tree. Empty id = no agent selected.
     void setAgent(const QString &agentId, const QString &displayName);
@@ -90,6 +91,8 @@ private:
 
     QStandardItemModel *m_model;
     QTreeView *m_tree;
+    QLabel *m_emptyLabel; // centered hint shown in the tree's slot while
+                          // the snapshot is empty (the tree hides then)
     QPushButton *m_refreshButton;
     QPushButton *m_expandButton;
     QLineEdit *m_searchBox;
@@ -100,6 +103,7 @@ private:
     // rebuild — searching or refreshing keeps the operator's choice.
     bool m_expandAll = true;
     QString m_agentId;              // implant the view is scoped to
+    QString m_agentName;            // its display name (label / empty state)
     QVector<PsProcess> m_procs;     // its snapshot (filtering re-reads it)
     // Per-agent state, kept across selection switches.
     QHash<QString, QVector<PsProcess>> m_snapshots;

@@ -1,8 +1,9 @@
 #include "logindialog.h"
-#include "theme.h"
+#include "uicommon.h"
+#include "windowframe.h"
 
+#include <QDialogButtonBox>
 #include <QFormLayout>
-#include <QHBoxLayout>
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QLabel>
@@ -16,9 +17,8 @@
 LoginDialog::LoginDialog(QWidget *parent)
     : QDialog(parent)
 {
-    setWindowTitle(QStringLiteral("Halite login"));
     setModal(true);
-    applyWindowFrame(this);
+    frameDialog(this, QStringLiteral("Halite login"));
 
     auto *form = new QFormLayout;
 
@@ -52,23 +52,24 @@ LoginDialog::LoginDialog(QWidget *parent)
     // colour in the app.
     m_errorLabel->setVisible(false);
 
-    auto *buttons = new QHBoxLayout;
-    buttons->addStretch(1);
-    m_loginButton = new QPushButton(QStringLiteral("Login"));
+    // The standard box: "Login" is the dialog's primary verb, so the OK
+    // button carries it (and is the default action). The object name
+    // stays put — the demo harness in main.cpp clicks it by name.
+    auto *box = makeOkCancelBox(this, QStringLiteral("Login"));
+    m_loginButton = qobject_cast<QPushButton *>(box->button(QDialogButtonBox::Ok));
     m_loginButton->setObjectName(QStringLiteral("loginButton"));
-    m_loginButton->setDefault(true);
-    buttons->addWidget(m_loginButton);
-    auto *cancelButton = new QPushButton(QStringLiteral("Cancel"));
-    buttons->addWidget(cancelButton);
 
     auto *root = new QVBoxLayout(this);
     root->addLayout(form);
     root->addWidget(m_errorLabel);
-    root->addLayout(buttons);
+    root->addWidget(box);
 
-    connect(m_loginButton, &QPushButton::clicked, this, &LoginDialog::attemptLogin);
+    // The factory leaves accepted() wiring to the dialog: the attempt is
+    // the accept path (the reply handler accepts on success). Enter in
+    // the password field keeps its explicit path, exactly as with the
+    // hand-rolled button row this replaces.
+    connect(box, &QDialogButtonBox::accepted, this, &LoginDialog::attemptLogin);
     connect(m_passEdit, &QLineEdit::returnPressed, this, &LoginDialog::attemptLogin);
-    connect(cancelButton, &QPushButton::clicked, this, &QDialog::reject);
 }
 
 void LoginDialog::attemptLogin()

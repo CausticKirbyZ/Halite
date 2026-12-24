@@ -1,5 +1,6 @@
-#include "theme.h"
+#include "windowframe.h"
 
+#include <QDialog>
 #include <QFrame>
 #include <QHBoxLayout>
 #include <QHoverEvent>
@@ -171,4 +172,10 @@ private:
 void applyWindowFrame(QWidget *window, QWidget *action)
 {
     new TitleBar(window, action);
+}
+
+void frameDialog(QDialog *dialog, const QString &title, QWidget *action)
+{
+    dialog->setWindowTitle(title);
+    applyWindowFrame(dialog, action);
 }

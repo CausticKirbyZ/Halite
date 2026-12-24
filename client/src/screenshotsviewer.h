@@ -29,9 +29,10 @@ public:
 
     // Scope the gallery to an implant: shows that implant's cached
     // gallery (empty state when it has no captures yet). Calling it again
-    // with the same id only refreshes the label, so the agent-detail
-    // arrival can hand over the real name without dropping the gallery.
-    // Empty id = no agent selected.
+    // with the same id only refreshes the label and the empty-state hint
+    // (which names the implant), so the agent-detail arrival can hand
+    // over the real name without dropping the gallery. Empty id = no
+    // agent selected.
     void setAgent(const QString &agentId, const QString &displayName);
 
     // Drop every scrap of state for an implant (agent deleted); resets

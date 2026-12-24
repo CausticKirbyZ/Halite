@@ -4,8 +4,10 @@
 /server/.shards/
 *.dwarf
 
-# Implant (mingw-w64 cross build)
-/implant/build/
+# Implant (mingw-w64 cross build) — build, build-x86 and any other
+# BUILD= directory; everything in them is regenerable
+# (objects, geode.exe, gen/mkhash, gen/pic_hash.h).
+/implant/build*/
 
 # Qt client (CMake)
 /client/build/
@@ -15,10 +17,15 @@
 *.db-journal
 *.db-wal
 *.db-shm
-/payloads/
+# Payload build output. The server builder's default is
+# <db dir>/payloads, so it can land anywhere — match at any level
+# (root, client/, ...), never just the repo root.
+payloads/
 *.exe
 *.o
 pic_sources.md
 *.png
 screenshots/
 docs/*.md
+./ai-docs/*
+./client/payloads/*

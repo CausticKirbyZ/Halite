@@ -1,11 +1,17 @@
 #include "screenshotsviewer.h"
+#include "savefilehelper.h"
+#include "uicommon.h"
+#include "uifmt.h"
+#include "windowframe.h"
 
 #include <QByteArray>
+#include <QBuffer>
 #include <QDialog>
 #include <QFileDialog>
 #include <QGridLayout>
 #include <QHBoxLayout>
 #include <QLabel>
+#include <QMessageBox>
 #include <QPushButton>
 #include <QResizeEvent>
 #include <QScrollArea>
@@ -21,18 +27,6 @@ constexpr int kCellMargin = 12;
 // Horizontal gap between grid cells.
 constexpr int kCellSpacing = 10;
 
-// RFC3339 ("2026-12-11T16:29:33Z") -> "2026-12-11 16:29" for the caption.
-// Anything shorter or oddly shaped is shown as-is.
-QString shortTimestamp(const QString &rfc3339)
-{
-    if (rfc3339.size() < 16) {
-        return rfc3339;
-    }
-    QString out = rfc3339.left(16);
-    out.replace(QLatin1Char('T'), QLatin1Char(' '));
-    return out;
-}
-
 } // namespace
 
 ScreenshotsViewer::ScreenshotsViewer(QWidget *parent) : QWidget(parent)
@@ -47,7 +41,7 @@ ScreenshotsViewer::ScreenshotsViewer(QWidget *parent) : QWidget(parent)
     m_refreshButton->setToolTip(QStringLiteral(
         "Re-fetch every screenshot the selected implant has taken"));
     m_refreshButton->setEnabled(false);
-    m_agentLabel = new QLabel(QStringLiteral("no agent selected"));
+    m_agentLabel = new QLabel(noAgentSelectedText());
     m_agentLabel->setObjectName(QStringLiteral("screenshotsAgentLabel"));
     toolbar->addWidget(m_refreshButton);
     toolbar->addStretch(1);
@@ -74,23 +68,26 @@ ScreenshotsViewer::ScreenshotsViewer(QWidget *parent) : QWidget(parent)
 void ScreenshotsViewer::setAgent(const QString &agentId,
                                  const QString &displayName)
 {
-    if (agentId != m_agentId) {
+    const bool switched = agentId != m_agentId;
+    if (switched) {
         m_agentId = agentId;
         // Swap in the cached gallery (empty when the implant has no
         // captures yet); the freshness refetch replaces it when it lands.
         m_shots = m_galleries.value(agentId);
-        rebuild();
     }
+    // Assign the name BEFORE any rebuild: the empty state names the
+    // implant, so rebuilding first would leak the previous agent's name
+    // into the new one's hint.
     m_agentName = displayName;
-    m_agentLabel->setText(
-        displayName.isEmpty()
-            ? (agentId.isEmpty() ? QStringLiteral("no agent selected")
-                                 : agentId)
-            : displayName);
+    m_agentLabel->setText(agentId.isEmpty()
+                              ? noAgentSelectedText()
+                              : agentDisplayText(agentId, displayName));
     m_refreshButton->setEnabled(!agentId.isEmpty());
-    // The empty-state label names the agent: refresh it when the gallery
-    // is empty (a populated grid ignores the name).
-    if (m_shots.isEmpty()) {
+    // Rebuild when the selected implant changed (the grid itself, or its
+    // empty state), and while the empty state is showing because its text
+    // names the implant — that also covers a display name arriving for
+    // the implant already on screen. A populated grid ignores the name.
+    if (switched || m_shots.isEmpty()) {
         rebuild();
     }
 }
@@ -177,18 +174,16 @@ void ScreenshotsViewer::rebuild()
     m_columns = columns;
 
     if (m_shots.isEmpty()) {
-        auto *empty = new QLabel(
-            m_agentName.isEmpty()
-                ? QStringLiteral("no agent selected")
-                : QStringLiteral("no screenshots for %1 yet — "
-                                 "run the screenshot task on it")
-                      .arg(m_agentName));
-        empty->setAlignment(Qt::AlignCenter);
-        empty->setObjectName(QStringLiteral("screenshotsEmptyLabel"));
-        auto *layout = new QVBoxLayout(m_canvas);
-        layout->addStretch(1);
-        layout->addWidget(empty, 0, Qt::AlignCenter);
-        layout->addStretch(1);
+        // The shared hint: no-selection keys off the id alone, and an
+        // implant without a display name still gets its id in the hint,
+        // never "no agent selected".
+        showCenteredEmptyState(
+            m_canvas,
+            agentEmptyStateText(m_agentId, m_agentName,
+                                QStringLiteral("screenshots"),
+                                QStringLiteral("run the screenshot task on "
+                                               "it")),
+            QStringLiteral("screenshotsEmptyLabel"));
         return;
     }
 
@@ -242,8 +237,15 @@ void ScreenshotsViewer::openFullSize(int index)
 
     auto *dialog = new QDialog(this);
     dialog->setAttribute(Qt::WA_DeleteOnClose);
-    dialog->setWindowTitle(QStringLiteral("Screenshot — task %1").arg(
-        shot.taskId));
+
+    // Save... rides in the title bar's action slot; the title bar's × is
+    // the close affordance, so the old bottom Save/Close row is gone —
+    // nothing is lost (the dialog is fire-and-forget: nobody reads its
+    // result, and WA_DeleteOnClose reaps it either way).
+    auto *saveButton = new QPushButton(QStringLiteral("Save..."));
+    saveButton->setObjectName(QStringLiteral("shotSaveButton"));
+    frameDialog(dialog, QStringLiteral("Screenshot — task %1").arg(shot.taskId),
+                saveButton);
 
     auto *layout = new QVBoxLayout(dialog);
     auto *scroll = new QScrollArea;
@@ -255,16 +257,6 @@ void ScreenshotsViewer::openFullSize(int index)
     scroll->setWidget(label);
     layout->addWidget(scroll, 1);
 
-    auto *buttons = new QHBoxLayout;
-    auto *saveButton = new QPushButton(QStringLiteral("Save…"));
-    saveButton->setObjectName(QStringLiteral("shotSaveButton"));
-    auto *closeButton = new QPushButton(QStringLiteral("Close"));
-    closeButton->setObjectName(QStringLiteral("shotCloseButton"));
-    buttons->addStretch(1);
-    buttons->addWidget(saveButton);
-    buttons->addWidget(closeButton);
-    layout->addLayout(buttons);
-
     connect(saveButton, &QPushButton::clicked, dialog, [dialog, shot] {
         const QString ext = shot.jpeg ? QStringLiteral("jpg")
                                       : QStringLiteral("png");
@@ -273,11 +265,27 @@ void ScreenshotsViewer::openFullSize(int index)
             QStringLiteral("screenshot-%1.%2")
                 .arg(shot.taskId)
                 .arg(ext));
-        if (!path.isEmpty()) {
-            shot.image.save(path);
+        if (path.isEmpty()) {
+            return;
+        }
+        // Encode first, then write through the same checked QSaveFile
+        // helper the raw downloads use: a failed save must never pass as
+        // success, and the atomic rename keeps the target file intact.
+        QByteArray bytes;
+        QBuffer buffer{&bytes};
+        buffer.open(QIODevice::WriteOnly);
+        if (!shot.image.save(&buffer, shot.jpeg ? "JPG" : "PNG")) {
+            QMessageBox::warning(dialog, QStringLiteral("Save screenshot"),
+                                 QStringLiteral("could not encode screenshot "
+                                                "for task %1")
+                                     .arg(shot.taskId));
+            return;
+        }
+        QString error;
+        if (!saveBytesToFile(path, bytes, &error)) {
+            QMessageBox::warning(dialog, QStringLiteral("Save screenshot"), error);
         }
     });
-    connect(closeButton, &QPushButton::clicked, dialog, &QDialog::accept);
 
     // Fit the capture where it fits; scroll beyond that.
     const QSize natural = shot.image.size();

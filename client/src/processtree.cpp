@@ -1,5 +1,7 @@
 #include "processtree.h"
 
+#include "uifmt.h"
+
 #include <QBitArray>
 #include <QHash>
 #include <QHBoxLayout>
@@ -57,7 +59,7 @@ ProcessTree::ProcessTree(QWidget *parent) : QWidget(parent)
         "Filter the tree by process name, pid or ppid (case-insensitive).\n"
         "Matches keep their place in the hierarchy; the parents above a "
         "match stay visible (dimmed) for context."));
-    m_agentLabel = new QLabel(QStringLiteral("no agent selected"));
+    m_agentLabel = new QLabel(noAgentSelectedText());
     m_agentLabel->setObjectName(QStringLiteral("processAgentLabel"));
     toolbar->addWidget(m_refreshButton);
     toolbar->addWidget(m_expandButton);
@@ -90,6 +92,14 @@ ProcessTree::ProcessTree(QWidget *parent) : QWidget(parent)
     m_tree->setColumnWidth(7, 220); // Container: SIDs run long
     layout->addWidget(m_tree, 1);
 
+    // The empty state takes the tree's slot (a QTreeView has no spanning
+    // hint row, so the tree hides while the centered hint shows — the
+    // Screenshots gallery's canvas gets the same treatment).
+    m_emptyLabel = new QLabel;
+    m_emptyLabel->setObjectName(QStringLiteral("processEmptyLabel"));
+    m_emptyLabel->setAlignment(Qt::AlignCenter);
+    layout->addWidget(m_emptyLabel, 1);
+
     connect(m_refreshButton, &QPushButton::clicked, this,
             &ProcessTree::refreshRequested);
     connect(m_expandButton, &QPushButton::clicked, this, [this]() {
@@ -106,11 +116,14 @@ ProcessTree::ProcessTree(QWidget *parent) : QWidget(parent)
             &ProcessTree::onSearchChanged);
     connect(m_tree, &QTreeView::customContextMenuRequested, this,
             &ProcessTree::onTreeContextMenu);
+
+    rebuildTree(); // empty-state hint until an agent is selected
 }
 
 void ProcessTree::setAgent(const QString &agentId, const QString &displayName)
 {
-    if (agentId != m_agentId) {
+    const bool switched = agentId != m_agentId;
+    if (switched) {
         // Park the outgoing agent's search text, then restore this one's.
         if (!m_agentId.isEmpty()) {
             m_searches.insert(m_agentId, m_searchBox->text());
@@ -121,17 +134,22 @@ void ProcessTree::setAgent(const QString &agentId, const QString &displayName)
         m_searchBox->blockSignals(false);
         // The cached snapshot (empty when the implant never ran ps).
         m_procs = m_snapshots.value(agentId);
-        m_model->removeRows(0, m_model->rowCount());
-        if (!m_procs.isEmpty()) {
-            rebuildTree();
-        }
     }
-    m_agentLabel->setText(
-        displayName.isEmpty()
-            ? (agentId.isEmpty() ? QStringLiteral("no agent selected")
-                                 : agentId)
-            : displayName);
+    // Assign the name BEFORE any rebuild: the empty state names the
+    // implant, so rebuilding first would leak the previous agent's name
+    // into the new one's hint.
+    m_agentName = displayName;
+    m_agentLabel->setText(agentId.isEmpty()
+                              ? noAgentSelectedText()
+                              : agentDisplayText(agentId, displayName));
     m_refreshButton->setEnabled(!agentId.isEmpty());
+    // Rebuild when the selected implant changed, and while the empty
+    // state is showing because it names the implant — that also covers a
+    // display name arriving for the implant already on screen. A
+    // populated tree ignores the name.
+    if (switched || m_procs.isEmpty()) {
+        rebuildTree();
+    }
 }
 
 void ProcessTree::dropAgent(const QString &agentId)
@@ -286,8 +304,18 @@ void ProcessTree::rebuildTree()
 {
     m_model->removeRows(0, m_model->rowCount());
     if (m_procs.isEmpty()) {
+        // The visible empty state in the tree's slot: the shared hint
+        // (no-selection keys off the id alone; an implant without a
+        // display name still gets its id, never "no agent selected").
+        m_emptyLabel->setText(agentEmptyStateText(
+            m_agentId, m_agentName, QStringLiteral("processes"),
+            QStringLiteral("run the ps task on it")));
+        m_tree->setVisible(false);
+        m_emptyLabel->setVisible(true);
         return;
     }
+    m_tree->setVisible(true);
+    m_emptyLabel->setVisible(false);
 
     const QString filter = m_searchBox->text().trimmed();
 
