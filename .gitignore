@@ -29,3 +29,4 @@ screenshots/
 docs/*.md
 ai-docs/*
 client/payloads/*
+client/build*
