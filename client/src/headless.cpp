@@ -89,6 +89,9 @@
 #include <QImage>
 #include <QKeyEvent>
 #include <QLabel>
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QJsonObject>
 #include <QLineEdit>
 #include <QMap>
 #include <QMenu>
@@ -2450,9 +2453,11 @@ static bool startHooks(QApplication &app, MainWindow &window)
         // ADS pane visibility + View-menu + agent title verification:
         //   HALITE_TABTEST=/tmp/tabtest QT_QPA_PLATFORM=offscreen \
         //     ./halite_client_headless
-        // Selects a fake agent row and checks the agent-scoped viewer pane
-        // titles pick up [id]-<view>. Then closes and re-opens the Jobs and
-        // Screenshots panes through their native View-menu toggle actions.
+        // Selects a fake agent row, checks that only its Console pane stays
+        // open, checks the agent-scoped titles pick up [id]-<view>, checks
+        // the Downloads quick action re-opens its pane, then closes and
+        // re-opens the Jobs and Screenshots panes through their native
+        // View-menu toggle actions.
         auto findAction = [&window](const QString &text) -> QAction * {
             for (QAction *action : window.findChildren<QAction *>()) {
                 if (action->text() == text) {
@@ -2485,7 +2490,12 @@ static bool startHooks(QApplication &app, MainWindow &window)
             ads::CDockWidget *files = findDock(window, QStringLiteral("Files"));
             ads::CDockWidget *agents =
                 findDock(window, QStringLiteral("Agents"));
-            if (!manager || !jobs || !shots || !console || !files || !agents) {
+            ads::CDockWidget *processes =
+                findDock(window, QStringLiteral("Processes"));
+            ads::CDockWidget *downloads =
+                findDock(window, QStringLiteral("Downloads"));
+            if (!manager || !jobs || !shots || !console || !files || !agents
+                || !processes || !downloads) {
                 fprintf(stderr, "tab test: required dock manager/pane missing\n");
                 ++g_hookFailures;
                 app.quit();
@@ -2515,7 +2525,108 @@ static bool startHooks(QApplication &app, MainWindow &window)
                         "(expect [test-agent]-console / [test-agent]-files)\n",
                         console->windowTitle().toUtf8().constData(),
                         files->windowTitle().toUtf8().constData());
+                if (auto *bar = window.findChild<QWidget *>(
+                        QStringLiteral("commandBar"))) {
+                    fprintf(stderr,
+                            "command bar: visible=%d geo=%dx%d+%d+%d\n",
+                            static_cast<int>(bar->isVisible()), bar->width(),
+                            bar->height(), bar->x(), bar->y());
+                }
+                fprintf(stderr,
+                        "selection panes: console=%d files=%d processes=%d "
+                        "screenshots=%d downloads=%d "
+                        "(closed: expect 0 1 1 1 1)\n",
+                        static_cast<int>(console->isClosed()),
+                        static_cast<int>(files->isClosed()),
+                        static_cast<int>(processes->isClosed()),
+                        static_cast<int>(shots->isClosed()),
+                        static_cast<int>(downloads->isClosed()));
+
+                // The new right-click Downloads action must be able to bring
+                // its pane back after selection closed it.
+                window.quickActionDownloads();
+                QApplication::processEvents();
+                fprintf(stderr,
+                        "quick action downloads: closed=%d (expect 0)\n",
+                        static_cast<int>(downloads->isClosed()));
+                if (auto *action = downloads->toggleViewAction()) {
+                    action->trigger(); // close it again before the toggle test
+                }
+                QApplication::processEvents();
+
+                // The Files quick action must re-open its pane and issue the
+                // session-cwd enum_dir probe.
+                int fetchCount = 0;
+                // The browser lives inside its ADS dock widget; reaching it
+                // through the page pointer is more reliable than a recursive
+                // findChild by object name.
+                auto *browser = qobject_cast<FilesBrowser *>(files->widget());
+                fprintf(stderr, "files browser found: %d\n",
+                        browser ? 1 : 0);
+                if (browser) {
+                    const auto connection = QObject::connect(
+                        browser, &FilesBrowser::fetchDir, &app,
+                        [&fetchCount](const QString &agentId,
+                                      const QString &path) {
+                            ++fetchCount;
+                            fprintf(stderr,
+                                    "files fetch: agent='%s' path='%s'\n",
+                                    agentId.toUtf8().constData(),
+                                    path.toUtf8().constData());
+                        });
+                    fprintf(stderr, "files fetch connection: %d\n",
+                            connection ? 1 : 0);
+                }
+                window.quickActionFiles();
+                QApplication::processEvents();
+                auto *filesTree = window.findChild<QTreeView *>(
+                    QStringLiteral("filesTree"));
+                auto *filesModel = filesTree ? filesTree->model() : nullptr;
+                fprintf(stderr,
+                        "quick action files: fetches=%d treeVisible=%d "
+                        "rows=%d\n",
+                        fetchCount,
+                        filesTree ? static_cast<int>(filesTree->isVisible())
+                                  : -1,
+                        filesModel ? filesModel->rowCount() : -1);
+
+                // Feed the pending cwd probe a synthetic listing so the
+                // headless run verifies the render path without a live
+                // implant: the tree must gain the drive row and the file
+                // list must show its entries.
+                if (browser) {
+                    QJsonArray entries;
+                    QJsonObject folder;
+                    folder.insert(QStringLiteral("name"), QStringLiteral("Windows"));
+                    folder.insert(QStringLiteral("is_dir"), true);
+                    folder.insert(QStringLiteral("size"), 0);
+                    entries.append(folder);
+                    QJsonObject file;
+                    file.insert(QStringLiteral("name"), QStringLiteral("hosts"));
+                    file.insert(QStringLiteral("is_dir"), false);
+                    file.insert(QStringLiteral("size"), 1234);
+                    entries.append(file);
+                    QJsonObject listing;
+                    listing.insert(QStringLiteral("path"), QStringLiteral("C:\\"));
+                    listing.insert(QStringLiteral("entries"), entries);
+                    const QString stdoutJson = QString::fromUtf8(
+                        QJsonDocument(listing).toJson(QJsonDocument::Compact));
+                    browser->ingestResult(QStringLiteral("test-agent"), /*taskId=*/0,
+                                          stdoutJson);
+                    QApplication::processEvents();
+                    filesNavDump(window, "files synthetic");
+                }
             }
+
+            // Selection closed the other viewer panes; open Screenshots
+            // through the same public path a right-click quick action uses
+            // before testing its View-menu toggle. Its title is now
+            // agent-scoped, so focus the dock pointer rather than the old
+            // base title.
+            shots->toggleView(true);
+            shots->setAsCurrentTab();
+            shots->raise();
+            QApplication::processEvents();
 
             if (jobsAction) jobsAction->trigger();
             if (shotsAction) shotsAction->trigger();
@@ -2531,7 +2642,8 @@ static bool startHooks(QApplication &app, MainWindow &window)
             if (shotsAction) shotsAction->trigger();
             QApplication::processEvents();
             focusDock(window, QStringLiteral("Jobs"));
-            focusDock(window, QStringLiteral("Screenshots"));
+            shots->setAsCurrentTab();
+            shots->raise();
             QApplication::processEvents();
             fprintf(stderr, "after re-open: Jobs=%d Screenshots=%d "
                             "(closed: %d %d; expect 1 1, 0 0)\n",

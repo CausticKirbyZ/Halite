@@ -42,8 +42,8 @@ cmake --build build -j
    login credentials.
 3. **Agents** tab (the first tab) — the implant list. Everything about an
    agent lives in its row: ID, name, status, hostname, user, IP, last
-   seen, sleep, pending tasks. Select a row and the command bar pops up
-   below the console: type commands (Cobalt Strike style — `help` lists
+   seen, sleep, pending tasks. Select a row and the command bar appears
+   at the bottom of the window: type commands (Cobalt Strike style — `help` lists
     them, up/down recalls history). Panes use Qt Advanced Docking System:
     drag a pane tab to snap it somewhere else, double-click it to float it,
     or drag it out of the main window. Closing a floating window re-docks its
@@ -91,7 +91,8 @@ cmake --build build -j
     newest data winning), so a client restart restores the console log,
     process tree, browsed file structure and prompt working directory
     instead of starting blank.
-6. Right-clicking an agent row offers four quick actions:
+6. Selecting an agent shows only its Console pane; right-clicking the agent
+   row offers the quick actions that open the other per-agent panes:
    - **View process tree** — runs `ps` and renders the reply as an
      expandable tree in the Processes tab (name, PID, PPID, session,
      user, integrity, AppContainer sandbox, PPL protection; processes
@@ -99,6 +100,8 @@ cmake --build build -j
    - **Capture screenshot** — runs `screenshot` on the implant; when the
      capture completes it appears in the Screenshots tab (which the
      action switches to).
+   - **View downloads** — opens the Downloads tab and refreshes the
+     implant's downloaded-file list.
    - **Browse files** — opens the Files tab and lists the implant's
      session cwd. The tab has two panes: a **directory browser** on the
      left — a dropdown tree of the file structure like the Processes

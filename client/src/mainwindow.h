@@ -33,7 +33,6 @@ class QPushButton;
 class QTableWidget;
 class QTimer;
 class QToolButton;
-class QToolBar;
 class QWidget;
 
 namespace ads {
@@ -76,6 +75,7 @@ public:
     void quickActionProcesses();   // "View process tree"
     void quickActionFiles();       // "Browse files"
     void quickActionScreenshot();  // "Capture screenshot"
+    void quickActionDownloads();   // "View downloads"
     void quickActionSleep();       // "Adjust sleep…"
     void quickActionKill();        // "Kill implant"
 
@@ -593,7 +593,6 @@ private:
     // Guards the floating-window close filter: moving the panes back into
     // the main container may itself close the now-empty floating window.
     QSet<ads::CFloatingDockContainer *> m_redockingFloating;
-    QToolBar *m_commandToolBar = nullptr;
     // Per-strip row-change tracking: a currentCellChanged that only
     // moved the COLUMN within the same row must not re-trigger the
     // row's detail fetch / console line (audit §7.4).

@@ -117,25 +117,28 @@ ads--CDockWidget {
     border: none;
 }
 
+/* Inactive tabs sit slightly above the panel; the active tab keeps the
+   panel colour and gets the pink accent outline so the current pane is
+   obvious even in a crowded tab strip. */
 ads--CDockWidgetTab {
     background-color: @control@;
-    border-right: 1px solid @separator@;
-    border-bottom: 1px solid @separator@;
+    border: 1px solid @separator@;
+    border-radius: 3px 3px 0 0;
     padding: 2px 4px;
 }
 
 ads--CDockWidgetTab[activeTab="true"] {
     background-color: @panel@;
-    border-bottom: 1px solid @panel@;
+    border: 1px solid @pink@;
 }
 
 ads--CDockWidgetTab QLabel {
     background: transparent;
-    color: @dimText@;
+    color: @lightCyan@;
 }
 
 ads--CDockWidgetTab[activeTab="true"] QLabel {
-    color: @text@;
+    color: @lightCyan@;
 }
 
 ads--CFloatingWidgetTitleBar {

@@ -11,5 +11,7 @@ build:
 	cmake -B $(BUILD_DIR) -DCMAKE_BUILD_TYPE=Release
 	cmake --build $(BUILD_DIR) -j
 
+# Drop every CMake tree (build, build-debug, build-headless, ...) — they are
+# all regenerable; .gitignore's client/build* covers the same set.
 clean:
-	rm -rf $(BUILD_DIR)
+	rm -rf build*

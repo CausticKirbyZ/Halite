@@ -67,7 +67,6 @@
 #include <QTableWidget>
 #include <QTableWidgetItem>
 #include <QTimer>
-#include <QToolBar>
 #include <QUrlQuery>
 #include <QVariant>
 #include <QToolButton>
@@ -229,6 +228,18 @@ MainWindow::MainWindow(QWidget *parent)
     connect(&m_api, &ApiClient::taskCreateFailed, this,
             [this](const QString &agentId, const QString &type,
                    const QJsonObject &args) {
+                // A failed Files-pane listing must clear its pending state
+                // so Refresh / the right-click action can retry it. The cwd
+                // probe has no node: requestedPath == "" clears that probe.
+                if (type == QLatin1String("enum_dir")) {
+                    m_filesBrowser->failFetch(
+                        agentId, /*taskId=*/0,
+                        args.value(QStringLiteral("path")).toString());
+                    showStatusMessage(QStringLiteral(
+                                          "enum_dir task failed — use Refresh "
+                                          "in the Files pane to retry"),
+                                      kStatusErrorMs);
+                }
                 // Exact match first (agent + type + args, newest first);
                 // fall back to the newest un-identified entry for the
                 // agent when the args no longer compare (a loop body's
@@ -547,15 +558,24 @@ void MainWindow::buildUi()
     // menu's tab toggles are registered as the pages are built below.
     buildMenuBar();
 
-    // Qt Advanced Docking System: the manager becomes this QMainWindow's
-    // central widget. Every page is a CDockWidget; the first workspace pane
-    // starts the top area and the first viewer pane the bottom area, then
-    // later panes are tabified into their group. ADS owns dragging, snapping,
-    // floating and re-docking from there.
+    // Qt Advanced Docking System: the manager fills a central wrapper whose
+    // bottom slot is reserved for the command bar. Every page is a
+    // CDockWidget; the first workspace pane starts the top area and the
+    // first viewer pane the bottom area, then later panes are tabified into
+    // their group. ADS owns dragging, snapping, floating and re-docking from
+    // there.
+    auto *centralWidget = new QWidget;
+    centralWidget->setObjectName(QStringLiteral("centralWidget"));
+    auto *centralLayout = new QVBoxLayout(centralWidget);
+    centralLayout->setContentsMargins(0, 0, 0, 0);
+    centralLayout->setSpacing(0);
+    setCentralWidget(centralWidget);
+
     ads::CDockManager::setConfigFlags(
         ads::CDockManager::DefaultOpaqueConfig
         | ads::CDockManager::AllTabsHaveCloseButton);
-    m_dockManager = new ads::CDockManager(this);
+    m_dockManager = new ads::CDockManager(centralWidget);
+    centralLayout->addWidget(m_dockManager, 1);
     m_dockManager->setObjectName(QStringLiteral("dockManager"));
     // ADS applies its own default stylesheet to the manager, which would
     // otherwise win over the application-wide Halite theme. Append the same
@@ -620,9 +640,10 @@ void MainWindow::buildUi()
     m_agentsTable = makeDataTable({QStringLiteral("ID"), QStringLiteral("Name"),
                                    QStringLiteral("Status"),
                                    QStringLiteral("Hostname"),
-                                   QStringLiteral("User"), QStringLiteral("Elevated"),
+                                   QStringLiteral("User"),
                                    QStringLiteral("IP"),
                                    QStringLiteral("Listener"),
+                                   QStringLiteral("Domain"),
                                    QStringLiteral("Process"),
                                    QStringLiteral("PID"),
                                    QStringLiteral("Last seen"),
@@ -648,13 +669,20 @@ void MainWindow::buildUi()
             [this](int column, Qt::SortOrder order) {
                 resortAgentsColumn(column, order);
             });
+    // Privilege has no dedicated column: the ID column's badge icon and
+    // the muted pink row wash carry it, so the definition lives in the ID
+    // header's tooltip instead. The Domain column's "-" needs explaining
+    // too — only DNS listeners carry a zone.
+    m_agentsTable->horizontalHeaderItem(0)->setToolTip(
+        QStringLiteral("elevated context: the privileged beacon badge and "
+                       "the muted pink row wash mark an implant running at "
+                       "token integrity High/System (same definition as the "
+                       "graph's privileged badge)"));
+    m_agentsTable->horizontalHeaderItem(7)->setToolTip(
+        QStringLiteral("the beacon listener's DNS zone — only DNS listeners "
+                       "carry one ('-' otherwise)"));
     // The counter column ticks every second; the date column is its
     // absolute counterpart. Tooltips say so where the operator looks.
-    m_agentsTable->horizontalHeaderItem(5)->setToolTip(
-        QStringLiteral("whether the implant runs in an elevated context — "
-                       "token integrity High/System (same definition as the "
-                       "graph's privileged badge); elevated rows get a muted "
-                       "pink wash"));
     m_agentsTable->horizontalHeaderItem(9)->setToolTip(
         QStringLiteral("the implant's process id on its host — from the "
                        "identity record the implant reports at check-in"));
@@ -1104,10 +1132,11 @@ void MainWindow::buildUi()
 
     // ---- command bar along the very bottom: appears when an implant is
     // selected, Cobalt Strike beacon-console style (prompt + typeable line;
-    // up/down recalls history, tab completes the command name). It rides a
-    // fixed bottom toolbar so the tab area above it stays fully available.
+    // up/down recalls history, tab completes the command name). It is the
+    // central layout's bottom slot, directly beneath the dock manager.
     m_commandBar = new QWidget;
     m_commandBar->setObjectName(QStringLiteral("commandBar"));
+    m_commandBar->setMinimumHeight(28);
     auto *commandLayout = new QHBoxLayout(m_commandBar);
     commandLayout->setContentsMargins(6, 4, 6, 4);
     m_commandPrompt = new QLabel(QStringLiteral("BEACON >"));
@@ -1120,13 +1149,7 @@ void MainWindow::buildUi()
     commandLayout->addWidget(m_commandPrompt);
     commandLayout->addWidget(m_commandEdit, 1);
     m_commandBar->setVisible(false);
-    m_commandToolBar = new QToolBar;
-    m_commandToolBar->setObjectName(QStringLiteral("commandToolBar"));
-    m_commandToolBar->setMovable(false);
-    m_commandToolBar->setFloatable(false);
-    m_commandToolBar->setAllowedAreas(Qt::BottomToolBarArea);
-    m_commandToolBar->addWidget(m_commandBar);
-    addToolBar(Qt::BottomToolBarArea, m_commandToolBar);
+    centralLayout->addWidget(m_commandBar, 0);
 
     // One spacing value for every status-bar item keeps the counts, server
     // identity, optional hosting state, and transient messages aligned.
@@ -1655,15 +1678,21 @@ static const QColor kElevatedRowTint(0x3b, 0x21, 0x40);
 
 void MainWindow::populateAgentsTable(const QJsonArray &agents)
 {
-    // id -> name for the Listener column (same cached listener rows the
-    // generate dialog reads). The server nulls agents.listener_id when its
-    // listener is deleted, so a null here means "no channel attributed";
-    // a stale cache falls back to the raw id (mirrors the Payloads tab).
+    // id -> name / id -> zone domain for the Listener and Domain columns
+    // (same cached listener rows the generate dialog reads). The server
+    // nulls agents.listener_id when its listener is deleted, so a null
+    // here means "no channel attributed"; a stale cache falls back to the
+    // raw id (mirrors the Payloads tab). Only DNS listeners carry a
+    // domain; every other kind leaves the Domain column at "-".
     QHash<QString, QString> listenerNames;
+    QHash<QString, QString> listenerDomains;
     for (const QJsonValue &value : m_listeners) {
         const QJsonObject listener = value.toObject();
-        listenerNames.insert(listener.value(QStringLiteral("id")).toString(),
+        const QString listenerId = listener.value(QStringLiteral("id")).toString();
+        listenerNames.insert(listenerId,
                              listener.value(QStringLiteral("name")).toString());
+        listenerDomains.insert(listenerId,
+                               listener.value(QStringLiteral("domain")).toString());
     }
 
     // id -> display label for the Via column (pivot parent attribution):
@@ -1717,18 +1746,7 @@ void MainWindow::populateAgentsTable(const QJsonArray &agents)
                                new QTableWidgetItem(agent.value(QStringLiteral("hostname")).toString()));
         m_agentsTable->setItem(row, 4,
                                new QTableWidgetItem(agent.value(QStringLiteral("username")).toString()));
-        auto *elevatedItem = new QTableWidgetItem(
-            elevated ? QStringLiteral("yes") : QStringLiteral("-"));
-        elevatedItem->setToolTip(
-            integrity.isEmpty() || integrity == QLatin1String("-")
-                ? QStringLiteral("integrity not reported — the implant has "
-                                 "not checked in yet")
-                : QStringLiteral("token integrity of the implant's process: %1%2")
-                      .arg(integrity,
-                           elevated ? QStringLiteral(" (privileged)")
-                                    : QString()));
-        m_agentsTable->setItem(row, 5, elevatedItem);
-        m_agentsTable->setItem(row, 6,
+        m_agentsTable->setItem(row, 5,
                                new QTableWidgetItem(agent.value(QStringLiteral("ip")).toString()));
         // The listener this implant beacons to. Null = no channel
         // attributed (never bound, or its listener was deleted); an id
@@ -1739,11 +1757,22 @@ void MainWindow::populateAgentsTable(const QJsonArray &agents)
                 ? QString()
                 : listenerId.toString();
         m_agentsTable->setItem(
-            row, 7,
+            row, 6,
             new QTableWidgetItem(listenerIdStr.isEmpty()
                                      ? QStringLiteral("-")
                                      : listenerNames.value(listenerIdStr,
                                                            listenerIdStr)));
+        // The listener's DNS zone (Domain column): only DNS listeners
+        // carry one, so everything else — and an unattributed agent —
+        // reads "-".
+        const QString listenerDomain =
+            listenerIdStr.isEmpty() ? QString()
+                                    : listenerDomains.value(listenerIdStr);
+        m_agentsTable->setItem(
+            row, 7,
+            new QTableWidgetItem(listenerDomain.isEmpty()
+                                     ? QStringLiteral("-")
+                                     : listenerDomain));
         // The process the implant runs inside of. Exe implants report
         // themselves; manual-map (bin) payloads report the host loader
         // (e.g. rundll32.exe). Comes from the os_info blob attached to
@@ -2150,9 +2179,17 @@ void MainWindow::onAgentRowChanged(int row, int)
     // implant was off-screen arrive with the refetch).
     m_downloadsViewer->setAgent(id, QString());
     m_api.listDownloads(id);
-    // Cobalt Strike style: the command bar appears for the selected implant,
-    // the console switches to that implant's own log, and the prompt picks
-    // up that implant's working directory.
+    // Cobalt Strike style: selecting an implant focuses its console and the
+    // command bar. The other per-agent viewer panes stay closed until their
+    // right-click quick action opens them, so a selection never leaves a
+    // pile of stale panes open for the previous implant.
+    hideTab(m_filesBrowser);
+    hideTab(m_processTree);
+    hideTab(m_screenshotsViewer);
+    hideTab(m_downloadsViewer);
+    if (m_consolePage) {
+        showTab(m_consolePage);
+    }
     m_commandCwd = m_agentCwd.value(id);
     updateCommandPrompt();
     m_commandBar->setVisible(true);
@@ -3794,6 +3831,9 @@ const AgentQuickAction kAgentQuickActions[] = {
      "Take a virtual-desktop screenshot; the capture lands in the "
      "Screenshots tab when it completes",
      &MainWindow::quickActionScreenshot},
+    {"View downloads",
+     "Show the implant's downloaded files in the Downloads tab",
+     &MainWindow::quickActionDownloads},
     {"Adjust sleep...",
      "Change this implant's check-in interval and jitter",
      &MainWindow::quickActionSleep},
@@ -3955,6 +3995,17 @@ void MainWindow::quickActionScreenshot()
     // dispatch, and onWsEvent refetches the gallery when the capture
     // completes — so the new thumbnail appears live in this tab.
     runCommandLine(QStringLiteral("screenshot"));
+}
+
+void MainWindow::quickActionDownloads()
+{
+    if (m_selectedAgentId.isEmpty()) {
+        return;
+    }
+    // Selection keeps this pane closed; the right-click action is the way
+    // back in. Refresh on open so the list matches the server's records.
+    showTab(m_downloadsViewer);
+    m_api.listDownloads(m_selectedAgentId);
 }
 
 void MainWindow::quickActionSleep()
@@ -4208,6 +4259,12 @@ void MainWindow::onFetchDir(const QString &agentId, const QString &path)
     if (agentId.isEmpty()) {
         return;
     }
+    // The cwd probe has no tree row to show while it is in flight, so give
+    // the operator immediate feedback instead of an apparently dead pane.
+    showStatusMessage(path.isEmpty()
+                          ? QStringLiteral("Listing implant files...")
+                          : QStringLiteral("Listing %1...").arg(path),
+                      kStatusGuardMs);
     QJsonObject args;
     if (!path.isEmpty()) {
         args.insert(QStringLiteral("path"), path);
