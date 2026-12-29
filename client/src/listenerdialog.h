@@ -2,6 +2,7 @@
 
 #include <QDialog>
 #include <QJsonObject>
+#include <QStringList>
 
 class ProfileEditor;
 class QCheckBox;
@@ -10,6 +11,7 @@ class QLabel;
 class QLineEdit;
 class QPlainTextEdit;
 class QSpinBox;
+class QFormLayout;
 
 /*
  * Modal dialog for creating or editing a listener — the named callback
@@ -17,6 +19,12 @@ class QSpinBox;
  * edit mode (setListener) prefills from the existing record. fields()
  * returns the JSON body for POST /api/v1/listeners or
  * PATCH /api/v1/listeners/:id.
+ *
+ * *bindAddresses* is the server-provided bind-address list (GET
+ * /api/v1/bind-addresses, cached in MainWindow) — the Host dropdown's
+ * source of truth. Empty (not loaded / fetch failed) falls back to the
+ * minimal static pair; either way the field stays editable, so a custom
+ * address or hostname can still be typed.
  *
  * Listeners are immutable after creation (docs/protocol.md "Malleable
  * profiles"): in edit mode every field but the enabled kill switch is
@@ -27,7 +35,8 @@ class ListenerDialog : public QDialog
 {
     Q_OBJECT
 public:
-    explicit ListenerDialog(QWidget *parent = nullptr);
+    explicit ListenerDialog(QWidget *parent = nullptr,
+                            const QStringList &bindAddresses = QStringList());
 
     void setListener(const QJsonObject &listener);
     QJsonObject fields() const;
@@ -40,12 +49,15 @@ private:
     // makeDialogErrorLabel) — the presentation the policy in uicommon.h
     // requires for field-level problems.
     void showError(const QString &message);
+    void updateKindControls();
 
+    QFormLayout *m_form = nullptr;
     QLineEdit *m_nameEdit = nullptr;
     QComboBox *m_kindCombo = nullptr;
-    QLineEdit *m_hostEdit = nullptr;
+    QComboBox *m_hostCombo = nullptr;
     QSpinBox *m_portSpin = nullptr;
     QLineEdit *m_domainEdit = nullptr;
+    QLineEdit *m_pipeEdit = nullptr;
     QSpinBox *m_sleepSpin = nullptr;
     QSpinBox *m_jitterSpin = nullptr;
     QCheckBox *m_enabledCheck = nullptr;

@@ -13,9 +13,10 @@
 #define IMPLANT_MAX_RESPONSE (64 * 1024 * 1024) /* cap on check-in response */
 #define IMPLANT_TASK_TIMEOUT 120000 /* kill a running task after this (ms) */
 #define IMPLANT_NET_TIMEOUT  30000  /* recv timeout (ms) */
+#define IMPLANT_MAX_CMDLINE  32767  /* CreateProcessA's command-line cap */
 
 typedef struct {
-    char host[256];
+    char host[257]; /* full Windows named-pipe path plus NUL */
     int  port;
     /* Baked-in payload build id (HALITE_PAYLOAD_ID). The FIRST check-in sends
      * it instead of an identity and the server answers with the minted

@@ -1,10 +1,12 @@
 #include "logindialog.h"
+#include "serverurl.h"
 #include "uicommon.h"
 #include "windowframe.h"
 
 #include <QDialogButtonBox>
 #include <QFormLayout>
 #include <QJsonDocument>
+#include <QJsonParseError>
 #include <QJsonObject>
 #include <QLabel>
 #include <QLineEdit>
@@ -29,8 +31,9 @@ LoginDialog::LoginDialog(QWidget *parent)
             .toString());
     m_urlEdit->setObjectName(QStringLiteral("loginUrlEdit"));
     m_urlEdit->setToolTip(QStringLiteral(
-        "Server URL, e.g. http://192.168.1.111:3000\n"
-        "A bare host defaults to port 3000."));
+        "Server URL, e.g. http://192.168.1.111:3000 or https://halite.example.com\n"
+        "A bare host defaults to port 3000; https keeps TLS for every "
+        "later REST and WebSocket call."));
     form->addRow(QStringLiteral("URL"), m_urlEdit);
 
     m_userEdit = new QLineEdit(
@@ -74,80 +77,105 @@ LoginDialog::LoginDialog(QWidget *parent)
 
 void LoginDialog::attemptLogin()
 {
-    const QString user = m_userEdit->text().trimmed();
+    // One attempt in flight at a time (audit §1.3): the button AND the
+    // password field's Return both funnel here, and the old code let a
+    // second attempt race the first — two replies, two success signals,
+    // stale credentials accepted. The generation is bumped BEFORE the
+    // previous reply is cancelled (abort() can deliver finished()
+    // synchronously), so the stale reply's handler drops itself.
+    const int generation = ++m_generation;
+    if (m_reply) {
+        m_reply->abort();
+        m_reply->deleteLater();
+        m_reply = nullptr;
+    }
+
+    const QString user = m_userEdit->text();
     const QString pass = m_passEdit->text();
-    QString urlText = m_urlEdit->text().trimmed();
-    if (urlText.isEmpty() || user.isEmpty() || pass.isEmpty()) {
+    const QString urlText = m_urlEdit->text().trimmed();
+    // The username is NOT trimmed on the wire: config-seeded accounts
+    // with boundary whitespace are valid server-side (audit §7.4) — the
+    // empty check trims, the request carries the raw text.
+    if (urlText.isEmpty() || user.trimmed().isEmpty() || pass.isEmpty()) {
         showError(QStringLiteral("URL, username and password are all required."));
         return;
     }
 
-    // Parse the URL by hand: scheme optional, port optional (3000 is the
-    // server's default), trailing path dropped.
-    QString scheme = QStringLiteral("http");
-    if (urlText.startsWith(QLatin1String("https://"))) {
-        scheme = QStringLiteral("https");
-        urlText = urlText.mid(8);
-    } else if (urlText.startsWith(QLatin1String("http://"))) {
-        urlText = urlText.mid(7);
-    }
-    const int slash = urlText.indexOf(QLatin1Char('/'));
-    if (slash >= 0) {
-        urlText = urlText.left(slash);
-    }
-    QString host = urlText;
-    int port = 3000;
-    const int colon = host.lastIndexOf(QLatin1Char(':'));
-    if (colon >= 0) {
-        const QString portText = host.mid(colon + 1);
-        host = host.left(colon);
-        bool ok = false;
-        port = portText.toInt(&ok);
-        if (!ok || port <= 0 || port > 65535) {
-            showError(QStringLiteral("Invalid port in URL."));
-            return;
-        }
-    }
-    if (host.isEmpty()) {
-        showError(QStringLiteral("Invalid URL."));
+    // One validated parser for the whole client (audit §1.2): scheme
+    // case-insensitive, bracketed IPv6, path prefix preserved, query/
+    // fragment dropped, port validated. The normalized origin is what
+    // the REST client and the WebSocket keep — https stays https
+    // end to end (audit §1.1).
+    QUrl base;
+    QString urlError;
+    if (!serverurl::parseServerUrl(urlText, &base, &urlError)) {
+        showError(urlError);
         return;
     }
-
-    const QUrl base(scheme + QLatin1String("://") + host + QLatin1Char(':')
-                     + QString::number(port));
 
     m_errorLabel->setVisible(false);
     m_loginButton->setEnabled(false);
 
-    QNetworkRequest request{QUrl(base.toString() + QStringLiteral("/api/v1/auth/login"))};
+    QNetworkRequest request{serverurl::resolvePath(base,
+                                                   QStringLiteral("/api/v1/auth/login"))};
     request.setHeader(QNetworkRequest::ContentTypeHeader, "application/json");
+    // Bounded attempt: a server that accepts and never responds used to
+    // leave the button disabled indefinitely.
+    request.setTransferTimeout(30000);
     QJsonObject body;
     body.insert(QStringLiteral("username"), user);
     body.insert(QStringLiteral("password"), pass);
-    QNetworkReply *reply =
-        m_nam.post(request, QJsonDocument(body).toJson(QJsonDocument::Compact));
+    m_reply = m_nam.post(request, QJsonDocument(body).toJson(QJsonDocument::Compact));
 
-    connect(reply, &QNetworkReply::finished, this,
-            [this, reply, base, user]() {
+    connect(m_reply, &QNetworkReply::finished, this,
+            [this, generation, base, user]() {
+                if (generation != m_generation) {
+                    return; // superseded by a newer attempt
+                }
+                QNetworkReply *reply = m_reply;
+                if (!reply) {
+                    return;
+                }
+                m_reply = nullptr;
                 const int status =
                     reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
                 const QByteArray raw = reply->readAll();
+                const QNetworkReply::NetworkError netError = reply->error();
                 const QString transportError = reply->errorString();
                 reply->deleteLater();
+
+                if (generation != m_generation) {
+                    return; // a newer attempt owns the dialog now
+                }
                 m_loginButton->setEnabled(true);
 
+                if (netError != QNetworkReply::NoError && status == 0) {
+                    showError(transportError);
+                    return;
+                }
                 if (status == 200) {
-                    const QJsonDocument doc = QJsonDocument::fromJson(raw);
+                    QJsonParseError parseError;
+                    const QJsonDocument doc =
+                        QJsonDocument::fromJson(raw, &parseError);
                     const QString apiKey =
                         doc.object().value(QStringLiteral("api_key")).toString();
-                    if (!apiKey.isEmpty()) {
+                    if (parseError.error == QJsonParseError::NoError &&
+                        !apiKey.isEmpty()) {
                         QSettings settings;
+                        // Sanitized origin only (no query/fragment — a
+                        // malformed URL used to retain query-supplied
+                        // secrets in the settings file, audit §1.6).
                         settings.setValue(QStringLiteral("connection/lastUrl"),
                                            base.toString());
                         settings.setValue(QStringLiteral("connection/lastUser"), user);
                         m_url = base;
                         m_username = user;
                         m_apiKey = apiKey;
+                        // The password's lifetime ends with the attempt
+                        // (audit §1.6): clear the field so the dialog
+                        // (which stays in scope for the whole event loop)
+                        // does not keep it around.
+                        m_passEdit->clear();
                         emit loginSucceeded(m_url, m_username, m_apiKey);
                         accept();
                         return;
@@ -160,9 +188,11 @@ void LoginDialog::attemptLogin()
                 if (status == 0) {
                     message = transportError;
                 } else {
-                    const QJsonDocument doc = QJsonDocument::fromJson(raw);
+                    QJsonParseError parseError;
+                    const QJsonDocument doc =
+                        QJsonDocument::fromJson(raw, &parseError);
                     const QJsonValue error = doc.object().value(QStringLiteral("error"));
-                    if (error.isString()) {
+                    if (parseError.error == QJsonParseError::NoError && error.isString()) {
                         message = error.toString();
                     }
                 }

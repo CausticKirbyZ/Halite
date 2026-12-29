@@ -1,5 +1,6 @@
 #include "graphview.h"
 #include "palette.h"
+#include "uifmt.h"
 
 #include <QApplication>
 #include <QGraphicsItem>
@@ -226,8 +227,12 @@ public:
     void contextMenuEvent(QGraphicsSceneContextMenuEvent *event) override
     {
         event->accept();
-        emit m_view->agentContextMenu(
-            m_id, m_view->mapToGlobal(event->scenePos().toPoint()));
+        // mapToGlobal expects VIEWPORT coordinates; the scene position
+        // only coincides with them at zoom 1 / no pan, so a panned or
+        // zoomed graph used to open the menu at the wrong screen spot
+        // (audit §6.11).
+        const QPoint viewPos = m_view->mapFromScene(event->scenePos());
+        emit m_view->agentContextMenu(m_id, m_view->mapToGlobal(viewPos));
     }
 
 protected:
@@ -627,23 +632,28 @@ void GraphView::updateNodeLooks()
 
         // Tooltip: the same story the Agents table row tells, incl. the
         // listener / pivot-parent resolution (stale ids fall back to raw).
-        QString tip = QStringLiteral("<b>%1</b>").arg(name.isEmpty() ? id : name);
-        tip += QStringLiteral("<br/>id: %1").arg(id);
-        tip += QStringLiteral("<br/>status: %1").arg(status);
+        // Every server-provided value is HTML-escaped (audit §6.10):
+        // names are not restricted to HTML-safe characters, and an
+        // unescaped "<b>" would render as formatting (rich-text
+        // tooltips even load local resources for markup-like text).
+        QString tip =
+            QStringLiteral("<b>%1</b>").arg(htmlEscape(name.isEmpty() ? id : name));
+        tip += QStringLiteral("<br/>id: %1").arg(htmlEscape(id));
+        tip += QStringLiteral("<br/>status: %1").arg(htmlEscape(status));
         if (!hostname.isEmpty()) {
-            tip += QStringLiteral("<br/>host: %1").arg(hostname);
+            tip += QStringLiteral("<br/>host: %1").arg(htmlEscape(hostname));
         }
         if (!user.isEmpty()) {
-            tip += QStringLiteral("<br/>user: %1").arg(user);
+            tip += QStringLiteral("<br/>user: %1").arg(htmlEscape(user));
         }
         if (!integrity.isEmpty() && integrity != QLatin1String("-")) {
             tip += QStringLiteral("<br/>integrity: %1%2")
-                       .arg(integrity,
+                       .arg(htmlEscape(integrity),
                             privileged ? QStringLiteral(" (privileged)")
                                        : QString());
         }
         if (!ip.isEmpty()) {
-            tip += QStringLiteral("<br/>ip: %1").arg(ip);
+            tip += QStringLiteral("<br/>ip: %1").arg(htmlEscape(ip));
         }
         const QString listenerId = agent.value(QStringLiteral("listener_id")).toString();
         if (listenerId.isEmpty()) {
@@ -655,7 +665,8 @@ void GraphView::updateNodeLooks()
                 listenerName = listenerIt.value().value(QStringLiteral("name")).toString();
             }
             tip += QStringLiteral("<br/>listener: %1")
-                       .arg(listenerName.isEmpty() ? listenerId : listenerName);
+                       .arg(htmlEscape(listenerName.isEmpty() ? listenerId
+                                                              : listenerName));
         }
         const QString parentId = agent.value(QStringLiteral("parent_agent_id")).toString();
         if (parentId.isEmpty()) {
@@ -669,7 +680,7 @@ void GraphView::updateNodeLooks()
                                   ? parent.value(QStringLiteral("name")).toString()
                                   : parentHost;
             }
-            tip += QStringLiteral("<br/>via %1").arg(parentLabel);
+            tip += QStringLiteral("<br/>via %1").arg(htmlEscape(parentLabel));
         }
 
         node->setInfo(id,
@@ -691,15 +702,17 @@ void GraphView::updateNodeLooks()
         const int port = listener.value(QStringLiteral("port")).toInt();
         const bool enabled = listener.value(QStringLiteral("enabled")).toBool();
 
-        QString tip = QStringLiteral("<b>%1</b>").arg(name.isEmpty() ? id : name);
-        tip += QStringLiteral("<br/>id: %1").arg(id);
-        tip += QStringLiteral("<br/>kind: %1").arg(kind);
+        // Escaped like the agent tooltip (audit §6.10).
+        QString tip =
+            QStringLiteral("<b>%1</b>").arg(htmlEscape(name.isEmpty() ? id : name));
+        tip += QStringLiteral("<br/>id: %1").arg(htmlEscape(id));
+        tip += QStringLiteral("<br/>kind: %1").arg(htmlEscape(kind));
         tip += QStringLiteral("<br/>endpoint: %1:%2")
-                   .arg(listener.value(QStringLiteral("host")).toString())
+                   .arg(htmlEscape(listener.value(QStringLiteral("host")).toString()))
                    .arg(port);
         const QString domain = listener.value(QStringLiteral("domain")).toString();
         if (!domain.isEmpty()) {
-            tip += QStringLiteral("<br/>zone: %1").arg(domain);
+            tip += QStringLiteral("<br/>zone: %1").arg(htmlEscape(domain));
         }
         tip += enabled ? QStringLiteral("<br/>enabled")
                        : QStringLiteral("<br/>disabled");
@@ -982,10 +995,13 @@ void GraphView::zoomAtViewPoint(const QPoint &viewPos, double factor)
     }
     const QPointF before = mapToScene(viewPos);
     scale(factor, factor);
+    // After the scale, the anchored scene point maps somewhere else;
+    // translate by the scene-coordinate difference to bring it back
+    // under the cursor (audit §6.12: the old code added the difference
+    // to the PIXEL-based scrollbars, which jumps off-center and
+    // truncates the fractional correction).
     const QPointF after = mapToScene(viewPos);
-    const QPointF delta = after - before;
-    horizontalScrollBar()->setValue(horizontalScrollBar()->value() + delta.x());
-    verticalScrollBar()->setValue(verticalScrollBar()->value() + delta.y());
+    translate(after.x() - before.x(), after.y() - before.y());
     m_viewTouched = true;
 }
 

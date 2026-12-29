@@ -217,15 +217,20 @@ static pic_module *pic_find_module_hash(uint64_t want)
     return NULL;
 }
 
+/* Forward-chain depth limit: a crafted/cyclic export table must not
+ * spin the resolver forever (each hop is one recursive call). */
+#define PIC_EXPORT_MAX_HOPS 8
+
 /* Resolves one export inside one module image by walking its export
  * directory and hash-matching names (salted ROR13-64, no strcmp). Handles
- * name-only lookups; forwarded exports resolve one hop. Returns NULL when
- * absent. */
-static void *pic_export_hash(void *base, uint64_t want)
+ * name-only lookups; forwarded exports are resolved recursively (bounded
+ * by *hops). Returns NULL when absent. */
+static void *pic_export_hash_depth(void *base, uint64_t want, int *hops)
 {
-    if (!base) {
+    if (!base || *hops >= PIC_EXPORT_MAX_HOPS) {
         return NULL;
     }
+    (*hops)++;
     PIMAGE_DOS_HEADER dos = (PIMAGE_DOS_HEADER)base;
     if (dos->e_magic != IMAGE_DOS_SIGNATURE) {
         return NULL;
@@ -254,32 +259,52 @@ static void *pic_export_hash(void *base, uint64_t want)
             void *fn = (void *)((char *)base + funcs[ords[i]]);
             /* Forwarded export: the "function" RVA lands inside the export
              * directory as a string naming the real target, e.g.
-             * "NTDLL.RtlFoo" or a bare "RtlFoo". One hop; the target name
-             * is hashed from the runtime string (nothing precomputed). */
+             * "NTDLL.RtlFoo" or a bare "RtlFoo". The target name is
+             * hashed from the runtime string (nothing precomputed). */
             DWORD fn_rva = (DWORD)((char *)fn - (char *)base);
             if (fn_rva >= exp->VirtualAddress &&
                 fn_rva < exp->VirtualAddress + exp->Size) {
                 const char *fwd = (const char *)fn;
                 const char *dot = strchr(fwd, '.');
-                if (dot) {
-                    char modname[64];
+                if (dot && dot > fwd) {
+                    /* Cross-module forward. The token names the module
+                     * WITHOUT the ".dll" suffix ("NTDLL"), while the
+                     * loaded-module list carries full names
+                     * ("ntdll.dll") - append it before the lookup, or
+                     * the match can never succeed and the API slot
+                     * stays NULL. */
+                    char modname[72];
                     size_t mlen = (size_t)(dot - fwd);
-                    if (mlen >= sizeof(modname)) {
-                        mlen = sizeof(modname) - 1;
+                    if (mlen < sizeof(modname) - 4) {
+                        memcpy(modname, fwd, mlen);
+                        memcpy(modname + mlen, ".dll", 4);
+                        modname[mlen + 4] = '\0';
+                        pic_module *m = pic_find_module(modname);
+                        if (m) {
+                            void *target =
+                                pic_export_hash_depth(m->base,
+                                                      pic_hash64(dot + 1),
+                                                      hops);
+                            if (target) {
+                                return target;
+                            }
+                        }
                     }
-                    memcpy(modname, fwd, mlen);
-                    modname[mlen] = '\0';
-                    pic_module *m = pic_find_module(modname);
-                    if (m) {
-                        return pic_export_hash(m->base, pic_hash64(dot + 1));
-                    }
+                    /* Module absent (or the target missing there): fall
+                     * through to the same-module resolution below. */
                 }
-                return pic_export_hash(base, pic_hash64(fwd));
+                return pic_export_hash_depth(base, pic_hash64(fwd), hops);
             }
             return fn;
         }
     }
     return NULL;
+}
+
+static void *pic_export_hash(void *base, uint64_t want)
+{
+    int hops = 0;
+    return pic_export_hash_depth(base, want, &hops);
 }
 
 static int loader_peb(void)

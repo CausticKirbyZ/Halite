@@ -6,7 +6,8 @@ updates (agent check-ins, task dispatch/completion, listener changes).
 
 ## Build
 
-Requires Qt 6 with Widgets, Network, and WebSockets (tested with 6.12):
+Requires Qt 6 with Widgets, Network, WebSockets, Pdf, and PdfWidgets
+(tested with 6.12):
 
 ```sh
 cmake -B build -DCMAKE_BUILD_TYPE=Release
@@ -48,9 +49,10 @@ cmake --build build -j
    closing it hides the tab (the pane stays alive), and the menu bar's
    **View** menu re-opens any closed tab — its checkable entries mirror
    what is docked (a closed or floating tab is unchecked). The bar also
-   has **File** (Connect, Exit) and **Edit**
-   (Clear log). The border between the tab board and the
-   console is draggable — pull it to give the log more (or less) room.
+   has **File** (Connect, Exit), **Edit** (Clear log) and **Docs** (the
+   built-in documentation — see below). The border between the tab board
+   and the console is draggable — pull it to give the log more (or less)
+   room.
 4. **Event log** tab (right beside Agents) — the server's own log, kept
    apart from the per-implant console: beacon check-ins and first
    connections ("beacon connected"), the task lifecycle, listener and
@@ -76,9 +78,13 @@ cmake --build build -j
    with the `download` task — one row per download, newest first, with
    the remote path, filename, size and SHA-256. The server records
    downloads in its `downloads` table (the raw bytes never ride the
-   list); double-clicking a row (or **Save...**) fetches the stored bytes
-   and writes them to the chosen local path, the dialog prefilled with
-   the remote filename. It refreshes when you select the agent, on
+    list). Selecting a row previews `.txt` files as plain text and `.pdf`
+    files through Qt Pdf; other types keep the save action. The search
+    field filters filenames by default, and **Search in files** also
+    matches `.txt` contents (filename OR contents, case-insensitive).
+    Double-clicking a row (or **Save...**) fetches the stored bytes and
+    writes them to the chosen local path, the dialog prefilled with the
+    remote filename. It refreshes when you select the agent, on
    **Refresh**, and live whenever a download completes.
     The server keeps a persistent session record per implant (console
     transcript, process snapshots, directory listings, working directory —
@@ -142,11 +148,20 @@ cmake --build build -j
    stays `-` until an implant first checks in with the payload, at which
    point the agent row appears in the Agents tab (named after the implant's
    hostname). Status changes arrive live over the WebSocket and the row
-   flips to `ready`, then **Download** saves the artifact. A `ps1` artifact
-   is a self-contained PowerShell dropper with the implant base64-embedded —
-   run it on the target and it decodes and starts the implant. A `bin`
-   artifact (x64 only) is the raw position-independent blob for
-   manual-map/reflective loaders — see `implant/README.md` ("PIC blob").
+   flips to `ready`, then **Download** saves the artifact. This tab lists the
+   `exe` and `bin` builds (`bin`, x64 only, is the raw position-independent
+   blob for manual-map/reflective loaders — see `implant/README.md`
+   ("PIC blob")).
+
+   The **Loaders** tab next to it manages the **loader templates** — stored,
+   editable Crinja/Jinja text, not per-payload builds: **New loader...** /
+   **Edit...** / **Delete**, with a **Docs…** button and an on-demand
+   **Variables** sidebar listing the payload variables a template can use
+   (double-click inserts `{{ payload.base64 }}` at the cursor). The seeded
+   `base-ps1`/`base-hta` templates execute the blob in the script host
+   process; any template can be rendered around any bin payload. Right-click
+   a payload row for **Download with loader...** to render and save one, or
+   append `&loader_id=<id>` to a hosting URL (docs/protocol.md "Loaders").
 
 10. **BOFs** tab — stored COFF object files (BOFs) for in-memory
     execution in an implant. **Upload...** picks a local `.obj`/`.o` and
@@ -191,6 +206,20 @@ cmake --build build -j
     bottom panels follow), double-click to open its console, right-click
     for the quick actions plus *Open console* / *Copy id*.
 
+13. **Docs** menu — the built-in documentation dialog: a topic list on
+    the left, the topic's **markdown** rendered on the right (Qt's
+    native markdown reader — headings, tables, fenced code; no extra
+    dependency). **Docs ▸ How Halite works...** opens the overview
+    (what the three pieces are, how a command travels, where the wire
+    contract lives); the other topics
+    cover beacons & check-ins, listeners & transports, payloads &
+    loaders, **pivot beacons** (the step-by-step relay how-to: `pivot
+    <port>` on the parent, a tcp-transport payload pointed at its pivot
+    port, operate the child like any implant) and working with
+    implants. **Docs ▸ Command reference...** jumps straight to the
+    command bar's full command table — rendered from the same text
+    `help` prints, so the dialog and the command never drift.
+
 Agents can't be created manually — they appear on their first check-in.
 
 ## Theme
@@ -214,23 +243,26 @@ plan §5.3 matrix): `HALITE_DEMO`, `HALITE_DEMO_CMD`,
 `HALITE_PERAGENT_B`), `HALITE_INJECT` (with `HALITE_INJECT_AGENT`),
 `HALITE_FILESNAV` (with `HALITE_FILESNAV_AGENT`), `HALITE_SEENAGE`,
 `HALITE_DETACH_SHOT`, `HALITE_TABTEST`, `HALITE_EVENTLOG_SHOT`,
-`HALITE_GRAPH`, `HALITE_SCREENSHOT_TAB`, `HALITE_QUICKACTION` and
-`HALITE_QUICKACTION_WAIT_MS`. Each hook's inputs are documented in the
-driver's header comment (`src/headless.cpp`).
+`HALITE_GRAPH`, `HALITE_DOCS_SHOT`, `HALITE_SCREENSHOT_TAB`,
+`HALITE_QUICKACTION` and `HALITE_QUICKACTION_WAIT_MS`. Each hook's
+inputs are documented in the driver's header comment
+(`src/headless.cpp`).
 
 ## Layout
 
 ```
 src/main.cpp           application entry (normal startup only: login dialog, main window, event loop)
 src/headless.cpp       optional demo/headless verification driver (separate halite_client_headless target, -DHALITE_CLIENT_HEADLESS=ON): env-driven hooks exercising the same public UI
-src/mainwindow.*       operator UI: menu bar (File/Edit/View with per-tab toggles), Agents/Event log/Jobs/Listeners/Payloads/BOFs/Dotnet/Graph tabs, bottom tab pane (Console/Files/Processes/Screenshots/Downloads), command bar, agent quick actions, status-bar collection counts + connection/hosting indicators
+src/mainwindow.*       operator UI: menu bar (File/Edit/View/Docs with per-tab toggles), Agents/Event log/Jobs/Listeners/Payloads/Loaders/BOFs/Dotnet/Graph tabs, bottom tab pane (Console/Files/Processes/Screenshots/Downloads), command bar, agent quick actions, status-bar collection counts + connection/hosting indicators
 src/filesbrowser.*     Files tab: lazy enum_dir directory browser (greyed unknown folders) + sortable file list + path box
 src/processtree.*      Processes tab: ps output parsed into a nested process tree
 src/screenshotsviewer.* Bottom-pane Screenshots tab: thumbnail gallery of an agent's screenshot captures + full-size view
-src/downloadsviewer.*  Bottom-pane Downloads tab: per-agent list of pulled files (path, filename, size, SHA-256) + save-to-disk
+src/downloadsviewer.*  Bottom-pane Downloads tab: per-agent list of pulled files (path, filename, size, SHA-256), TXT/PDF preview pane, filename/content search, save-to-disk
+src/docsviewer.*       Docs menu's documentation dialog: topic list + markdown content pane (QTextBrowser + the native QTextDocument markdown reader; overview, beacons, listeners, payloads, pivot beacons, ...; the command-reference topic renders MainWindow::commandReferenceText, the same table `help` prints)
 src/graphview.*        Graph tab: agents/listeners/pivot-chain topology graph (layered layout, pan/zoom, node interactions)
 src/listenerdialog.*   create/edit dialog for listener callback endpoints
-src/payloadgenerator.* listener-first build-options dialog for implant payload builds
+src/payloadgenerator.* listener-first build-options dialog for implant payload builds (exe/bin)
+src/loadereditor.*     Loaders tab template editor: name/kind/body with Docs… and an on-demand payload-variable sidebar
 src/theme.*            neon-grid QSS stylesheet
 src/apiclient.*        async REST wrapper (QNetworkAccessManager + Bearer auth)
 src/wsclient.*         event-hub WebSocket with automatic reconnect

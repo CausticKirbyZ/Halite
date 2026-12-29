@@ -2,7 +2,9 @@ require "db"
 require "sqlite3"
 require "openssl" # create_bof: SHA256 of the stored object bytes
 require "./models"
+require "./builder" # dispatch_tasks: inject tasks size their payload artifact
 require "./dotnet_metadata"
+require "./loaders" # seed_loaders: the ps1/hta base template bodies
 
 module Halite
   # SQLite-backed persistence: agents, tasks, results, events, API tokens,
@@ -12,23 +14,46 @@ module Halite
 
     # DB::Serializable maps rows by column name (strict): computed columns
     # carry AS aliases matching the struct fields they feed.
-    AGENT_COLUMNS    = "a.id, a.name, a.key, a.status, a.tags, a.notes, a.hostname, a.username, a.ip, a.os_info, a.first_seen, a.last_seen, a.sleep, a.jitter, a.listener_id, a.parent_agent_id, (SELECT COUNT(*) FROM tasks t WHERE t.agent_id = a.id AND t.status = 'queued') AS pending_tasks"
+    AGENT_COLUMNS    = "a.id, a.name, a.key, a.status, a.tags, a.notes, a.hostname, a.username, a.ip, a.os_info, a.first_seen, a.last_seen, a.sleep, a.jitter, a.listener_id, a.parent_agent_id, a.pivot_only, (SELECT COUNT(*) FROM tasks t WHERE t.agent_id = a.id AND t.status = 'queued') AS pending_tasks"
     TASK_COLUMNS     = "id, agent_id, type, args, status, created_at, dispatched_at, completed_at"
     LOOP_COLUMNS     = "id, agent_id, type, args, count, interval_sec, iteration, status, created_at, next_run_at"
-    PAYLOAD_COLUMNS  = "id, agent_id, listener_id, artifact, arch, host, port, sleep, jitter, name, status, size, log, created_at, transport, dns_domain, debug, kill_date, sleep_tech, sleep_mask, profile"
-    LISTENER_COLUMNS = "l.id, l.name, l.host, l.port, l.sleep, l.jitter, l.enabled, l.notes, l.created_at, l.kind, l.domain, l.profile, (SELECT COUNT(*) FROM agents a WHERE a.listener_id = l.id) AS agent_count, (SELECT COUNT(*) FROM payloads p WHERE p.listener_id = l.id) AS payload_count"
+    PAYLOAD_COLUMNS  = "id, agent_id, listener_id, artifact, arch, host, port, sleep, jitter, name, status, size, log, created_at, transport, dns_domain, debug, kill_date, sleep_tech, sleep_mask, profile, pipe_path"
+    LISTENER_COLUMNS = "l.id, l.name, l.host, l.port, l.sleep, l.jitter, l.enabled, l.notes, l.created_at, l.kind, l.domain, l.profile, l.pipe_path, (SELECT COUNT(*) FROM agents a WHERE a.listener_id = l.id) AS agent_count, (SELECT COUNT(*) FROM payloads p WHERE p.listener_id = l.id) AS payload_count"
     WEBHOOK_COLUMNS  = "id, name, url, events, template, enabled, created_at"
     BOF_COLUMNS      = "id, name, sha256, size, created_at"
     DOTNET_COLUMNS   = "id, name, sha256, size, dotnet_version, created_at"
+    LOADER_COLUMNS   = "id, name, kind, body, created_at, updated_at"
     DOWNLOAD_COLUMNS = "id, agent_id, task_id, path, filename, size, sha256, created_at"
 
+    # The driver binds a zero-length slice's NULL pointer as SQL NULL,
+    # which NOT NULL blob columns reject; a zero-size-but-not-null slice
+    # binds the empty blob instead. One shared allocation for the
+    # process's lifetime (the old per-call Pointer.malloc(0) was never
+    # freed).
+    EMPTY_BINDABLE = Bytes.new(1)[0, 0]
+
+    private def bindable(bytes : Bytes) : Bytes
+      bytes.empty? ? EMPTY_BINDABLE : bytes
+    end
+
     def initialize(@db_path : String)
-      @db = DB.open("sqlite3://#{URI.encode_path(@db_path)}?foreign_keys=ON&journal_mode=WAL&busy_timeout=5000")
+      @db_uri = "sqlite3://#{URI.encode_path(@db_path)}?foreign_keys=ON&journal_mode=WAL&busy_timeout=5000"
+      @db = DB.open(@db_uri)
       migrate
     end
 
     def close : Nil
       db.close
+    end
+
+    # A DEDICATED connection for the schema-rebuild migrations: PRAGMA
+    # foreign_keys is PER-CONNECTION and DB.open pools, so toggling it
+    # around db.transaction could land the OFF on one pooled connection
+    # and the transaction on another (FK still on: the DROP TABLE would
+    # cascade the whole history away). One pinned connection runs the
+    # entire OFF -> transaction -> ON sequence.
+    private def with_pinned_connection
+      DB.connect(@db_uri) { |conn| yield conn }
     end
 
     # crystal-sqlite3 prepares one statement at a time, so the multi-statement
@@ -42,6 +67,7 @@ module Halite
       migrate_columns
       migrate_agent_registration
       migrate_payload_agent
+      seed_loaders
     end
 
     # Adds columns introduced after a table's first release. Databases created
@@ -119,45 +145,47 @@ module Halite
       )
       return if notnull.is_a?(Int) && notnull == 0 # already nullable
 
-      db.exec "PRAGMA foreign_keys=OFF"
-      db.transaction do
-        db.exec <<-SQL
-          CREATE TABLE agents_rebuild (
-            id          TEXT PRIMARY KEY,
-            name        TEXT NOT NULL,
-            key         TEXT NOT NULL,
-            status      TEXT NOT NULL DEFAULT 'active',
-            tags        TEXT NOT NULL DEFAULT '',
-            notes       TEXT NOT NULL DEFAULT '',
-            hostname    TEXT,
-            username    TEXT,
-            ip          TEXT,
-            os_info     TEXT,
-            first_seen  TEXT,
-            last_seen   TEXT,
-            sleep       INTEGER NOT NULL DEFAULT 30,
-            jitter      INTEGER NOT NULL DEFAULT 20,
-            listener_id TEXT REFERENCES listeners(id) ON DELETE SET NULL,
-            parent_agent_id TEXT
-          )
-        SQL
-        db.exec <<-SQL
-          INSERT INTO agents_rebuild
-            (id, name, key, status, tags, notes, hostname, username, ip,
-             os_info, first_seen, last_seen, sleep, jitter, listener_id,
-             parent_agent_id)
-          SELECT
-            id, name, key, status, tags, notes, hostname, username, ip,
-            os_info, first_seen, last_seen, sleep, jitter, listener_id,
-            parent_agent_id
-          FROM agents
-        SQL
-        db.exec "DROP TABLE agents"
-        db.exec "ALTER TABLE agents_rebuild RENAME TO agents"
+      with_pinned_connection do |conn|
+        conn.exec "PRAGMA foreign_keys=OFF"
+        conn.transaction do
+          conn.exec <<-SQL
+            CREATE TABLE agents_rebuild (
+              id          TEXT PRIMARY KEY,
+              name        TEXT NOT NULL,
+              key         TEXT NOT NULL,
+              status      TEXT NOT NULL DEFAULT 'active',
+              tags        TEXT NOT NULL DEFAULT '',
+              notes       TEXT NOT NULL DEFAULT '',
+              hostname    TEXT,
+              username    TEXT,
+              ip          TEXT,
+              os_info     TEXT,
+              first_seen  TEXT,
+              last_seen   TEXT,
+              sleep       INTEGER NOT NULL DEFAULT 30,
+              jitter      INTEGER NOT NULL DEFAULT 20,
+              listener_id TEXT REFERENCES listeners(id) ON DELETE SET NULL,
+              parent_agent_id TEXT
+            )
+          SQL
+          conn.exec <<-SQL
+            INSERT INTO agents_rebuild
+              (id, name, key, status, tags, notes, hostname, username, ip,
+               os_info, first_seen, last_seen, sleep, jitter, listener_id,
+               parent_agent_id)
+            SELECT
+              id, name, key, status, tags, notes, hostname, username, ip,
+              os_info, first_seen, last_seen, sleep, jitter, listener_id,
+              parent_agent_id
+            FROM agents
+          SQL
+          conn.exec "DROP TABLE agents"
+          conn.exec "ALTER TABLE agents_rebuild RENAME TO agents"
+        end
+        conn.exec "PRAGMA foreign_keys=ON"
+        # The drop took idx_agents_listener with it.
+        conn.exec "CREATE INDEX IF NOT EXISTS idx_agents_listener ON agents(listener_id)"
       end
-      db.exec "PRAGMA foreign_keys=ON"
-      # The drop took idx_agents_listener with it.
-      db.exec "CREATE INDEX IF NOT EXISTS idx_agents_listener ON agents(listener_id)"
     end
 
     # payloads.agent_id used to be NOT NULL ... ON DELETE CASCADE (the build
@@ -171,53 +199,55 @@ module Halite
       )
       return if notnull.nil? || (notnull.is_a?(Int) && notnull == 0) # already nullable
 
-      db.exec "PRAGMA foreign_keys=OFF"
-      db.transaction do
-        # transport/dns_domain/debug/kill_date/sleep_tech/sleep_mask/profile
-        # were added by migrate_columns (which runs first) — the rebuild has to
-        # carry them over or they vanish.
-        db.exec <<-SQL
-          CREATE TABLE payloads_rebuild (
-            id          INTEGER PRIMARY KEY AUTOINCREMENT,
-            agent_id    TEXT REFERENCES agents(id) ON DELETE SET NULL,
-            listener_id TEXT REFERENCES listeners(id) ON DELETE SET NULL,
-            artifact    TEXT NOT NULL DEFAULT 'exe',
-            arch        TEXT NOT NULL DEFAULT 'x64',
-            host        TEXT NOT NULL,
-            port        INTEGER NOT NULL,
-            sleep       INTEGER NOT NULL DEFAULT 30,
-            jitter      INTEGER NOT NULL DEFAULT 20,
-            name        TEXT NOT NULL,
-            status      TEXT NOT NULL DEFAULT 'building',
-            size        INTEGER NOT NULL DEFAULT 0,
-            log         TEXT NOT NULL DEFAULT '',
-            created_at  TEXT NOT NULL,
-            transport   TEXT NOT NULL DEFAULT 'http',
-            dns_domain  TEXT,
-            debug       INTEGER NOT NULL DEFAULT 0,
-            kill_date   TEXT,
-            sleep_tech  TEXT NOT NULL DEFAULT 'win32',
-            sleep_mask  TEXT NOT NULL DEFAULT 'none',
-            profile     TEXT
-          )
-        SQL
-        db.exec <<-SQL
-          INSERT INTO payloads_rebuild
-            (id, agent_id, listener_id, artifact, arch, host, port, sleep,
-             jitter, name, status, size, log, created_at, transport, dns_domain,
-             debug, kill_date, sleep_tech, sleep_mask, profile)
-          SELECT
-            id, agent_id, listener_id, artifact, arch, host, port, sleep,
-            jitter, name, status, size, log, created_at, transport, dns_domain,
-            debug, kill_date, sleep_tech, sleep_mask, profile
-          FROM payloads
-        SQL
-        db.exec "DROP TABLE payloads"
-        db.exec "ALTER TABLE payloads_rebuild RENAME TO payloads"
+      with_pinned_connection do |conn|
+        conn.exec "PRAGMA foreign_keys=OFF"
+        conn.transaction do
+          # transport/dns_domain/debug/kill_date/sleep_tech/sleep_mask/profile
+          # were added by migrate_columns (which runs first) — the rebuild has to
+          # carry them over or they vanish.
+          conn.exec <<-SQL
+            CREATE TABLE payloads_rebuild (
+              id          INTEGER PRIMARY KEY AUTOINCREMENT,
+              agent_id    TEXT REFERENCES agents(id) ON DELETE SET NULL,
+              listener_id TEXT REFERENCES listeners(id) ON DELETE SET NULL,
+              artifact    TEXT NOT NULL DEFAULT 'exe',
+              arch        TEXT NOT NULL DEFAULT 'x64',
+              host        TEXT NOT NULL,
+              port        INTEGER NOT NULL,
+              sleep       INTEGER NOT NULL DEFAULT 30,
+              jitter      INTEGER NOT NULL DEFAULT 20,
+              name        TEXT NOT NULL,
+              status      TEXT NOT NULL DEFAULT 'building',
+              size        INTEGER NOT NULL DEFAULT 0,
+              log         TEXT NOT NULL DEFAULT '',
+              created_at  TEXT NOT NULL,
+              transport   TEXT NOT NULL DEFAULT 'http',
+              dns_domain  TEXT,
+              debug       INTEGER NOT NULL DEFAULT 0,
+              kill_date   TEXT,
+              sleep_tech  TEXT NOT NULL DEFAULT 'win32',
+              sleep_mask  TEXT NOT NULL DEFAULT 'none',
+              profile     TEXT
+            )
+          SQL
+          conn.exec <<-SQL
+            INSERT INTO payloads_rebuild
+              (id, agent_id, listener_id, artifact, arch, host, port, sleep,
+               jitter, name, status, size, log, created_at, transport, dns_domain,
+               debug, kill_date, sleep_tech, sleep_mask, profile)
+            SELECT
+              id, agent_id, listener_id, artifact, arch, host, port, sleep,
+              jitter, name, status, size, log, created_at, transport, dns_domain,
+              debug, kill_date, sleep_tech, sleep_mask, profile
+            FROM payloads
+          SQL
+          conn.exec "DROP TABLE payloads"
+          conn.exec "ALTER TABLE payloads_rebuild RENAME TO payloads"
+        end
+        conn.exec "PRAGMA foreign_keys=ON"
+        # The drop took idx_payloads_agent with it.
+        conn.exec "CREATE INDEX IF NOT EXISTS idx_payloads_agent ON payloads(agent_id, id)"
       end
-      db.exec "PRAGMA foreign_keys=ON"
-      # The drop took idx_payloads_agent with it.
-      db.exec "CREATE INDEX IF NOT EXISTS idx_payloads_agent ON payloads(agent_id, id)"
     end
 
     private def table_has_column?(table : String, column : String) : Bool
@@ -242,7 +272,8 @@ module Halite
         created_at TEXT NOT NULL,
         kind       TEXT NOT NULL DEFAULT 'http',
         domain     TEXT,
-        profile    TEXT
+        profile    TEXT,
+        pipe_path  TEXT
       );
 
       CREATE TABLE IF NOT EXISTS agents (
@@ -261,7 +292,8 @@ module Halite
         sleep       INTEGER NOT NULL DEFAULT 30,
         jitter      INTEGER NOT NULL DEFAULT 20,
         listener_id TEXT REFERENCES listeners(id) ON DELETE SET NULL,
-        parent_agent_id TEXT
+        parent_agent_id TEXT,
+        pivot_only  INTEGER NOT NULL DEFAULT 0
       );
 
       CREATE TABLE IF NOT EXISTS tasks (
@@ -309,7 +341,8 @@ module Halite
         kill_date  TEXT,
         sleep_tech TEXT NOT NULL DEFAULT 'win32',
         sleep_mask TEXT NOT NULL DEFAULT 'none',
-        profile    TEXT
+        profile    TEXT,
+        pipe_path  TEXT
       );
       CREATE INDEX IF NOT EXISTS idx_payloads_agent ON payloads(agent_id, id);
 
@@ -396,6 +429,21 @@ module Halite
         created_at TEXT NOT NULL
       );
       CREATE UNIQUE INDEX IF NOT EXISTS dotnets_name_version_idx ON dotnets (name, COALESCE(dotnet_version, ''));
+
+      /* Stored loader templates (docs/protocol.md "Loaders"): editable
+       * Crinja/Jinja text rendered around a bin payload at download or
+       * hosting time. *kind* is the target script extension (ps1/hta/vba/
+       * ...); *body* is the template source. Seeded with the ps1/hta bases
+       * into an empty table by Store#seed_loaders (parameterized inserts,
+       * because migrate() splits this script on semicolon-newline). */
+      CREATE TABLE IF NOT EXISTS loaders (
+        id         INTEGER PRIMARY KEY AUTOINCREMENT,
+        name       TEXT NOT NULL UNIQUE,
+        kind       TEXT NOT NULL,
+        body       TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
 
       /* Persistent per-agent session state (docs/protocol.md "Session
        * state"): everything the operator client needs to rebuild an
@@ -499,9 +547,19 @@ module Halite
 
     # ---------------------------------------------------------------- tokens
 
-    def ensure_token(token : String, name : String = "bootstrap") : Nil
-      db.exec "INSERT OR IGNORE INTO api_tokens (token, name, created_at) VALUES (?, ?, ?)",
-        token, name, now
+    # Seeds the bootstrap token, REPLACING any superseded one of the same
+    # name: repeated bootstraps (a changed HALITE_API_TOKEN) would
+    # otherwise leave every old token valid forever. Returns true when
+    # the token was newly inserted — the caller logs the secret only
+    # then (a token re-seeded on every boot is a secret copy in the logs
+    # forever).
+    def ensure_token(token : String, name : String = "bootstrap") : Bool
+      inserted = db.exec(
+        "INSERT OR IGNORE INTO api_tokens (token, name, created_at) VALUES (?, ?, ?)",
+        token, name, now,
+      ).rows_affected > 0
+      db.exec("DELETE FROM api_tokens WHERE name = ? AND token <> ?", name, token)
+      inserted
     end
 
     def valid_token?(token : String?) : Bool
@@ -519,13 +577,13 @@ module Halite
 
     def create_listener(name : String, host : String, port : Int32,
                         sleep_sec : Int32 = 30, jitter_pct : Int32 = 20,
-                        notes : String = "", kind : String = "http",
-                        domain : String? = nil,
-                        profile : String? = nil) : Listener
+                        notes : String = "", enabled : Bool = true,
+                        kind : String = "http", domain : String? = nil,
+                        profile : String? = nil, pipe_path : String? = nil) : Listener
       id = Random::Secure.hex(8)
       db.exec(
-        "INSERT INTO listeners (id, name, host, port, sleep, jitter, notes, created_at, kind, domain, profile) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-        id, name, host, port, sleep_sec, jitter_pct, notes, now, kind, domain, profile,
+        "INSERT INTO listeners (id, name, host, port, sleep, jitter, enabled, notes, created_at, kind, domain, profile, pipe_path) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        id, name, host, port, sleep_sec, jitter_pct, enabled ? 1 : 0, notes, now, kind, domain, profile, pipe_path,
       )
       listener(id).not_nil!
     end
@@ -549,7 +607,7 @@ module Halite
                         jitter_pct : Int32? = nil, enabled : Bool? = nil,
                         notes : String? = nil, kind : String? = nil,
                         domain : String? = nil,
-                        profile : String? = nil) : Listener?
+                        profile : String? = nil, pipe_path : String? = nil) : Listener?
       sets = [] of String
       args = [] of DB::Any
       if name
@@ -592,9 +650,30 @@ module Halite
         sets << "profile = ?"
         args << profile
       end
+      if pipe_path
+        sets << "pipe_path = ?"
+        args << pipe_path
+      end
       return nil if sets.empty?
       args << id
       db.exec("UPDATE listeners SET #{sets.join(", ")} WHERE id = ?", args: args)
+      listener(id)
+    end
+
+    # Config-file re-application: every field is re-applied EXACTLY (the
+    # file is authoritative — the webhook upsert precedent), including
+    # clearing *domain*/*profile* back to NULL when the entry omits them
+    # (#update_listener's nil-fields-are-left-alone cannot express that,
+    # so a stored row could keep a shape the file no longer declares).
+    def reapply_listener(id : String, host : String, port : Int32,
+                         sleep_sec : Int32, jitter_pct : Int32, enabled : Bool,
+                         notes : String, kind : String,
+                         domain : String?, profile : String?, pipe_path : String? = nil) : Listener?
+      db.exec(
+        "UPDATE listeners SET host = ?, port = ?, sleep = ?, jitter = ?, enabled = ?, " \
+        "notes = ?, kind = ?, domain = ?, profile = ?, pipe_path = ? WHERE id = ?",
+        host, port, sleep_sec, jitter_pct, enabled ? 1 : 0, notes, kind, domain, profile, pipe_path, id,
+      )
       listener(id)
     end
 
@@ -684,6 +763,56 @@ module Halite
       removed = webhook(id)
       db.exec("DELETE FROM webhooks WHERE id = ?", id)
       removed
+    end
+
+    # ---------------------------------------------------------------- loaders
+
+    # Stores an editable loader template (docs/protocol.md "Loaders"). Name,
+    # kind and body were validated by the caller (api.cr); a duplicate name
+    # raises SQLite3::Exception (UNIQUE).
+    def create_loader(name : String, kind : String, body : String) : Loader
+      result = db.exec(
+        "INSERT INTO loaders (name, kind, body, created_at, updated_at) VALUES (?, ?, ?, ?, ?)",
+        name, kind, body, now, now,
+      )
+      loader(result.last_insert_id.to_i64).not_nil!
+    end
+
+    def loader(id : Int64) : Loader?
+      db.query_one?("SELECT #{LOADER_COLUMNS} FROM loaders WHERE id = ? LIMIT 1", id, as: Loader)
+    end
+
+    def list_loaders : Array(Loader)
+      db.query_all("SELECT #{LOADER_COLUMNS} FROM loaders ORDER BY name", as: Loader)
+    end
+
+    def update_loader(id : Int64, name : String, kind : String, body : String) : Loader?
+      return nil unless loader(id)
+      db.exec(
+        "UPDATE loaders SET name = ?, kind = ?, body = ?, updated_at = ? WHERE id = ?",
+        name, kind, body, now, id,
+      )
+      loader(id)
+    end
+
+    def delete_loader(id : Int64) : Loader?
+      removed = loader(id)
+      db.exec("DELETE FROM loaders WHERE id = ?", id)
+      removed
+    end
+
+    # Seeds the ps1/hta base templates into an EMPTY loaders table. Kept out
+    # of SCHEMA on purpose: migrate() splits that script on ";\n", and the
+    # template bodies contain semicolons followed by newlines all over, so
+    # the seeds ride as parameterized inserts instead.
+    private def seed_loaders : Nil
+      return unless db.query_one("SELECT COUNT(*) FROM loaders", as: Int64) == 0
+      [{"ps1", PS1_SEED}, {"hta", Halite.hta_seed}].each do |kind, body|
+        db.exec(
+          "INSERT INTO loaders (name, kind, body, created_at, updated_at) VALUES (?, ?, ?, ?, ?)",
+          "base-#{kind}", kind, body, now, now,
+        )
+      end
     end
 
     # ---------------------------------------------------------------- bofs
@@ -803,17 +932,13 @@ module Halite
       filename = "result.bin" if filename.empty?
       digest = OpenSSL::Digest.new("SHA256")
       digest.update(bytes)
-      # The driver binds an empty slice's NULL pointer as SQL NULL, which
-      # the NOT NULL column rejects; a malloc'd zero-length pointer binds
-      # the zero-length blob instead (empty downloads are valid rows).
-      bindable = bytes.empty? ? Bytes.new(Pointer(UInt8).malloc(0), 0) : bytes
       db.exec(
         "INSERT INTO downloads (agent_id, task_id, path, filename, size, sha256, bytes, created_at) " \
         "VALUES (?, ?, ?, ?, ?, ?, ?, ?) " \
         "ON CONFLICT(task_id) DO UPDATE SET agent_id = excluded.agent_id, path = excluded.path, " \
         "filename = excluded.filename, size = excluded.size, sha256 = excluded.sha256, " \
         "bytes = excluded.bytes, created_at = excluded.created_at",
-        agent_id, task_id, path, filename, bytes.size.to_i64, digest.hexfinal, bindable, now,
+        agent_id, task_id, path, filename, bytes.size.to_i64, digest.hexfinal, bindable(bytes), now,
       )
       download_by_task(task_id).not_nil!
     end
@@ -853,18 +978,18 @@ module Halite
     # listener (docs/protocol.md "Pivoting").
     def create_agent(name : String, sleep_sec : Int32 = 30, jitter_pct : Int32 = 20,
                      tags : String = "", listener_id : String? = nil,
-                     parent_id : String? = nil) : Agent
+                     parent_id : String? = nil, pivot_only : Bool = false) : Agent
       id = Random::Secure.hex(8)
       key = Random::Secure.hex(16)
       db.exec(
-        "INSERT INTO agents (id, name, key, sleep, jitter, tags, listener_id, parent_agent_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-        id, name, key, sleep_sec, jitter_pct, tags, listener_id, parent_id,
+        "INSERT INTO agents (id, name, key, sleep, jitter, tags, listener_id, parent_agent_id, pivot_only) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        id, name, key, sleep_sec, jitter_pct, tags, listener_id, parent_id, pivot_only ? 1 : 0,
       )
       Agent.new(
         id: id, name: name, key: key, status: "active", tags: tags, notes: "",
         hostname: nil, username: nil, ip: nil, os_info: nil,
         first_seen: nil, last_seen: nil, sleep: sleep_sec, jitter: jitter_pct,
-        listener_id: listener_id, parent_agent_id: parent_id,
+        listener_id: listener_id, parent_agent_id: parent_id, pivot_only: pivot_only,
       )
     end
 
@@ -925,6 +1050,11 @@ module Halite
     end
 
     def delete_agent(id : String) : Bool
+      # The events table carries no foreign key to agents (server-side
+      # events have a NULL agent_id and pre-FK rows exist), so the
+      # agent's events are cleaned up explicitly — otherwise a
+      # long-running server accumulates orphan rows forever.
+      db.exec("DELETE FROM events WHERE agent_id = ?", id)
       db.exec("DELETE FROM agents WHERE id = ?", id).rows_affected > 0
     end
 
@@ -956,11 +1086,11 @@ module Halite
                        kill_date : String? = nil,
                        sleep_tech : String = "win32",
                        sleep_mask : String = "none",
-                       profile : String? = nil) : Payload
+                       profile : String? = nil, pipe_path : String? = nil) : Payload
       result = db.exec(
-        "INSERT INTO payloads (listener_id, artifact, arch, host, port, sleep, jitter, name, created_at, transport, dns_domain, debug, kill_date, sleep_tech, sleep_mask, profile) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        "INSERT INTO payloads (listener_id, artifact, arch, host, port, sleep, jitter, name, created_at, transport, dns_domain, debug, kill_date, sleep_tech, sleep_mask, profile, pipe_path) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         listener_id, artifact, arch, host, port, sleep_sec, jitter_pct, name, now,
-        transport, dns_domain, debug ? 1 : 0, kill_date, sleep_tech, sleep_mask, profile,
+        transport, dns_domain, debug ? 1 : 0, kill_date, sleep_tech, sleep_mask, profile, pipe_path,
       )
       payload(result.last_insert_id.to_i64).not_nil!
     end
@@ -1058,25 +1188,45 @@ module Halite
     # dispatched and returns them. *task_byte_budget* (transports with a
     # fixed response cap, e.g. DNS) stops the walk before a task would push
     # the total past the budget — overflow tasks stay queued for the next
-    # check-in. The first task always goes out regardless of size (a huge
-    # task must not starve forever); the transport's hard caps absorb it.
+    # check-in. *task_max_bytes* caps a SINGLE task's resolved size (DNS:
+    # the implant aborts an exchange whose response grows past its cap, so
+    # a task that cannot fit one response stays queued instead of burning
+    # the exchange + the stale-requeue cycle forever). The first task
+    # always goes out regardless of the BUDGET (a huge task must not
+    # starve forever) — within the hard cap.
     # Stale 'dispatched' rows for this agent are requeued first (a lost
     # response would otherwise strand them forever).
     def dispatch_tasks(agent_id : String, limit : Int32,
-                       task_byte_budget : Int64? = nil) : Array(Task)
+                       task_byte_budget : Int64? = nil,
+                       task_max_bytes : Int64? = nil) : Array(Task)
       tasks = [] of Task
       db.transaction do |tx|
         conn = tx.connection
         requeue_stale_dispatched(conn, agent_id)
         ids = [] of Int64
         used = Int64.new(0)
-        conn.query("SELECT id, length(args) FROM tasks WHERE agent_id = ? AND status = 'queued' ORDER BY id LIMIT ?", agent_id, limit) do |rs|
+        conn.query("SELECT id, type, args FROM tasks WHERE agent_id = ? AND status = 'queued' ORDER BY id LIMIT ?", agent_id, limit) do |rs|
           rs.each do
             id = rs.read(Int64)
-            args_len = rs.read(Int64)
+            type = rs.read(String)
+            args_text = rs.read(String)
             # Rough serialized size of the task JSON the response would
             # carry (id/type/status/timestamps + args); args dominates.
-            task_size = Int64.new(160) + args_len
+            task_size = Int64.new(160) + args_text.bytesize.to_i64
+            if task_byte_budget || task_max_bytes
+              # A task whose blob is resolved by REFERENCE (payload_id /
+              # bof_id / dotnet_id) carries the stored artifact's size on
+              # top of args — args alone underestimates it by the whole
+              # blob. (Inline data_b64 args need no lookup: the base64
+              # text already rides in args, covering the decoded bytes
+              # with ~33% headroom.)
+              task_size += referenced_blob_size(conn, type, args_text)
+            end
+            if max = task_max_bytes
+              # Over the transport's hard per-response ceiling: stays
+              # queued (it can never complete; see DNS_TASK_MAX).
+              next if task_size > max
+            end
             if budget = task_byte_budget
               break if !ids.empty? && used + task_size > budget
             end
@@ -1092,6 +1242,40 @@ module Halite
         end
       end
       tasks
+    end
+
+    # The on-wire size of a task's TK_DATA blob when args reference it by
+    # id (wire.cr task_record resolves it at dispatch): inject reads the
+    # payload's built 'bin' artifact, bof/dotnet read the stored rows.
+    # Best-effort: a missing file/row contributes 0 (the task then
+    # dispatches without data and the implant fails it gracefully).
+    private def referenced_blob_size(conn : DB::Connection, type : String,
+                                     args_text : String) : Int64
+      args = Task.parse_args(args_text)
+      h = args.as_h? || return Int64.new(0)
+      case type
+      when "inject"
+        if (payload_id = h["payload_id"]?.try &.as_i64?)
+          path = Builder.payload_file(payload_id, "bin")
+          File.file?(path) ? File.size(path).to_i64 : Int64.new(0)
+        else
+          Int64.new(0)
+        end
+      when "bof"
+        if (bof_id = h["bof_id"]?.try &.as_i64?)
+          (conn.scalar("SELECT size FROM bofs WHERE id = ?", bof_id).as(Int64?) || Int64.new(0))
+        else
+          Int64.new(0)
+        end
+      when "dotnet"
+        if (dotnet_id = h["dotnet_id"]?.try &.as_i64?)
+          (conn.scalar("SELECT size FROM dotnets WHERE id = ?", dotnet_id).as(Int64?) || Int64.new(0))
+        else
+          Int64.new(0)
+        end
+      else
+        Int64.new(0)
+      end
     end
 
     # Requeues 'dispatched' tasks the implant never completed: a lost
@@ -1217,7 +1401,26 @@ module Halite
     # due many times while the server was down drains over successive
     # ticks instead of flooding the queue in one go. Returns the tasks
     # created (the scheduler broadcasts them).
-    def tick_loop(id : Int64, max_enqueues : Int32 = 64) : Array(Task)
+    # A tick that lost the race (a concurrent tick or a stop moved the row
+    # first): its task inserts roll back with the transaction.
+    private class TickRace < Exception; end
+
+    def tick_loop(id : Int64, max_enqueues : Int32 = 64, attempts : Int32 = 0) : Array(Task)
+      tick_loop_once(id, max_enqueues)
+    rescue TickRace
+      # Another fiber ticked/stopped this loop first: its iterations are
+      # already enqueued (and broadcast by whoever won); this tick has
+      # nothing to add.
+      [] of Task
+    rescue ex
+      # A concurrent writer moved the database under this tick (WAL
+      # snapshot invalidation): retry a bounded number of times, then
+      # give up (the next scheduler tick picks the loop up).
+      raise ex if attempts >= 2
+      tick_loop(id, max_enqueues, attempts + 1)
+    end
+
+    private def tick_loop_once(id : Int64, max_enqueues : Int32) : Array(Task)
       tasks = [] of Task
       db.transaction do |tx|
         conn = tx.connection
@@ -1265,10 +1468,19 @@ module Halite
           else
             (created + (iteration * row.interval_sec).seconds).to_rfc3339
           end
-        conn.exec(
-          "UPDATE loops SET iteration = ?, status = ?, next_run_at = ? WHERE id = ?",
-          iteration, done ? "done" : "active", next_run, id,
+        # Compare-and-swap: the row must STILL be active at the iteration
+        # this tick read. Without the guard, two concurrent ticks (loop
+        # creation ticks immediately while the scheduler also ticks) could
+        # read the same iteration and double-enqueue, and a concurrent
+        # stop_loop could be overwritten by the tick's unconditional
+        # 'active' update (the loop would keep running). Zero rows
+        # affected -> roll this tick's inserts back with the transaction.
+        res = conn.exec(
+          "UPDATE loops SET iteration = ?, status = ?, next_run_at = ? " \
+          "WHERE id = ? AND status = 'active' AND iteration = ?",
+          iteration, done ? "done" : "active", next_run, id, row.iteration,
         )
+        raise TickRace.new unless res.rows_affected > 0
       end
       tasks
     end
@@ -1316,8 +1528,49 @@ module Halite
       db.exec(
         "INSERT INTO uploads (agent_id, task_id, total, data) VALUES (?, ?, ?, ?) " \
         "ON CONFLICT(agent_id) DO UPDATE SET task_id = excluded.task_id, total = excluded.total, data = excluded.data",
-        agent_id, task_id, total, data,
+        agent_id, task_id, total, bindable(data),
       )
+    end
+
+    # Upload metadata WITHOUT the accumulated blob: the per-slice path
+    # only needs the progress counters (the full blob is read once, at
+    # completion — the per-slice whole-buffer append/rewrite was
+    # quadratic in the upload size).
+    struct UploadProgress
+      include DB::Serializable
+
+      property task_id : Int64
+      property total : Int64
+      property received : Int64
+
+      def initialize(@task_id, @total, @received)
+      end
+    end
+
+    def upload_progress(agent_id : String) : UploadProgress?
+      db.query_one?("SELECT task_id, total, length(data) AS received FROM uploads WHERE agent_id = ? LIMIT 1", agent_id, as: UploadProgress)
+    end
+
+    # Starts (or replaces) the upload session: the row's data becomes
+    # *slice* (a restart at byte zero, or a different task for this
+    # agent).
+    def upload_reset(agent_id : String, task_id : Int64, total : Int64, slice : Bytes) : Nil
+      db.exec(
+        "INSERT INTO uploads (agent_id, task_id, total, data) VALUES (?, ?, ?, ?) " \
+        "ON CONFLICT(agent_id) DO UPDATE SET task_id = excluded.task_id, total = excluded.total, data = excluded.data",
+        agent_id, task_id, total, bindable(slice),
+      )
+    end
+
+    # Appends one slice in SQL (no whole-blob round trip per slice) and
+    # returns the new received count. NB: SQLite's `||` yields a TEXT
+    # value even for BLOB operands, and text functions then break on the
+    # NUL bytes binary result records carry (length() stops at them) —
+    # the CAST back to BLOB keeps the accumulated value a blob.
+    def upload_append(agent_id : String, slice : Bytes) : Int64
+      db.exec("UPDATE uploads SET data = CAST(data || ? AS BLOB) WHERE agent_id = ?",
+        bindable(slice), agent_id)
+      (upload_progress(agent_id).try &.received.to_i64 || Int64.new(0))
     end
 
     def upload_drop(agent_id : String) : Nil
@@ -1392,6 +1645,30 @@ module Halite
       db.query_all(sql, args: args, as: Event)
     end
 
+    # ---------------------------------------------------------------- retention
+
+    # Completed/failed task rows (and the results/downloads they cascade),
+    # events, process snapshots, directory listings and console lines
+    # older than RETENTION_DAYS are pruned periodically (server.cr spawns
+    # the pruner), so a long-running server does not accumulate rows and
+    # blobs indefinitely. Queued/dispatched tasks, the per-agent console
+    # CAP and in-flight upload sessions are untouched; agent deletion
+    # cleans its events explicitly (see #delete_agent).
+    RETENTION_DAYS = 30_i64
+
+    def prune_retention : Nil
+      cutoff = (Time.utc - RETENTION_DAYS.days).to_rfc3339
+      db.transaction do
+        # Completed/failed tasks cascade their results and downloads
+        # (ON DELETE CASCADE foreign keys).
+        db.exec("DELETE FROM tasks WHERE status IN ('done', 'failed') AND completed_at IS NOT NULL AND julianday(completed_at) < julianday(?)", cutoff)
+        db.exec("DELETE FROM events WHERE julianday(created_at) < julianday(?)", cutoff)
+        db.exec("DELETE FROM agent_processes WHERE julianday(retrieved_at) < julianday(?)", cutoff)
+        db.exec("DELETE FROM agent_dir_listings WHERE julianday(retrieved_at) < julianday(?)", cutoff)
+        db.exec("DELETE FROM agent_console WHERE julianday(created_at) < julianday(?)", cutoff)
+      end
+    end
+
     # ---------------------------------------------------------------- session
 
     # Persistent per-agent session state (docs/protocol.md "Session state"):
@@ -1408,13 +1685,10 @@ module Halite
     SESSION_TEXT_MAX = 65_536
 
     private def session_truncate(text : String) : String
-      return text if text.bytesize <= SESSION_TEXT_MAX
-      bytes = text.to_slice[0, SESSION_TEXT_MAX]
-      # Back off to a UTF-8 character boundary so the slice stays valid.
-      while bytes.size > 0 && (bytes[bytes.size - 1] & 0xC0_u8) == 0x80_u8
-        bytes = bytes[0, bytes.size - 1]
-      end
-      String.new(bytes)
+      # True UTF-8 boundary (the shared helper): a naive byte cut would
+      # persist invalid UTF-8 into every console line and propagate it
+      # through the session replay.
+      Halite.truncate_utf8(text, SESSION_TEXT_MAX)
     end
 
     def session_log(agent_id : String, level : Int32, text : String) : Nil

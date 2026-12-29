@@ -136,6 +136,16 @@ typedef struct {
                              LPCSTR, LPSTARTUPINFOA, LPPROCESS_INFORMATION);
     HANDLE (WINAPI *OpenProcess)(DWORD, BOOL, DWORD);
     BOOL   (WINAPI *TerminateProcess)(HANDLE, UINT);
+    /* run_captured's timeout path: a Job Object with kill-on-close takes
+     * the whole child PROCESS TREE down (a grandchild holding a pipe write
+     * end would otherwise keep the capture reader threads blocked). The
+     * job handle is simply closed - KILL_ON_JOB_CLOSE does the killing. */
+    HANDLE (WINAPI *CreateJobObjectA)(LPSECURITY_ATTRIBUTES, LPCSTR);
+    /* class is a JOB_OBJECT_INFORMATION_CLASS (int-sized enum; the typedef
+     * is not pulled in at this _WIN32_WINNT level - plain int, as with
+     * pfn_NtQueryInformationProcess above). */
+    BOOL   (WINAPI *SetInformationJobObject)(HANDLE, int, LPVOID, DWORD);
+    BOOL   (WINAPI *AssignProcessToJobObject)(HANDLE, HANDLE);
     /* sleep_rop (foliage): kills the chain thread when APC queuing fails
      * half-way. Position is load-bearing. */
     BOOL   (WINAPI *TerminateThread)(HANDLE, DWORD);
@@ -146,6 +156,10 @@ typedef struct {
     HANDLE (WINAPI *CreateToolhelp32Snapshot)(DWORD, DWORD);
     BOOL   (WINAPI *Process32First)(HANDLE, LPPROCESSENTRY32);
     BOOL   (WINAPI *Process32Next)(HANDLE, LPPROCESSENTRY32);
+    /* W variants: ps lists process names Unicode-safely (the A variants
+     * garble non-ASCII names through the ANSI codepage). */
+    BOOL   (WINAPI *Process32FirstW)(HANDLE, LPPROCESSENTRY32W);
+    BOOL   (WINAPI *Process32NextW)(HANDLE, LPPROCESSENTRY32W);
     BOOL   (WINAPI *Thread32First)(HANDLE, LPTHREADENTRY32);
     BOOL   (WINAPI *Thread32Next)(HANDLE, LPTHREADENTRY32);
     BOOL   (WINAPI *Module32First)(HANDLE, LPMODULEENTRY32);
@@ -155,6 +169,11 @@ typedef struct {
     BOOL   (WINAPI *SetStdHandle)(DWORD, HANDLE);
     DWORD  (WINAPI *GetTempPathA)(DWORD, LPSTR);
     BOOL   (WINAPI *GetTempFileNameA)(LPCSTR, LPCSTR, UINT, LPSTR);
+    /* W variants: the screenshot temp file's name must be ONE canonical
+     * path for GDI+ save, read-back and delete (the A pair + a CP_UTF8
+     * conversion mixed codepages and desynced the three). */
+    DWORD  (WINAPI *GetTempPathW)(DWORD, LPWSTR);
+    BOOL   (WINAPI *GetTempFileNameW)(LPCWSTR, LPCWSTR, UINT, LPWSTR);
     DWORD  (WINAPI *GetCurrentDirectoryA)(DWORD, LPSTR);
     DWORD  (WINAPI *GetCurrentDirectoryW)(DWORD, LPWSTR);
     BOOL   (WINAPI *SetCurrentDirectoryA)(LPCSTR);
@@ -195,6 +214,17 @@ typedef struct {
     BOOL   (WINAPI *FileTimeToLocalFileTime)(const FILETIME *, LPFILETIME);
     BOOL   (WINAPI *FileTimeToSystemTime)(const FILETIME *, LPSYSTEMTIME);
     BOOL   (WINAPI *IsWow64Process)(HANDLE, BOOL *);
+    /* SMB pivot transport and listener: byte-mode named pipes with
+     * overlapped I/O and explicit cancellation. Keep this order aligned
+     * with api_names.def (the PIC loader consumes that list). */
+    HANDLE (WINAPI *CreateNamedPipeA)(LPCSTR, DWORD, DWORD, DWORD, DWORD,
+                                      DWORD, DWORD, LPSECURITY_ATTRIBUTES);
+    BOOL   (WINAPI *ConnectNamedPipe)(HANDLE, LPOVERLAPPED);
+    BOOL   (WINAPI *DisconnectNamedPipe)(HANDLE);
+    BOOL   (WINAPI *CancelIoEx)(HANDLE, LPOVERLAPPED);
+    BOOL   (WINAPI *GetOverlappedResult)(HANDLE, LPOVERLAPPED, LPDWORD, BOOL);
+    BOOL   (WINAPI *WaitNamedPipeA)(LPCSTR, DWORD);
+    HLOCAL (WINAPI *LocalFree)(HLOCAL);
 
     /* ---- advapi32.dll ---- */
     BOOL   (WINAPI *OpenProcessToken)(HANDLE, DWORD, PHANDLE);
@@ -216,6 +246,9 @@ typedef struct {
     /* sleep_mask/sleep_rop: the whole-image RC4 cipher. Position is
      * load-bearing. */
     pfn_SystemFunction032 SystemFunction032;
+    /* Optional permissive ACL for a local SMB pivot pipe. */
+    BOOL   (WINAPI *ConvertStringSecurityDescriptorToSecurityDescriptorA)(
+        LPCSTR, DWORD, PSECURITY_DESCRIPTOR *, PULONG);
 
     /* ---- ntdll.dll ---- */
     pfn_NtDelayExecution NtDelayExecution;

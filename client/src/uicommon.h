@@ -212,3 +212,12 @@ QDialogButtonBox *makeOkCancelBox(QDialog *dialog, const QString &okText = QStri
 // whose modal QMessageBox::warning field validation became inline
 // errors through this label.
 QLabel *makeDialogErrorLabel(QWidget *parent);
+
+// Minimal static fallback for the editable bind-address dialogs
+// (ListenerDialog/HostingDialog): the wildcard and loopback — the two
+// choices most operators need — offered while the server-provided list
+// (GET /api/v1/bind-addresses, cached in MainWindow) has not loaded or
+// failed. The server's list is the dropdown's source of truth; this is
+// only the floor under it. Callers should still allow custom
+// text/hostname entry; this is a convenience list, not a whitelist.
+QStringList fallbackBindAddresses();

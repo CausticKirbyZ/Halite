@@ -36,6 +36,38 @@ const QStringList kMappingComponents = {
     QStringLiteral("relays"),
 };
 
+// The decimal CI tags each component key may ALSO be written as
+// (docs/protocol.md: "component keys may be names or decimal CI tags
+// (`"16"` -> uploads)"). The editor only looked the canonical names up,
+// so a valid tag-keyed mapping collapsed to default body/raw/false rows
+// on re-emission (audit §4.1). Parallel to kMappingComponents.
+const QStringList kMappingComponentTags[] = {
+    {QStringLiteral("1"), QStringLiteral("2"), QStringLiteral("3")}, // identity
+    {QStringLiteral("4")},                                          // os_info
+    {QStringLiteral("32")},                                         // results
+    {QStringLiteral("16")},                                         // uploads
+    {QStringLiteral("64")},                                         // relays
+};
+
+// The component's mapping entry under its name OR any of its decimal CI
+// tags. Undefined when neither is present.
+static QJsonValue mappingComponentValue(const QJsonObject &checkin,
+                                        const QString &name,
+                                        const QStringList &tags)
+{
+    QJsonValue value = checkin.value(name);
+    if (!value.isUndefined() && !value.isNull()) {
+        return value;
+    }
+    for (const QString &tag : tags) {
+        value = checkin.value(tag);
+        if (!value.isUndefined() && !value.isNull()) {
+            return value;
+        }
+    }
+    return QJsonValue{};
+}
+
 // Selects the combo item whose data matches *value*; when nothing
 // matches (a hand-edited JSON value the server would reject anyway),
 // falls back to the item at *fallbackIndex*.
@@ -45,36 +77,48 @@ void selectComboData(QComboBox *combo, const QString &value, int fallbackIndex)
     combo->setCurrentIndex(index >= 0 ? index : fallbackIndex);
 }
 
-// Replaces *list*'s contents with the string entries of *array*.
-void fillList(QListWidget *list, const QJsonArray &array)
+// Replaces *list*'s contents with the string entries of *array*, capped
+// at the schema's per-list limit (audit §4.3: an unbounded paste used to
+// allocate one widget per entry before the server could reject it).
+void fillList(QListWidget *list, const QJsonArray &array, int maxRows = 64)
 {
     list->clear();
+    int added = 0;
     for (const QJsonValue &value : array) {
         const QString text = value.toString();
         if (!text.isEmpty()) {
             list->addItem(text);
+            if (++added >= maxRows) {
+                break;
+            }
         }
     }
 }
 
-// The list's non-empty trimmed entries as a JSON array.
+// The list's entries as a JSON array, BYTES PRESERVED (audit §4.3): the
+// server permits printable ASCII spaces in list values and the trim here
+// changed the wire bytes on round trip. Whitespace-only entries still
+// drop (they carry nothing).
 QJsonArray listItems(QListWidget *list)
 {
     QJsonArray array;
     for (int i = 0; i < list->count(); ++i) {
-        const QString text = list->item(i)->text().trimmed();
-        if (!text.isEmpty()) {
+        const QString text = list->item(i)->text();
+        if (!text.trimmed().isEmpty()) {
             array.append(text);
         }
     }
     return array;
 }
 
-// The trimmed text of a table cell (empty when the cell has no item).
+// The raw text of a table cell (empty when the cell has no item). NOT
+// trimmed (audit §4.3): header/parameter values and body wrappers are
+// compared as exact bytes server-side, and trimming changed them on
+// emission. Callers skip rows whose name is whitespace-only.
 QString cellText(const QTableWidget *table, int row, int column)
 {
     const QTableWidgetItem *item = table->item(row, column);
-    return item ? item->text().trimmed() : QString();
+    return item ? item->text() : QString();
 }
 
 // The six slot/response encodings (docs/protocol.md "Transform
@@ -119,7 +163,22 @@ SlotEntry readSlotEntry(const QJsonValue &value)
         if (cryptValue.isBool()) {
             crypt = cryptValue.toBool() ? QStringLiteral("true") : QStringLiteral("false");
         } else if (cryptValue.isString()) {
-            crypt = cryptValue.toString();
+            // Mirror the server's normalize_crypt_value spellings here
+            // too: "on"/"off"/"" are valid object-form shorthands, and
+            // the combo only knows true/false — keeping "on" made
+            // selectComboData fall back to index 0 (false), silently
+            // un-crypting the slot (audit §4.1).
+            const QString text = cryptValue.toString();
+            if (text == QLatin1String("on")) {
+                crypt = QStringLiteral("true");
+            } else if (text.isEmpty() || text == QLatin1String("off") ||
+                       text == QLatin1String("false")) {
+                crypt = QStringLiteral("false");
+            } else if (text == QLatin1String("true")) {
+                crypt = QStringLiteral("true");
+            } else {
+                crypt = text;
+            }
         }
     } else {
         // Shorthand: split the "slot|encoding|crypt" string, or take
@@ -136,15 +195,26 @@ SlotEntry readSlotEntry(const QJsonValue &value)
                 encoding = parts.at(1).toString(QStringLiteral("raw"));
             }
             if (parts.size() >= 3) {
-                const QString text = parts.at(2).toString();
-                // Mirror the server's normalize_crypt_value spellings.
-                if (text.isEmpty() || text == QLatin1String("off") ||
-                    text == QLatin1String("false")) {
-                    crypt = QStringLiteral("false");
-                } else if (text == QLatin1String("on") || text == QLatin1String("true")) {
-                    crypt = QStringLiteral("true");
+                const QJsonValue &cryptValue = parts.at(2);
+                // Mirror the server's normalize_crypt_value spellings —
+                // including the BOOLEAN array form (["body","hex",true]
+                // is valid): toString() on a bool yielded "" -> false,
+                // silently un-crypting the slot (audit §4.1).
+                if (cryptValue.isBool()) {
+                    crypt = cryptValue.toBool()
+                                ? QStringLiteral("true")
+                                : QStringLiteral("false");
                 } else {
-                    crypt = text;
+                    const QString text = cryptValue.toString();
+                    if (text.isEmpty() || text == QLatin1String("off") ||
+                        text == QLatin1String("false")) {
+                        crypt = QStringLiteral("false");
+                    } else if (text == QLatin1String("on") ||
+                               text == QLatin1String("true")) {
+                        crypt = QStringLiteral("true");
+                    } else {
+                        crypt = text;
+                    }
                 }
             }
         }
@@ -311,7 +381,8 @@ void ProfileEditor::buildHttpTab(QWidget *page)
         "http.uris)."));
     auto *urisEntry = new QLineEdit;
     urisEntry->setPlaceholderText(QStringLiteral("/a.php"));
-    form->addRow(QStringLiteral("URI rotation"), buildListEditor(m_urisList, urisEntry));
+    form->addRow(QStringLiteral("URI rotation"),
+                 buildListEditor(m_urisList, urisEntry, 64));
 
     m_hostsList = new QListWidget;
     m_hostsList->setMaximumHeight(96);
@@ -320,7 +391,8 @@ void ProfileEditor::buildHttpTab(QWidget *page)
         "getaddrinfo when not literal (docs/protocol.md: http.hosts)."));
     auto *hostsEntry = new QLineEdit;
     hostsEntry->setPlaceholderText(QStringLiteral("cdn.example.com"));
-    form->addRow(QStringLiteral("Callback hosts"), buildListEditor(m_hostsList, hostsEntry));
+    form->addRow(QStringLiteral("Callback hosts"),
+                 buildListEditor(m_hostsList, hostsEntry, 64));
 
     m_hostRotationCombo = new QComboBox;
     m_hostRotationCombo->addItem(QStringLiteral("none — always the first host"),
@@ -364,7 +436,7 @@ void ProfileEditor::buildHttpTab(QWidget *page)
         "Static headers on every check-in (up to 64). The server never\n"
         "looks for decoys (docs/protocol.md: http.headers)."));
     connect(m_headersTable, &QTableWidget::itemChanged, this, &ProfileEditor::onFormEdited);
-    form->addRow(QStringLiteral("Headers"), buildTableEditor(m_headersTable));
+    form->addRow(QStringLiteral("Headers"), buildTableEditor(m_headersTable, 64));
 
     m_parametersTable = new QTableWidget(0, 2);
     m_parametersTable->setHorizontalHeaderLabels({QStringLiteral("Name"),
@@ -376,7 +448,8 @@ void ProfileEditor::buildHttpTab(QWidget *page)
         "Static query parameters on every check-in (up to 64, unique\n"
         "names — docs/protocol.md: http.parameters)."));
     connect(m_parametersTable, &QTableWidget::itemChanged, this, &ProfileEditor::onFormEdited);
-    form->addRow(QStringLiteral("Parameters"), buildTableEditor(m_parametersTable));
+    form->addRow(QStringLiteral("Parameters"),
+                 buildTableEditor(m_parametersTable, 64));
 
     m_prependEdit = new QLineEdit;
     m_prependEdit->setToolTip(QStringLiteral(
@@ -548,7 +621,7 @@ void ProfileEditor::buildDnsTab(QWidget *page)
     auto *prefixEntry = new QLineEdit;
     prefixEntry->setPlaceholderText(QStringLiteral("session"));
     form->addRow(QStringLiteral("Prefix labels"),
-                 buildListEditor(m_prefixLabelsList, prefixEntry));
+                 buildListEditor(m_prefixLabelsList, prefixEntry, 8));
 
     m_qtypesList = new QListWidget;
     m_qtypesList->setMaximumHeight(96);
@@ -560,7 +633,8 @@ void ProfileEditor::buildDnsTab(QWidget *page)
     qtypeEntry->addItems({QStringLiteral("TXT"), QStringLiteral("A"),
                           QStringLiteral("AAAA"), QStringLiteral("CNAME"),
                           QStringLiteral("MX"), QStringLiteral("NULL")});
-    form->addRow(QStringLiteral("Fallback QTYPEs"), buildListEditor(m_qtypesList, qtypeEntry));
+    form->addRow(QStringLiteral("Fallback QTYPEs"),
+                 buildListEditor(m_qtypesList, qtypeEntry, 8));
 }
 
 void ProfileEditor::buildCryptoTab(QWidget *page)
@@ -595,14 +669,27 @@ void ProfileEditor::buildCryptoTab(QWidget *page)
 
     m_cryptKeyEdit = new QLineEdit;
     m_cryptKeyEdit->setPlaceholderText(QStringLiteral("empty = the server mints one"));
+    // Password echo by default (audit §4.4): the crypt key is key
+    // material — a normal visible field hands it to every shoulder,
+    // screenshot and clipboard snapshot. The Show toggle reveals it
+    // while the operator is typing/checking it.
+    m_cryptKeyEdit->setEchoMode(QLineEdit::Password);
     m_cryptKeyEdit->setToolTip(QStringLiteral(
         "32-byte key as 64 hex characters. Enabled with an empty key =\n"
         "minted by the server at create time (docs/protocol.md:\n"
-        "crypt.key)."));
+        "crypt.key). Hidden by default; use Show to reveal it."));
     connect(m_cryptKeyEdit, &QLineEdit::textChanged, this, &ProfileEditor::onFormEdited);
     m_cryptRandomButton = new QPushButton(QStringLiteral("Random"));
     m_cryptRandomButton->setToolTip(QStringLiteral(
         "Generate a fresh 32-byte key as 64 hex characters."));
+    m_cryptShowButton = new QPushButton(QStringLiteral("Show"));
+    m_cryptShowButton->setCheckable(true);
+    m_cryptShowButton->setToolTip(QStringLiteral(
+        "Reveal/hide the key (password echo by default)."));
+    connect(m_cryptShowButton, &QPushButton::toggled, this, [this](bool shown) {
+        m_cryptKeyEdit->setEchoMode(shown ? QLineEdit::Normal
+                                          : QLineEdit::Password);
+    });
     // setText fires textChanged, which feeds the shared form-edited
     // handler — no separate connect needed.
     connect(m_cryptRandomButton, &QPushButton::clicked, this, [this]() {
@@ -611,6 +698,7 @@ void ProfileEditor::buildCryptoTab(QWidget *page)
     auto *keyRow = new QHBoxLayout;
     keyRow->addWidget(m_cryptKeyEdit, 1);
     keyRow->addWidget(m_cryptRandomButton);
+    keyRow->addWidget(m_cryptShowButton);
     form->addRow(QStringLiteral("Key"), keyRow);
 
     updateCryptState();
@@ -748,18 +836,30 @@ void ProfileEditor::buildJsonTab(QWidget *page)
     box->addWidget(hint);
 }
 
-QWidget *ProfileEditor::buildListEditor(QListWidget *list, QWidget *entry)
+QWidget *ProfileEditor::buildListEditor(QListWidget *list, QWidget *entry,
+                                        int maxRows)
 {
     auto *addButton = new QPushButton(QStringLiteral("Add"));
     auto *removeButton = new QPushButton(QStringLiteral("Remove"));
-    connect(addButton, &QPushButton::clicked, this, [this, list, entry]() {
+    // The schema's per-list cap (audit §4.3): the Add button used to be
+    // unbounded, so a pasted/typed marathon of entries could stall the
+    // GUI before the server's small limits ever got a chance to reject.
+    addButton->setToolTip(QStringLiteral(
+        "Add the entry above (up to %1 — the server's cap for this list)")
+            .arg(maxRows));
+    connect(addButton, &QPushButton::clicked, this, [this, list, entry,
+                                                    maxRows]() {
+        if (list->count() >= maxRows) {
+            onFormEdited(); // no-op while applying; keeps state honest
+            return;
+        }
         QString text;
         if (auto *edit = qobject_cast<QLineEdit *>(entry)) {
-            text = edit->text().trimmed();
+            text = edit->text();
         } else if (auto *combo = qobject_cast<QComboBox *>(entry)) {
             text = combo->currentText();
         }
-        if (text.isEmpty()) {
+        if (text.trimmed().isEmpty()) {
             return;
         }
         list->addItem(text);
@@ -788,11 +888,19 @@ QWidget *ProfileEditor::buildListEditor(QListWidget *list, QWidget *entry)
     return container;
 }
 
-QWidget *ProfileEditor::buildTableEditor(QTableWidget *table)
+QWidget *ProfileEditor::buildTableEditor(QTableWidget *table, int maxRows)
 {
     auto *addButton = new QPushButton(QStringLiteral("Add"));
     auto *removeButton = new QPushButton(QStringLiteral("Remove"));
-    connect(addButton, &QPushButton::clicked, this, [this, table]() {
+    // The schema's per-table cap (audit §4.3): headers/parameters are
+    // limited to 64 rows server-side; the Add button used to grow the
+    // table without bound.
+    addButton->setToolTip(QStringLiteral(
+        "Append an empty row (up to %1 — the server's cap)").arg(maxRows));
+    connect(addButton, &QPushButton::clicked, this, [this, table, maxRows]() {
+        if (table->rowCount() >= maxRows) {
+            return;
+        }
         const int row = table->rowCount();
         table->insertRow(row);
         for (int column = 0; column < table->columnCount(); ++column) {
@@ -822,15 +930,21 @@ QWidget *ProfileEditor::buildTableEditor(QTableWidget *table)
 
 void ProfileEditor::updateCryptState()
 {
-    const bool enabled = m_cryptEnabledCheck->isChecked();
+    // Read-only mode disables every control regardless of the gating
+    // checkboxes (audit §4.4): the state updaters must not re-enable
+    // what setReadOnly() turned off.
+    const bool live = !m_readOnly;
+    const bool enabled = m_cryptEnabledCheck->isChecked() && live;
     m_cryptModeCombo->setEnabled(enabled);
     m_cryptKeyEdit->setEnabled(enabled);
     m_cryptRandomButton->setEnabled(enabled);
+    m_cryptShowButton->setEnabled(live);
 }
 
 void ProfileEditor::updateMappingRowState()
 {
-    const bool mapped = m_mappingCheck->isChecked();
+    const bool live = !m_readOnly;
+    const bool mapped = m_mappingCheck->isChecked() && live;
     const bool dns = m_transport == QLatin1String("dns");
     for (const MappingRow &row : m_mappingRows) {
         row.slot->setEnabled(mapped);
@@ -886,12 +1000,46 @@ bool ProfileEditor::jsonTabDirty() const
 
 void ProfileEditor::setReadOnly(bool readOnly)
 {
+    m_readOnly = readOnly;
     m_checkinDelaySpin->setEnabled(!readOnly);
-    // Disable the page contents, not the tab bar: an immutable
-    // listener's stored profile stays browsable across tabs.
+    // Read-only mode makes the TEXT controls read-only instead of
+    // disabling the whole page (audit §4.4): a disabled page could not
+    // be selected/copied at all (the stored profile went out of reach of
+    // the clipboard) and disabled controls look enabled in some themes.
+    // Text stays selectable; only editing actions and choice controls
+    // are disabled.
+    m_jsonEdit->setReadOnly(readOnly);
     for (int i = 0; i < m_tabs->count(); ++i) {
-        m_tabs->widget(i)->setEnabled(!readOnly);
+        QWidget *page = m_tabs->widget(i);
+        for (QLineEdit *edit : page->findChildren<QLineEdit *>()) {
+            edit->setReadOnly(readOnly);
+        }
+        for (QPlainTextEdit *edit : page->findChildren<QPlainTextEdit *>()) {
+            edit->setReadOnly(readOnly);
+        }
+        // QCheckBox is a QAbstractButton: the editing actions (Add /
+        // Remove / Random / Apply / Revert) and the checkboxes all go
+        // through here.
+        for (QAbstractButton *button : page->findChildren<QAbstractButton *>()) {
+            button->setEnabled(!readOnly);
+        }
+        for (QComboBox *combo : page->findChildren<QComboBox *>()) {
+            combo->setEnabled(!readOnly);
+        }
+        for (QSpinBox *spin : page->findChildren<QSpinBox *>()) {
+            spin->setEnabled(!readOnly);
+        }
+        for (QTableWidget *table : page->findChildren<QTableWidget *>()) {
+            table->setEditTriggers(
+                readOnly ? QAbstractItemView::NoEditTriggers
+                         : QAbstractItemView::DoubleClicked |
+                               QAbstractItemView::EditKeyPressed);
+        }
     }
+    // The gating state updaters must not re-enable what was just turned
+    // off (they run from loadProfile/setTransport too).
+    updateCryptState();
+    updateMappingRowState();
 }
 
 void ProfileEditor::setTransport(const QString &transport)
@@ -910,12 +1058,21 @@ void ProfileEditor::setTransport(const QString &transport)
     }
     m_transport = kind;
 
+    // Programmatic rebuild, NOT an operator edit (audit §4.2): the
+    // combos fire currentIndexChanged while they are cleared and
+    // repopulated, and the un-guarded signals used to run onFormEdited
+    // mid-rebuild — clearing the dirty JSON flag, serializing partially
+    // rebuilt mapping state and emitting spurious edited() notifications
+    // that contradicted the dirty-JSON preservation below.
+    const bool outerApplying = m_applying;
+    m_applying = true;
     updateMappingOptions();
     if (m_mappingStates.contains(kind)) {
         loadMappingState(m_mappingStates.value(kind));
     } else {
         loadMappingState(QJsonObject{});
     }
+    m_applying = outerApplying;
     updateTransportSections();
 
     // A dirty JSON tab is the last-edited view: do not overwrite its
@@ -987,7 +1144,12 @@ void ProfileEditor::loadMappingState(const QJsonObject &state)
     m_mappingCheck->setChecked(state.value(QStringLiteral("enabled")).toBool(false));
     for (int i = 0; i < m_mappingRows.size(); ++i) {
         const MappingRow &row = m_mappingRows.at(i);
-        SlotEntry entry = readSlotEntry(checkin.value(kMappingComponents.at(i)));
+        // Name OR decimal CI tag lookup (audit §4.1): a mapping keyed
+        // by "16"/"32"/... is valid server-side and used to collapse to
+        // default rows on re-emission.
+        SlotEntry entry = readSlotEntry(
+            mappingComponentValue(checkin, kMappingComponents.at(i),
+                                  kMappingComponentTags[i]));
         if (dns) {
             // The dns envelope codec and profile-level crypt own the
             // transform; per-slot choices would be ambiguous.
@@ -1127,8 +1289,8 @@ void ProfileEditor::loadProfile(const QJsonObject &profile)
     m_verbCombo->setCurrentText(
         http.value(QStringLiteral("verb")).toString(QStringLiteral("POST")));
     m_uriEdit->setText(http.value(QStringLiteral("uri")).toString());
-    fillList(m_urisList, http.value(QStringLiteral("uris")).toArray());
-    fillList(m_hostsList, http.value(QStringLiteral("hosts")).toArray());
+    fillList(m_urisList, http.value(QStringLiteral("uris")).toArray(), 64);
+    fillList(m_hostsList, http.value(QStringLiteral("hosts")).toArray(), 64);
     selectComboData(m_hostRotationCombo,
                     http.value(QStringLiteral("host_rotation")).toString(QStringLiteral("random")),
                     1);
@@ -1196,8 +1358,8 @@ void ProfileEditor::loadProfile(const QJsonObject &profile)
     m_labelMaxSpin->setValue(dns.value(QStringLiteral("label_max")).toInt(63));
     m_labelsPerQuerySpin->setValue(dns.value(QStringLiteral("labels_per_query")).toInt(3));
     m_sidCharsSpin->setValue(dns.value(QStringLiteral("sid_chars")).toInt(4));
-    fillList(m_prefixLabelsList, dns.value(QStringLiteral("prefix_labels")).toArray());
-    fillList(m_qtypesList, dns.value(QStringLiteral("qtypes")).toArray());
+    fillList(m_prefixLabelsList, dns.value(QStringLiteral("prefix_labels")).toArray(), 8);
+    fillList(m_qtypesList, dns.value(QStringLiteral("qtypes")).toArray(), 8);
 
     // --- crypt ---
     const QJsonObject crypt = profile.value(QStringLiteral("crypt")).toObject();
@@ -1245,25 +1407,27 @@ QJsonObject ProfileEditor::buildHttp() const
     if (rotation != QLatin1String("random")) { // the server's default
         http.insert(QStringLiteral("host_rotation"), rotation);
     }
-    const QString hostHeader = m_hostHeaderEdit->text().trimmed();
-    if (!hostHeader.isEmpty()) {
+    const QString hostHeader = m_hostHeaderEdit->text();
+    if (!hostHeader.trimmed().isEmpty()) {
+        // Bytes preserved (audit §4.3): a Host header value may carry
+        // significant boundary spaces; the old trim changed them.
         http.insert(QStringLiteral("host_header"), hostHeader);
     }
-    const QString userAgent = m_userAgentEdit->text().trimmed();
-    if (!userAgent.isEmpty()) {
+    const QString userAgent = m_userAgentEdit->text();
+    if (!userAgent.trimmed().isEmpty()) {
         http.insert(QStringLiteral("user_agent"), userAgent);
     }
 
     QJsonArray headers;
     for (int row = 0; row < m_headersTable->rowCount(); ++row) {
         const QString name = cellText(m_headersTable, row, 0);
-        if (name.isEmpty()) {
-            continue; // an empty row contributes nothing
+        if (name.trimmed().isEmpty()) {
+            continue; // a whitespace-only row contributes nothing
         }
         QJsonObject header;
         header.insert(QStringLiteral("name"), name);
         header.insert(QStringLiteral("value"), cellText(m_headersTable, row, 1));
-        const QString probability = cellText(m_headersTable, row, 2);
+        const QString probability = cellText(m_headersTable, row, 2).trimmed();
         if (!probability.isEmpty()) {
             bool ok = false;
             const int value = probability.toInt(&ok);
@@ -1281,24 +1445,25 @@ QJsonObject ProfileEditor::buildHttp() const
     QJsonArray parameters;
     for (int row = 0; row < m_parametersTable->rowCount(); ++row) {
         const QString name = cellText(m_parametersTable, row, 0);
-        if (name.isEmpty()) {
+        if (name.trimmed().isEmpty()) {
             continue;
         }
         QJsonObject parameter;
         parameter.insert(QStringLiteral("name"), name);
-        parameter.insert(QStringLiteral("value"), cellText(m_parametersTable, row, 1));
+        parameter.insert(QStringLiteral("value"),
+                         cellText(m_parametersTable, row, 1));
         parameters.append(parameter);
     }
     if (!parameters.isEmpty()) {
         http.insert(QStringLiteral("parameters"), parameters);
     }
 
-    const QString prepend = m_prependEdit->text().trimmed();
-    if (!prepend.isEmpty()) {
+    const QString prepend = m_prependEdit->text();
+    if (!prepend.trimmed().isEmpty()) {
         http.insert(QStringLiteral("prepend"), prepend);
     }
-    const QString append = m_appendEdit->text().trimmed();
-    if (!append.isEmpty()) {
+    const QString append = m_appendEdit->text();
+    if (!append.trimmed().isEmpty()) {
         http.insert(QStringLiteral("append"), append);
     }
     if (m_dataJitterSpin->value() != 0) {
@@ -1311,9 +1476,9 @@ QJsonObject ProfileEditor::buildHttp() const
     const QString from = m_responseFromCombo->currentData().toString();
     const QString encoding = m_responseEncodingCombo->currentData().toString();
     const QString responseName = from == QLatin1String("header")
-                                     ? m_responseNameEdit->text().trimmed()
+                                     ? m_responseNameEdit->text()
                                      : QString();
-    if (from != QLatin1String("body") || !responseName.isEmpty() ||
+    if (from != QLatin1String("body") || !responseName.trimmed().isEmpty() ||
         encoding != QLatin1String("raw")) {
         QJsonObject response;
         response.insert(QStringLiteral("from"), from);

@@ -381,6 +381,38 @@ describe "malleable profile codec" do
       })), "http")
     end
 
+    # An unknown slot crypt MODE name is rejected at creation (codegen
+    # and the decode path index the fixed mode table, so a typo like
+    # "rc5" would otherwise break every payload build and every shaped
+    # check-in for the listener — a persistent outage, not a 400).
+    expect_raises(ArgumentError, /crypt mode must be one of/) do
+      Halite::Profile.parse(JSON.parse(%q({
+        "crypt": {"enabled": true, "mode": "rc4", "key": ) + key_json + %q(},
+        "mapping": {"checkin": {"identity": "body|hex|rc5", "os_info": "body", "results": "body", "uploads": "body", "relays": "body"}}
+      })), "http")
+    end
+
+    # A non-string crypt key is a 400 (ArgumentError), not a
+    # TypeCastError 500.
+    expect_raises(ArgumentError) do
+      Halite::Profile.parse(JSON.parse(%q({"crypt": {"enabled": true, "key": 5}})), "http")
+    end
+
+    # Header slot names canonicalize to lowercase: HTTP header names are
+    # case-insensitive, and "header:X" / "header:x" must be ONE slot
+    # identity (two raw variants would decode the same request header
+    # twice and duplicate component bytes on reassembly).
+    pc = Halite::Profile.parse(JSON.parse(%q({
+      "mapping": {"checkin": {
+        "identity": "header:X-Halite", "os_info": "header:x-halite",
+        "results": "body", "uploads": "body", "relays": "body"
+      }}
+    })), "http")
+    pc.mapping.not_nil!.checkin.each_value do |slot|
+      next unless slot.slot.starts_with?("header:")
+      slot.slot.should eq "header:x-halite"
+    end
+
     # Partial mappings are rejected (all five components or nothing).
     expect_raises(ArgumentError) do
       Halite::Profile.parse(JSON.parse(%q({"mapping": {"checkin": {"identity": "body"}}})), "http")
@@ -606,7 +638,10 @@ describe "malleable profile operator surfaces" do
     profile["mapping"]["checkin"]["identity"]["slot"].as_s.should eq "body"
     profile["mapping"]["checkin"]["identity"]["encoding"].as_s.should eq "base64url"
     profile["mapping"]["checkin"]["identity"]["crypt"].as_bool.should be_true
-    profile["mapping"]["checkin"]["os_info"]["slot"].as_s.should eq "header:X-Stat"
+    # Header slot names canonicalize to lowercase (HTTP header names are
+    # case-insensitive; two case variants must be ONE slot identity, not
+    # two slots decoding the same header).
+    profile["mapping"]["checkin"]["os_info"]["slot"].as_s.should eq "header:x-stat"
     profile["mapping"]["checkin"]["results"]["encoding"].as_s.should eq "base32"
 
     # A payload snapshots the listener's profile.

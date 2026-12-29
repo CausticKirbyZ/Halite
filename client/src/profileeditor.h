@@ -122,12 +122,13 @@ private:
 
     // Builds one list-editor row: *list* on top, an entry widget plus
     // Add/Remove buttons below. *entry* is the text source — a line
-    // edit's trimmed text, or a combo's current item (the
-    // enum-constrained qtypes list).
-    QWidget *buildListEditor(QListWidget *list, QWidget *entry);
+    // edit's text (bytes preserved), or a combo's current item (the
+    // enum-constrained qtypes list). *maxRows* is the schema's cap for
+    // the list (the Add button stops there — audit §4.3).
+    QWidget *buildListEditor(QListWidget *list, QWidget *entry, int maxRows);
     // Builds one table-editor row: *table* on top, Add/Remove buttons
-    // below (Add appends an empty editable row).
-    QWidget *buildTableEditor(QTableWidget *table);
+    // below (Add appends an empty editable row, up to *maxRows*).
+    QWidget *buildTableEditor(QTableWidget *table, int maxRows);
     // Refreshes the enabled state of the crypt fields (gated by the
     // enabled checkbox) and of the mapping rows (gated by the
     // "map check-in components" checkbox; each row's name field rides
@@ -184,6 +185,7 @@ private:
     QComboBox *m_cryptModeCombo = nullptr;
     QLineEdit *m_cryptKeyEdit = nullptr;
     QPushButton *m_cryptRandomButton = nullptr;
+    QPushButton *m_cryptShowButton = nullptr; // key echo toggle (§4.4)
 
     // Mapping tab
     QCheckBox *m_mappingCheck = nullptr;
@@ -198,4 +200,5 @@ private:
     QJsonObject m_passthrough;
     bool m_applying = false;  // populating the form programmatically
     bool m_jsonDirty = false; // JSON tab text not reflected in the form
+    bool m_readOnly = false;  // immutable-profile browsing mode (§4.4)
 };

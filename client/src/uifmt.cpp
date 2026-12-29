@@ -1,5 +1,7 @@
 #include "uifmt.h"
 
+#include <QDateTime>
+
 QString agentDisplayText(const QString &agentId, const QString &displayName)
 {
     return displayName.isEmpty() ? agentId : displayName;
@@ -24,12 +26,31 @@ QString agentEmptyStateText(const QString &agentId, const QString &displayName,
 
 QString shortTimestamp(const QString &rfc3339)
 {
-    if (rfc3339.size() < 16) {
+    // Parse the actual timestamp and convert to local time: the server
+    // writes UTC ("...Z" or an explicit offset), so a left-truncation
+    // showed the UTC wall clock on every non-UTC workstation. Text that
+    // does not parse as an ISO date-time is shown as-is — chopping
+    // arbitrary strings at 16 characters turned a long non-date into
+    // plausible-looking garbage.
+    const QDateTime when = QDateTime::fromString(rfc3339, Qt::ISODate);
+    if (!when.isValid()) {
         return rfc3339;
     }
-    QString out = rfc3339.left(16);
-    out.replace(QLatin1Char('T'), QLatin1Char(' '));
-    return out;
+    return when.toLocalTime().toString(QStringLiteral("yyyy-MM-dd HH:mm"));
+}
+
+qint64 jsonId(const QJsonValue &value, qint64 defaultValue)
+{
+    // See the header: QVariant::toLongLong keeps the integer identity
+    // that the toDouble()+QString::number(display) path rounded away.
+    bool ok = false;
+    const qint64 parsed = value.toVariant().toLongLong(&ok);
+    return ok ? parsed : defaultValue;
+}
+
+QString htmlEscape(const QString &text)
+{
+    return text.toHtmlEscaped();
 }
 
 QString humanSize(qint64 bytes)
@@ -56,7 +77,13 @@ QString exactBytesText(qint64 bytes)
 
 QString listenerEndpointText(const QString &host, int port)
 {
-    return QStringLiteral("%1:%2").arg(host).arg(port);
+    // A literal IPv6 address must be bracketed to stay a valid URL
+    // authority ("[::1]:4444", not "::1:4444").
+    const QString authority =
+        host.contains(QLatin1Char(':')) && !host.startsWith(QLatin1Char('['))
+            ? QLatin1Char('[') + host + QLatin1Char(']')
+            : host;
+    return QStringLiteral("%1:%2").arg(authority).arg(port);
 }
 
 QString listenerSocketStatus(bool enabled, bool listening,

@@ -165,6 +165,18 @@ QLineEdit:disabled, QPlainTextEdit:disabled {
     color: @disabledText@;
 }
 
+/* The docs dialog's markdown pane (docsviewer.cpp): the sunken-field
+ * treatment like the other read-only panes. The rendered markdown's
+ * own accents (heading colors, monospace code) live in the document,
+ * not the QSS — see themeHeadings() in docsviewer.cpp. */
+QTextBrowser#docsContent {
+    background-color: @field@;
+    border: 1px solid @border@;
+    border-radius: 4px;
+    padding: 6px 8px;
+    color: @text@;
+}
+
 /* The console lives inside the consolePane panel, which provides the
  * border; the darker background alone sets it apart as a terminal. */
 QPlainTextEdit#console {
@@ -318,10 +330,11 @@ QMenu::separator {
     margin: 4px 8px;
 }
 
-/* ---------- tables & trees ----------
- * Tree views (file browser, process tree) share the table rules: one
- * selector list, identical declarations, one place to retune. */
-QTableView, QTableWidget, QTreeView {
+/* ---------- tables, trees & lists ----------
+ * Tree views (file browser, process tree) and the docs dialog's topic
+ * list share the table rules: one selector list, identical
+ * declarations, one place to retune. */
+QTableView, QTableWidget, QTreeView, QListWidget {
     background-color: @field@;
     alternate-background-color: @altRow@;
     gridline-color: @separator@;
@@ -331,11 +344,13 @@ QTableView, QTableWidget, QTreeView {
     outline: none;
 }
 
-QTableView::item:hover, QTableWidget::item:hover, QTreeView::item:hover {
+QTableView::item:hover, QTableWidget::item:hover, QTreeView::item:hover,
+QListWidget::item:hover {
     background-color: @itemHover@;
 }
 
-QTableView::item:selected, QTableWidget::item:selected, QTreeView::item:selected {
+QTableView::item:selected, QTableWidget::item:selected,
+QTreeView::item:selected, QListWidget::item:selected {
     background-color: @cyan@;
     color: @selectionText@;
 }
@@ -425,6 +440,30 @@ QSpinBox, QDoubleSpinBox {
     border-radius: 4px;
     padding: 3px 4px;
     color: @text@;
+}
+
+/* Disabled spin boxes (audit §7.4): the generic QWidget:disabled rule
+ * only recolours TEXT, so a disabled spin box kept its enabled fill and
+ * border and looked active. Give it the disabled surface + border the
+ * other input controls already have. */
+QSpinBox:disabled, QDoubleSpinBox:disabled {
+    background-color: @panel@;
+    border-color: @disabledBorder@;
+    color: @disabledText@;
+}
+
+QSpinBox:disabled::up-button, QSpinBox:disabled::down-button,
+QDoubleSpinBox:disabled::up-button, QDoubleSpinBox:disabled::down-button {
+    background-color: @panel@;
+    border-color: @disabledBorder@;
+}
+
+QSpinBox:disabled::up-arrow, QDoubleSpinBox:disabled::up-arrow {
+    border-bottom-color: @disabledText@;
+}
+
+QSpinBox:disabled::down-arrow, QDoubleSpinBox:disabled::down-arrow {
+    border-top-color: @disabledText@;
 }
 
 QSpinBox:focus, QDoubleSpinBox:focus {

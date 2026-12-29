@@ -156,11 +156,18 @@ int token_vault_restore(int *was_active)
     if (was_active) {
         *was_active = g_active != 0;
     }
-    g_active = 0;
     if (!api.SetThreadToken) {
-        return 0; /* nothing to revert with; the marker is cleared */
+        g_active = 0; /* nothing to revert with; the marker is cleared */
+        return 0;
     }
-    return api.SetThreadToken(NULL, NULL) ? 0 : -1;
+    if (!api.SetThreadToken(NULL, NULL)) {
+        /* The marker stays set: the thread STILL impersonates, and a
+         * cleared marker would make the vault (and reapply) lie about
+         * it. */
+        return -1;
+    }
+    g_active = 0; /* clear only after a successful revert */
+    return 0;
 }
 
 HANDLE token_vault_slot_token(uint32_t slot)

@@ -67,6 +67,9 @@ QLabel *showCenteredEmptyState(QWidget *widget, const QString &text,
                                const QString &objectName)
 {
     auto *hint = new QLabel(text);
+    // Plain text (audit §6.10): the empty-state hint names an implant,
+    // and implant names are not restricted to HTML-safe characters.
+    hint->setTextFormat(Qt::PlainText);
     hint->setAlignment(Qt::AlignCenter);
     hint->setObjectName(objectName);
     auto *layout = new QVBoxLayout(widget);
@@ -103,4 +106,13 @@ QLabel *makeDialogErrorLabel(QWidget *parent)
     // second QSS rule.
     label->setStyleSheet(QStringLiteral("color: %1;").arg(palette::kRed.name()));
     return label;
+}
+
+QStringList fallbackBindAddresses()
+{
+    // A predictable pair: the wildcard and loopback are the two choices
+    // most operators need even before the server's list lands.
+    QStringList addresses;
+    addresses << QStringLiteral("0.0.0.0") << QStringLiteral("127.0.0.1");
+    return addresses;
 }

@@ -384,16 +384,17 @@ module Halite
       end
 
       tool "create_listener" do
-        description "Create a callback listener (http, tcp or dns) and bind its socket"
+        description "Create a callback listener (http, tcp, dns or smb); socket transports bind, SMB is a no-bind carrier"
         input do
           string :name, required: true, description: "unique listener name"
-          string :host, required: true, description: "bind address"
-          integer :port, required: true, minimum: 1, maximum: 65_535, description: "bind port"
+          string :host, description: "bind address (required except for smb)"
+          integer :port, minimum: 1, maximum: 65_535, description: "bind port (required except for smb)"
           integer :sleep, minimum: 1, description: "beacon sleep seconds (default 30)"
           integer :jitter, minimum: 0, maximum: 100, description: "beacon jitter percent (default 20)"
           string :notes, description: "operator notes"
-          string :kind, enum: ["http", "tcp", "dns"], description: "transport (default http)"
+          string :kind, enum: ["http", "tcp", "dns", "smb"], description: "transport (default http)"
           string :domain, description: "DNS zone (required for kind dns)"
+          string :pipe_path, description: "SMB named-pipe path (required for kind smb)"
           string :profile, description: "malleable traffic-shaping profile, a JSON " \
             "object string (docs/protocol.md \"Malleable profiles\"); empty/absent = " \
             "the default wire. Immutable once created."
@@ -402,14 +403,19 @@ module Halite
           body = Halite.tool_body do |b|
             b.object do
               b.field "name", args.string("name")
-              b.field "host", args.string("host")
-              b.field "port", args.int("port")
+              args.string?("host").try { |v| b.field "host", v }
+              args.int?("port").try { |v| b.field "port", v }
               args.int?("sleep").try { |v| b.field "sleep", v }
               args.int?("jitter").try { |v| b.field "jitter", v }
               args.string?("notes").try { |v| b.field "notes", v }
               args.string?("kind").try { |v| b.field "kind", v }
               args.string?("domain").try { |v| b.field "domain", v }
-              args.string?("profile").try { |v| b.field "profile", v }
+              args.string?("pipe_path").try { |v| b.field "pipe_path", v }
+              # Blank rides as ABSENT (the description promises empty =
+              # the default wire; Profile.parse rejects "").
+              if (profile = args.string?("profile")) && !profile.strip.empty?
+                b.field "profile", profile
+              end
             end
           end
           Halite.tool_result(Halite.create_listener(body))
@@ -448,6 +454,18 @@ module Halite
         end
       end
 
+      tool "list_bind_addresses" do
+        description(
+          "Server-provided bind-address candidates (docs/protocol.md " \
+          "\"Bind addresses\"): stable wildcard/loopback first, then the " \
+          "machine's local IPs, then the configured addresses"
+        )
+        annotations read_only: true
+        call do |_args, _ctx|
+          Halite.tool_result(Halite.list_bind_addresses)
+        end
+      end
+
       # ------------------------------------------------------------- payloads
 
       tool "create_payload" do
@@ -459,7 +477,7 @@ module Halite
         )
         input do
           string :listener_id, required: true, description: "listener to build against"
-          string :artifact, enum: ["exe", "ps1", "bin"], description: "artifact kind (default exe)"
+          string :artifact, enum: ["exe", "bin"], description: "artifact kind (default exe; bin = raw PIC blob for template loaders)"
           string :arch, enum: ["x64", "x86"], description: "target architecture (default x64)"
           integer :sleep, minimum: 1, description: "beacon sleep seconds (default: listener's)"
           integer :jitter, minimum: 0, maximum: 100, description: "beacon jitter percent (default: listener's)"
@@ -751,7 +769,7 @@ module Halite
       # ---------------------------------------------------------- users (settings)
 
       tool "list_users" do
-        description "Operator accounts (username, api_key, created_at — no password hashes)"
+        description "Operator accounts (username, created_at — key-free summaries; a fresh API key is exposed only by add_user)"
         annotations read_only: true
         call do |_args, _ctx|
           Halite.tool_result(Halite.list_users)

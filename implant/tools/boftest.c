@@ -456,11 +456,25 @@ static void *harness_import_lookup(const char *name)
 
 /* ---- symbol names --------------------------------------------------------- */
 
+/* Mirrors src/bof.c's bof_sym_name: the string-table offset (and its NUL
+ * terminator) must lie inside the table's declared length, or a
+ * long-name symbol reads out of bounds. */
 static const char *sym_name(const unsigned char *sym,
-                            const unsigned char *strtab)
+                            const unsigned char *strtab, size_t strtab_len)
 {
     if (sym[0] == 0 && sym[1] == 0 && sym[2] == 0 && sym[3] == 0) {
-        return (const char *)(strtab + rd32(sym + 4));
+        uint32_t off = rd32(sym + 4);
+        if ((size_t)off >= strtab_len) {
+            return "";
+        }
+        size_t i = off;
+        while (i < strtab_len && strtab[i] != 0) {
+            i++;
+        }
+        if (i >= strtab_len) {
+            return "";
+        }
+        return (const char *)(strtab + off);
     }
     return (const char *)sym;
 }
@@ -851,7 +865,7 @@ int main(int argc, char **argv)
                 img_target = (uint64_t)layout[secnum - 1] +
                              rd32(sym + SYM_VALUE);
             } else if (secnum == 0 && storage == BOF_SYM_C_EXT) {
-                const char *name = sym_name(sym, strtab);
+                const char *name = sym_name(sym, strtab, strlen_field);
                 void *fn = harness_import_lookup(name);
                 if (!fn) {
                     fprintf(stderr, "unresolved import '%s'\n", name);
@@ -915,7 +929,7 @@ int main(int argc, char **argv)
     for (uint32_t i = 0; i < nsyms;) {
         const unsigned char *sym = symtab + (size_t)i * 18;
         if (sym[SYM_STORAGE] == BOF_SYM_C_EXT && rd16(sym + SYM_SECNUM) > 0 &&
-            strcmp(sym_name(sym, strtab), "go") == 0) {
+            strcmp(sym_name(sym, strtab, strlen_field), "go") == 0) {
             go_sym = sym;
             break;
         }
@@ -926,8 +940,20 @@ int main(int argc, char **argv)
         return 1;
     }
     uint16_t go_sec = rd16(go_sym + SYM_SECNUM);
-    bof_entry entry = (bof_entry)(uintptr_t)(base + layout[go_sec - 1] +
-                                             rd32(go_sym + SYM_VALUE));
+    uint32_t go_val = rd32(go_sym + SYM_VALUE);
+    /* Mirror src/bof.c: validate the section index and the entry
+     * against the image before the indirect call. */
+    if (go_sec < 1 || go_sec > nsec) {
+        fprintf(stderr, "'go' section %u out of range (nsec %u)\n",
+                go_sec, nsec);
+        return 1;
+    }
+    if ((uint64_t)layout[go_sec - 1] + go_val > image_len) {
+        fprintf(stderr, "'go' entry outside the image\n");
+        return 1;
+    }
+    bof_entry entry =
+        (bof_entry)(uintptr_t)(base + layout[go_sec - 1] + go_val);
 
     /* Split the CLI args into the pack format + bare values (the client's
      * `bof` token-prefix syntax), then pack - exactly the implant's

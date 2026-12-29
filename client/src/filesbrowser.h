@@ -29,6 +29,10 @@ struct DirNode {
     bool isDir = false;
     bool fetched = false;  // listing arrived (folder "known"; not greyed)
     bool loading = false;  // listing in flight (placeholder row shown)
+    bool truncated = false; // the listing hit the server's entry cap: the
+                            // folder's contents are a PREFIX, not the whole
+                            // directory (surfaced in the file list's folder
+                            // label — audit §6.12)
     qint64 size = 0;
     QString modified;
     QString attrs;
@@ -101,9 +105,30 @@ public:
     // container. No-op once the cwd has been listed.
     void startCwdFetch();
 
-    // Apply a completed enum_dir result's stdout JSON. Returns a console
-    // summary line (empty when the JSON matched no pending fetch).
-    QString ingestListing(const QString &stdoutJson);
+    // Records the task id a pending listing was dispatched as (the
+    // window knows it from the creation reply / hub announcement): the
+    // completion then correlates by task id instead of guessing from
+    // path suffixes (audit §6.12 — the suffix match could attach a
+    // cwd listing to an unrelated relative-path node).
+    void noteTaskId(qint64 taskId, const QString &requestedPath);
+
+    // A dispatched listing FAILED (task status != done): clears the
+    // node's loading/pending state so Refresh can retry — the old code
+    // left the placeholder stuck forever on a failed enumeration
+    // (audit §2.3/§6.12).
+    void failFetch(qint64 taskId, const QString &requestedPath);
+
+    // The implant changed directory (a successful `cd`): the cached
+    // resolved cwd is stale, so relative path-box entries and relative
+    // deletes re-anchor at the next probe instead of the old location
+    // (audit §6.12).
+    void noteCwdChange(const QString &path);
+
+    // Apply a completed enum_dir result's stdout JSON, correlated by
+    // *taskId* when known (0 = no correlation: fall back to path
+    // matching). Returns a console summary line (empty when the JSON
+    // matched no pending fetch).
+    QString ingestListing(qint64 taskId, const QString &stdoutJson);
 
     // Seed a RECORDED listing (session replay: no fetch is in flight for
     // it). The chain down to the resolved path is built and the listing
@@ -189,9 +214,13 @@ private:
 
     DirNode *m_root = nullptr;   // invisible container root (owns everything)
     QHash<QString, DirNode *> m_pending; // requested path -> node awaiting
+    // taskId -> node, for listings dispatched with a known task id
+    // (noteTaskId); erased when the listing lands or fails.
+    QHash<qint64, DirNode *> m_pendingByTask;
     QString m_agentId;           // owning implant ("" = placeholder)
     QString m_cwdPath;           // resolved session cwd ("" until listed)
     bool m_cwdPending = false;   // session-cwd probe in flight
+    qint64 m_cwdTaskId = 0;      // the probe's task id, once known
     const DirNode *m_tracked = nullptr; // folder whose file list is shown
 };
 
@@ -294,11 +323,31 @@ public:
     // the view when it was the one on screen.
     void dropAgent(const QString &agentId);
 
+    // Every implant with a cached tree (a session reset drops them all).
+    QStringList cachedAgents() const { return m_models.keys(); }
+
     // Feed a completed enum_dir result's stdout JSON belonging to
     // *agentId* into that implant's tree (even when another implant is
-    // on screen). Returns the console summary line (empty when nothing
-    // matched).
-    QString ingestResult(const QString &agentId, const QString &stdoutJson);
+    // on screen). *taskId* correlates the listing with the fetch it
+    // answers (0 = no correlation). Returns the console summary line
+    // (empty when nothing matched).
+    QString ingestResult(const QString &agentId, qint64 taskId,
+                         const QString &stdoutJson);
+
+    // A dispatched enum_dir FAILED for *agentId*: clears the pending
+    // fetch's loading state so the folder can be retried (audit §6.12).
+    void failFetch(const QString &agentId, qint64 taskId,
+                   const QString &requestedPath);
+
+    // Records the task id a Files-tab listing was dispatched as, so the
+    // completion correlates by id (audit §6.12).
+    void noteEnumDirTask(const QString &agentId, qint64 taskId,
+                         const QString &requestedPath);
+
+    // A successful `cd` on *agentId*: the tree's cached session cwd is
+    // stale; relative entries/deletes re-anchor at the next probe
+    // (audit §6.12).
+    void noteCwdChange(const QString &agentId, const QString &path);
 
     // Seed a RECORDED listing for *agentId* (session replay): routes into
     // that implant's cached tree, creating it when the implant was never
@@ -387,9 +436,13 @@ private:
     QLabel *m_agentLabel;
     QString m_agentId;
     DirNode *m_selectedFolder; // folder the file list shows (tree-owned)
-    // Per-agent state, kept across selection switches.
+    // Per-agent state, kept across selection switches. Every collection
+    // is bounded (audit §6.11): a long session that browses hundreds of
+    // folders must not grow these without limit.
     QHash<QString, DirModel *> m_models;
-    QHash<QString, QStringList> m_pathHistories;
+    QHash<QString, QStringList> m_pathHistories; // capped: kPathHistoryMax
     QHash<QString, QString> m_searches;
-    QHash<QString, QStringList> m_expandedPaths;
+    QHash<QString, QStringList> m_expandedPaths; // capped: kExpandedPathsMax
+    static constexpr int kPathHistoryMax = 64;
+    static constexpr int kExpandedPathsMax = 512;
 };

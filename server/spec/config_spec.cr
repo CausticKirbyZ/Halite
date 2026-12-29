@@ -300,6 +300,21 @@ describe Halite::Config do
       end
     end
 
+    it "accepts the attached short form -cPATH (OptionParser accepts it too)" do
+      with_config("x.json", CFG_SPEC_JSON) do |path|
+        with_env(clean_c2_env) do
+          # "-c" + path glued together: the pre-scan must resolve the
+          # value exactly the way OptionParser does, or the file is
+          # silently skipped (defaults instead of the seeded database).
+          config = Halite::Config.from_cli(["-c#{path}"])
+          config.bind.should eq "10.5.5.5"
+          config.port.should eq 39700
+          config.config_path.should eq path
+          config.config_file.not_nil!.bind.should eq "10.5.5.5"
+        end
+      end
+    end
+
     it "lets the environment override the file, and flags override both" do
       with_config("x.json", CFG_SPEC_JSON) do |path|
         with_env({"HALITE_CONFIG" => nil, "HALITE_BIND" => "10.6.6.6",

@@ -61,6 +61,8 @@ ProcessTree::ProcessTree(QWidget *parent) : QWidget(parent)
         "match stay visible (dimmed) for context."));
     m_agentLabel = new QLabel(noAgentSelectedText());
     m_agentLabel->setObjectName(QStringLiteral("processAgentLabel"));
+    // Implant names are not HTML-safe (audit §6.10): plain text only.
+    m_agentLabel->setTextFormat(Qt::PlainText);
     toolbar->addWidget(m_refreshButton);
     toolbar->addWidget(m_expandButton);
     toolbar->addWidget(m_searchBox, 1);
@@ -194,7 +196,12 @@ int ProcessTree::ingestPs(const QString &agentId, const QString &psText)
     // line simply fails the numeric parse and is skipped.
     const QStringList lines = psText.split(QLatin1Char('\n'));
     for (const QString &rawLine : lines) {
-        const QString line = rawLine.trimmed();
+        // Only the carriage return is stripped up front (audit §6.12):
+        // trimmed() also removes the TRAILING TAB of a current-format row
+        // whose NAME is empty, collapsing it to eight columns so the
+        // parser read the BITS column as the process name.
+        const QString line =
+            rawLine.endsWith(QLatin1Char('\r')) ? rawLine.chopped(1) : rawLine;
         if (line.isEmpty()) {
             continue;
         }
@@ -203,45 +210,50 @@ int ProcessTree::ingestPs(const QString &agentId, const QString &psText)
             if (cols.size() < 7) {
                 continue;
             }
-            bool ok = false;
-            const qint64 pid = cols.at(0).toLongLong(&ok);
-            if (!ok) {
+            // PID/PPID/SESS are u32 on the wire (the implant writes them
+            // with "%lu"); a value outside the range is a malformed row,
+            // not a pid the server would accept (audit §6.5 — the old
+            // parser took any positive qint64 and the wire's to_u32!
+            // wrapped it onto a different process).
+            auto parseId = [](const QString &text) -> qint64 {
+                bool ok = false;
+                const qint64 value = text.toLongLong(&ok);
+                if (!ok || value < 0 || value > 4294967295LL) {
+                    return -1;
+                }
+                return value;
+            };
+            const qint64 pid = parseId(cols.at(0));
+            if (pid < 0) {
                 continue; // header or not a data row
             }
-            const qint64 ppid = cols.at(1).toLongLong(&ok);
-            if (!ok) {
+            const qint64 ppid = parseId(cols.at(1));
+            if (ppid < 0) {
                 continue;
             }
-            const qint64 sess = cols.at(2).toLongLong(&ok);
-            if (!ok) {
+            const qint64 sess = parseId(cols.at(2));
+            if (sess < 0) {
                 continue;
             }
             // USER/INTEGRITY ride at columns 3/4 in every tab format; the
             // tail (CONTAINER/BITS/NAME) differs by column count.
             if (cols.size() >= 9) {
-                // Current format: CONTAINER and BITS both present.
+                // Current format: CONTAINER and BITS both present. An
+                // empty NAME is a real (if rare) row, not a parse
+                // failure — only a missing column is.
                 const QString name = cols.at(8);
-                if (name.isEmpty()) {
-                    continue;
-                }
                 procs.append(PsProcess{pid, ppid, sess, cols.at(7),
                                        cols.at(3), cols.at(4), cols.at(5),
                                        cols.at(6), name});
             } else if (cols.size() == 8) {
                 // Previous format: no BITS column.
                 const QString name = cols.at(7);
-                if (name.isEmpty()) {
-                    continue;
-                }
                 procs.append(PsProcess{pid, ppid, sess, QStringLiteral("-"),
                                        cols.at(3), cols.at(4), cols.at(5),
                                        cols.at(6), name});
             } else {
                 // Older 7-column format: no CONTAINER or BITS column.
                 const QString name = cols.at(6);
-                if (name.isEmpty()) {
-                    continue;
-                }
                 procs.append(PsProcess{pid, ppid, sess, QStringLiteral("-"),
                                        cols.at(3), cols.at(4),
                                        QStringLiteral("-"), cols.at(5),
@@ -249,37 +261,44 @@ int ProcessTree::ingestPs(const QString &agentId, const QString &psText)
             }
             continue;
         }
+        // Legacy whitespace-padded format: trimming IS correct here (the
+        // name is the rest of the line and leading/trailing spaces are
+        // not significant).
+        const QString trimmed = line.trimmed();
+        if (trimmed.isEmpty()) {
+            continue;
+        }
         int pos = 0;
-        auto token = [&line, &pos]() -> QString {
-            while (pos < line.size() && line.at(pos).isSpace()) {
+        auto token = [&trimmed, &pos]() -> QString {
+            while (pos < trimmed.size() && trimmed.at(pos).isSpace()) {
                 ++pos;
             }
             const int start = pos;
-            while (pos < line.size() && !line.at(pos).isSpace()) {
+            while (pos < trimmed.size() && !trimmed.at(pos).isSpace()) {
                 ++pos;
             }
-            return line.mid(start, pos - start);
+            return trimmed.mid(start, pos - start);
         };
         bool ok = false;
         const qint64 pid = token().toLongLong(&ok);
-        if (!ok) {
+        if (!ok || pid < 0 || pid > 4294967295LL) {
             continue; // header or not a data row
         }
         const qint64 ppid = token().toLongLong(&ok);
-        if (!ok) {
+        if (!ok || ppid < 0 || ppid > 4294967295LL) {
             continue;
         }
         const qint64 sess = token().toLongLong(&ok);
-        if (!ok) {
+        if (!ok || sess < 0 || sess > 4294967295LL) {
             continue;
         }
         // The name is the rest of the line (exe names may contain spaces).
-        while (pos < line.size() && line.at(pos).isSpace()) {
+        while (pos < trimmed.size() && trimmed.at(pos).isSpace()) {
             ++pos;
         }
-        const QString name = line.mid(pos);
+        const QString name = trimmed.mid(pos);
         if (name.isEmpty()) {
-            continue;
+            continue; // junk row: no name to show
         }
         // Legacy rows carry no bits/user/integrity/container/protection
         // data.
@@ -291,7 +310,15 @@ int ProcessTree::ingestPs(const QString &agentId, const QString &psText)
 
     // Cache under the owning agent; the view only rebuilds while that
     // implant is the one on screen (a background result waits in its
-    // snapshot until the operator selects it again).
+    // snapshot until the operator selects it again). An EMPTY parse over
+    // a non-empty cached snapshot keeps the old one: a truncated/failed
+    // ps must not replace the last good tree with zero rows (audit
+    // §2.3/§6.12 — a genuinely empty process list on Windows is not a
+    // real state).
+    if (procs.isEmpty() && m_snapshots.contains(agentId) &&
+        !m_snapshots.value(agentId).isEmpty()) {
+        return 0;
+    }
     m_snapshots.insert(agentId, procs);
     if (agentId == m_agentId) {
         m_procs = procs;
@@ -462,6 +489,10 @@ void ProcessTree::onTreeContextMenu(const QPoint &pos)
     }
 
     QMenu menu(m_tree);
+    // The implant the tree belongs to rides every action (audit §3.3):
+    // the window routes inject/steal/kill to THIS implant even if the
+    // selection moved while the menu/dialog was up.
+    const QString agentId = m_agentId;
     auto *inject = menu.addMenu(QStringLiteral("Inject"));
     inject->setToolTip(QStringLiteral(
         "Inject a payload blob into PID %1 on this implant — pick the "
@@ -469,8 +500,9 @@ void ProcessTree::onTreeContextMenu(const QPoint &pos)
     for (const auto &technique : kInjectMethods) {
         auto *action = inject->addAction(QString::fromUtf8(technique.label));
         connect(action, &QAction::triggered, this,
-                [this, method = QString::fromUtf8(technique.method), pid]() {
-                    emit injectRequested(method, pid);
+                [this, method = QString::fromUtf8(technique.method), pid,
+                 agentId]() {
+                    emit injectRequested(method, pid, agentId);
                 });
     }
     // Steal the process's token into the implant's vault (token steal;
@@ -480,12 +512,12 @@ void ProcessTree::onTreeContextMenu(const QPoint &pos)
         "Steal PID %1's token into the implant's token vault (token "
         "steal %1) — impersonate or list it afterwards").arg(pid));
     connect(stealAction, &QAction::triggered, this,
-            [this, pid]() { emit stealTokenRequested(pid); });
+            [this, pid, agentId]() { emit stealTokenRequested(pid, agentId); });
     // Kill the process itself (force-terminate via the implant's shell).
     auto *killAction = menu.addAction(QStringLiteral("Kill"));
     killAction->setToolTip(QStringLiteral(
         "Terminate PID %1 on this implant (WinAPI TerminateProcess)").arg(pid));
     connect(killAction, &QAction::triggered, this,
-            [this, pid]() { emit killRequested(pid); });
+            [this, pid, agentId]() { emit killRequested(pid, agentId); });
     menu.exec(m_tree->viewport()->mapToGlobal(pos));
 }

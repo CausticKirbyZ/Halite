@@ -1,6 +1,7 @@
 require "json"
 require "yaml"
 require "./models"
+require "./profile"
 
 module Halite
   # Contents of the optional server config file (--config / HALITE_CONFIG),
@@ -102,16 +103,24 @@ module Halite
 
       property name : String
       property host : String = "0.0.0.0"
-      property port : Int32
+      property port : Int32 = 0
       property sleep : Int32 = 30
       property jitter : Int32 = 20
       property enabled : Bool = true
       property notes : String = ""
       property kind : String = "http"
       property domain : String?
+      property pipe_path : String?
+      # Malleable profile (docs/protocol.md "Malleable profiles"): a JSON
+      # document as a STRING (the API accepts the same form), validated
+      # in #validate! and seeded like the REST path. nil = the default
+      # wire. Re-application is exact: an entry without a profile clears
+      # a stored one (see Store#reapply_listener).
+      property profile : String?
 
       def initialize(@name, @port, @host = "0.0.0.0", @sleep = 30, @jitter = 20,
-                     @enabled = true, @notes = "", @kind = "http", @domain = nil)
+                     @enabled = true, @notes = "", @kind = "http", @domain = nil,
+                     @profile = nil, @pipe_path = nil)
       end
     end
 
@@ -229,23 +238,30 @@ module Halite
         unless seen_listeners.add?(listener.name)
           raise ArgumentError.new("#{label}: duplicate listener name")
         end
-        if listener.host.strip.empty?
-          raise ArgumentError.new("#{label}: host must not be empty")
+        unless {"http", "tcp", "dns", "smb"}.includes?(listener.kind)
+          raise ArgumentError.new("#{label}: kind must be http, tcp, dns or smb")
         end
-        unless listener.host.matches?(/^[A-Za-z0-9._-]+$/)
-          raise ArgumentError.new("#{label}: host may only contain letters, digits, dot, dash, underscore")
-        end
-        unless (1..65_535).includes?(listener.port)
-          raise ArgumentError.new("#{label}: port #{listener.port} out of range (must be 1-65535)")
+        if listener.kind == "smb"
+          pipe = listener.pipe_path
+          unless pipe && SMB.valid_pipe_path?(pipe)
+            raise ArgumentError.new("#{label}: pipe_path must be \\\\.\\pipe\\name or \\\\host\\pipe\\name")
+          end
+        else
+          if listener.host.strip.empty?
+            raise ArgumentError.new("#{label}: host must not be empty")
+          end
+          unless listener.host.matches?(/^[A-Za-z0-9._:\[\]-]+$/)
+            raise ArgumentError.new("#{label}: host may only contain letters, digits, dot, colon, bracket, dash, underscore")
+          end
+          unless (1..65_535).includes?(listener.port)
+            raise ArgumentError.new("#{label}: port #{listener.port} out of range (must be 1-65535)")
+          end
         end
         unless listener.sleep > 0
           raise ArgumentError.new("#{label}: sleep must be positive")
         end
         unless (0..100).includes?(listener.jitter)
           raise ArgumentError.new("#{label}: jitter must be 0-100")
-        end
-        unless {"http", "tcp", "dns"}.includes?(listener.kind)
-          raise ArgumentError.new("#{label}: kind must be http, tcp or dns")
         end
         domain = listener.domain
         if domain
@@ -258,6 +274,16 @@ module Halite
         end
         if listener.kind == "dns" && domain.nil?
           raise ArgumentError.new("#{label}: dns listeners require a domain")
+        end
+        if (profile_text = listener.profile)
+          # The same Profile.parse the listener API runs (charsets,
+          # enums, slot grammar, crypt-key minting): a bad profile fails
+          # at startup with the field named, not at seed time.
+          begin
+            Profile.parse(JSON.parse(profile_text), listener.kind)
+          rescue ex : ArgumentError | JSON::ParseException
+            raise ArgumentError.new("#{label}: profile: #{ex.message}")
+          end
         end
       end
 

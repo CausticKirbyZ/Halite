@@ -8,9 +8,10 @@ suite) — no JSON or base64 on the wire. No runtime dependencies beyond the
 Windows API (ws2_32, advapi32, iphlpapi, gdi32; GDI+ for screenshots is
 resolved at runtime).
 
-Builds as a statically linked `exe`, a PowerShell dropper (`ps1`), or a
-relocation-free position-independent blob (`bin`) for manual-map /
-reflective loaders — see [PIC blob](#pic-blob).
+Builds as a statically linked `exe` or a relocation-free position-independent
+blob (`bin`) for manual-map / reflective loaders — see [PIC blob](#pic-blob).
+Loader templates (ps1/hta/…) are stored server-side and rendered around the
+blob at download/hosting time (docs/protocol.md "Loaders").
 
 ## Build
 
@@ -29,7 +30,8 @@ Transport and sleep primitive are baked in with the same `-D` mechanism the
 payload builder uses (defaults in parentheses):
 
 ```
--DHALITE_TRANSPORT='"http"'|'"tcp"'|'"dns"'   (http)
+-DHALITE_TRANSPORT='"http"'|'"tcp"'|'"dns"'|'"smb"'   (http)
+-DHALITE_PIPE_PATH='"\\.\pipe\name"'             (SMB child endpoint)
 -DHALITE_SLEEP_TECH='"win32"'|'"nt"'|'"sys"'|'"ekko"'|'"zilean"'|'"foliage"'   (win32)
 -DHALITE_SLEEP_MASK='"none"'|'"xor"'|'"rc4"'|'"aes"'|'"chacha20"'|'"salsa20"'   (none)
 -DHALITE_DEBUG                        (debug logging to the console)
@@ -40,6 +42,8 @@ payload builder uses (defaults in parentheses):
   HTTP framing (the agent key rides in-frame); needs a `tcp` listener.
 - `dns` — beacon hidden in chunked TXT queries against the listener's
   `dns_domain`; needs a DNS listener on the server side.
+- `smb` — pivot-only child using a Windows named pipe to a parent implant;
+  supports local and remote UNC pipe paths and never falls back to HTTP.
 - `win32` — `Sleep()`; `nt` — `NtDelayExecution` (ntdll); `sys` —
   `RtlGenSystemSleep`/`SystemSleepEx` (advapi32).
 - `ekko`/`zilean`/`foliage` — ROP sleep techniques (ports of Havoc's
@@ -103,13 +107,16 @@ Command-line arguments still override anything baked in. No agent name/key
 is baked in: the agent record is created when the implant first checks in
 with its payload id.
 
-Three artifact shapes come out of the same source tree:
+Two artifact shapes come out of the same source tree:
 
 - `exe` — CRT-free executable (x64 or x86; kernel32/ws2_32/... imports only,
   everything else resolved at runtime through the api table).
-- `ps1` — the x64 exe base64-embedded in a PowerShell dropper script.
 - `bin` — the raw PIC blob below (x64 only; the `.bin` *is* the artifact,
   no wrapper).
+
+The server-side loader templates (ps1/hta/…, `server/src/loaders.cr`) render
+around the blob at download/hosting time; their reflective engine implements
+exactly the contract below.
 
 ## Behavior
 
@@ -147,10 +154,12 @@ mapped blob), `apc` (QueueUserAPC on a target thread), `processhollowing`
 `threadhijack` (suspend a thread, run the blob there, restore its
 context). The blob rides with the task (`TK_DATA`).
 
-`pivot` opens a TCP relay listener (`src/pivot.c`): a child implant on a
-tcp transport pointed at the port has its complete check-in frames
-chained to the server through this implant's session (the child needs
-no special build — see `../docs/protocol.md` "Pivoting").
+`pivot tcp <port> [bind]` opens the original TCP relay listener;
+`pivot smb <local-pipe> [--allow-all]` opens a named-pipe relay listener
+(`src/pivot.c` and `src/smb.c`). A child built for the corresponding transport
+exchanges complete check-in frames through this implant's session (see
+`../docs/protocol.md` "Pivoting"). SMB children are pivot-only and support
+local or remote UNC pipe paths.
 
 `bof` loads a COFF object file (BOF) in memory and runs its `go` entry
 point (`src/bof.c`, compiled into both the exe and the PIC blob) — see

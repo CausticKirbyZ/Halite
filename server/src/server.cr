@@ -12,6 +12,7 @@ require "./profile"
 require "./dns"
 require "./listener_manager"
 require "./payload_hosting"
+require "./loaders" # loader templates: seeds, Crinja rendering, variables doc
 
 # Wires config, storage, event hub and HTTP surface together. `Halite.run`
 # (entry point in halite.cr) sets everything up from the environment and
@@ -81,7 +82,12 @@ module Halite
     manager = ListenerManager.new
     @@listener_manager = manager
     @@payload_hosting = PayloadHostingServer.new
-    store.ensure_token(config.api_token)
+    # The operator API token is a secret: log it (halite.cr) only when it
+    # was NEWLY seeded — a re-seeded token on every boot is a secret copy
+    # in the logs forever, and superseded bootstrap tokens are pruned by
+    # ensure_token (rotation). Afterwards the users section holds the key
+    # and the login endpoint hands it back to the account holder.
+    token_fresh = store.ensure_token(config.api_token)
     # The optional config file seeds the database: operator accounts
     # (upsert), listeners (create or re-apply) and webhooks (upsert by
     # name). Runs before the listener manager binds, so re-applied
@@ -93,8 +99,13 @@ module Halite
     # file that seeded users already counts as bootstrapped.
     user, created, password = settings.ensure_bootstrap(config.admin_user, config.admin_password, config.api_token)
     Log.info { "operator user: #{user.username} (password: #{password})" } if created
+    Log.info { "operator login: #{config.admin_user} (API token: #{config.api_token})" } if token_fresh
     Kemal.config.port = config.port
     Kemal.config.host_binding = config.bind
+    # A parent can carry up to 12 MiB of relayed child frames inside its own
+    # check-in. Keep the main port consistent with the dedicated listener
+    # handlers instead of rejecting those frames at Kemal's smaller default.
+    Kemal.config.max_request_body_size = ListenerHandler::MAX_BODY
     # QWebSocket and other non-browser clients send no Origin header; the API
     # is already token-authenticated, so allow upgrades from anywhere.
     Kemal.config.websocket_allowed_origins = ["*"]
@@ -129,12 +140,31 @@ module Halite
     if (hosting = settings.hosting) && hosting.enabled
       payload_hosting.start_and_log(hosting)
     end
+    # Retention pruner (Store#prune_retention): hourly, so a long-running
+    # server does not accumulate completed tasks/results/events/snapshots
+    # and their blobs indefinitely. Best effort: a failing prune logs and
+    # retries next hour.
+    spawn do
+      loop do
+        sleep 1.hour
+        begin
+          store.prune_retention
+        rescue ex
+          Log.debug { "retention pruner error: #{ex.message}" }
+        end
+      end
+    end
   end
 
   # Routes and middleware are global in Kemal; register them exactly once.
   private def self.register_once : Nil
     return if @@registered
     @@registered = true
+    # First = outermost custom handler (inside Kemal's ExceptionHandler,
+    # outside AuthHandler/MCP/routes): a client disconnect mid-response
+    # is logged there at debug level instead of escaping to the generic
+    # ERROR-with-backtrace path (see ClientDisconnectHandler, routes.cr).
+    use ClientDisconnectHandler.new
     use AuthHandler.new
     # The MCP endpoint (config `mcp: true`, see mcp_tools.cr) lives under
     # /api/v1, so AuthHandler's operator API-key check guards it before the
@@ -160,9 +190,11 @@ module Halite
   # Applies a config file to the database: each users entry is upserted
   # (new accounts created, existing ones re-passworded — see
   # Settings#upsert_user), each listeners entry is created or, when the
-  # name already exists, re-applied onto the stored row, and each webhooks
-  # entry is upserted by name (the file is authoritative — url/events/
-  # template/enabled are re-applied exactly, see Store#upsert_webhook).
+  # name already exists, re-applied EXACTLY onto the stored row (the file
+  # is authoritative — an omitted domain/profile clears them back to
+  # NULL, see Store#reapply_listener), and each webhooks entry is upserted
+  # by name (the file is authoritative — url/events/template/enabled are
+  # re-applied exactly, see Store#upsert_webhook).
   # No-op without a file. Validation (ranges, kinds, duplicates) already
   # happened in Config.from_cli. Public so specs can drive it with a
   # standalone Store.
@@ -175,16 +207,30 @@ module Halite
     end
 
     file.listeners.each do |entry|
+      # The profile rides the file as a JSON document string (the API
+      # accepts the same form); validation already ran in
+      # ServerConfigFile#validate!, the re-raise here is the belt for
+      # direct seed_config_file callers.
+      profile_json =
+        begin
+          entry.profile.try { |text| Profile.parse(JSON.parse(text), entry.kind).to_json }
+        rescue ex : ArgumentError | JSON::ParseException
+          raise ArgumentError.new("config listener #{entry.name}: profile: #{ex.message}")
+        end
       if (existing = store.listener_by_name(entry.name))
-        store.update_listener(existing.id,
-          host: entry.host, port: entry.port, sleep_sec: entry.sleep,
-          jitter_pct: entry.jitter, enabled: entry.enabled, notes: entry.notes,
-          kind: entry.kind, domain: entry.domain)
+        # The file is authoritative: every field is re-applied EXACTLY
+        # (an omitted domain/profile clears them back to NULL — the
+        # webhook upsert precedent), so a stored row cannot keep a stale
+        # shape the file no longer declares.
+        store.reapply_listener(existing.id, entry.host, entry.port, entry.sleep,
+          entry.jitter, entry.enabled, entry.notes, entry.kind, entry.domain,
+          profile_json, entry.pipe_path)
         Log.info { "config file listener re-applied: #{entry.name}" }
       else
         store.create_listener(entry.name, entry.host, entry.port,
           entry.sleep, entry.jitter, entry.notes,
-          kind: entry.kind, domain: entry.domain)
+          enabled: entry.enabled, kind: entry.kind, domain: entry.domain,
+          profile: profile_json, pipe_path: entry.pipe_path)
         Log.info { "config file listener created: #{entry.name}" }
       end
     end

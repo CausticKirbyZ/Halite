@@ -7,6 +7,7 @@ require "./settings"
 require "./hub"
 require "./builder"
 require "./webhook"
+require "./bind_addresses"
 require "./listener_manager"
 require "./payload_hosting"
 require "./bof_info"
@@ -35,6 +36,14 @@ module Halite
   # transports render verbatim ({"error": ...} on failures, the resource
   # envelope on success).
   record APIResult, status : Int32, body : JSON::Any
+
+  # Every list endpoint's row cap. The limit is operator-supplied (REST
+  # query parameter / MCP argument), so it is clamped before it reaches
+  # the store: a negative or huge limit would otherwise hit SQL
+  # LIMIT ? directly (SQLite treats LIMIT -1 as UNLIMITED, loading whole
+  # tables — tasks, loops, events, downloads, payloads, inline
+  # screenshots — into memory).
+  MAX_LIST_LIMIT = 1000
 
   # ------------------------------------------------------------- result helpers
 
@@ -175,6 +184,7 @@ module Halite
   # -------------------------------------------------------------------- tasks
 
   def self.list_agent_tasks(agent_id : String, status : String? = nil, limit : Int32 = 100) : APIResult
+    limit = limit.clamp(1, MAX_LIST_LIMIT)
     tasks = store.tasks_for_agent(agent_id, limit: limit, status: status)
     api_result do |b|
       b.object do
@@ -220,6 +230,7 @@ module Halite
   end
 
   def self.list_tasks(agent_id : String? = nil, status : String? = nil, limit : Int32 = 100) : APIResult
+    limit = limit.clamp(1, MAX_LIST_LIMIT)
     tasks = store.list_tasks(agent_id: agent_id, status: status, limit: limit)
     api_result do |b|
       b.object do
@@ -311,6 +322,7 @@ module Halite
   end
 
   def self.list_loops(agent_id : String? = nil, status : String? = nil, limit : Int32 = 100) : APIResult
+    limit = limit.clamp(1, MAX_LIST_LIMIT)
     loops = store.list_loops(agent_id: agent_id, status: status, limit: limit)
     api_result do |b|
       b.object do
@@ -344,6 +356,7 @@ module Halite
   # client's Screenshots tab — no per-task fetches.
   def self.list_screenshots(agent_id : String?, limit : Int32 = 200) : APIResult
     return api_error(400, "agent_id is required") unless agent_id
+    limit = limit.clamp(1, MAX_LIST_LIMIT)
     shots = store.list_screenshots(agent_id, limit)
     api_result do |b|
       b.object do
@@ -370,6 +383,7 @@ module Halite
   # them; the REST layer streams them via /download.
   def self.list_downloads(agent_id : String?, limit : Int32 = 200) : APIResult
     return api_error(400, "agent_id is required") unless agent_id
+    limit = limit.clamp(1, MAX_LIST_LIMIT)
     api_result do |b|
       b.object do
         b.field "downloads" do
@@ -424,18 +438,57 @@ module Halite
     end
     name = name.strip
 
-    host = body["host"]?.try &.as_s?
-    if host.nil? || host.strip.empty?
-      return api_error(400, "host is required")
-    end
-    host = host.strip
-    unless host.matches?(/^[A-Za-z0-9._-]+$/)
-      return api_error(400, "host may only contain letters, digits, dot, dash, underscore")
+    kind = body["kind"]?.try &.as_s? || "http"
+    unless {"http", "tcp", "dns", "smb"}.includes?(kind)
+      return api_error(400, "kind must be http, tcp, dns or smb")
     end
 
-    port = body["port"]?.try &.as_i?.try &.to_i
-    if port.nil? || port <= 0 || port > 65535
-      return api_error(400, "port must be 1-65535")
+    # Socket transports retain the legacy host/port contract. SMB is a
+    # named-pipe carrier: host/port are only legacy metadata, default to an
+    # empty endpoint, and are never used to bind a socket.
+    host = ""
+    port = 0
+    pipe_path : String? = nil
+    if kind == "smb"
+      raw_pipe = body["pipe_path"]?.try &.as_s?
+      return api_error(400, "smb listeners require a pipe_path") unless raw_pipe
+      unless SMB.valid_pipe_path?(raw_pipe)
+        return api_error(400, "pipe_path must be \\\\.\\pipe\\name or \\\\host\\pipe\\name")
+      end
+      pipe_path = raw_pipe
+      host = ""
+      if (value = body["host"]?) && !value.raw.nil?
+        supplied_host = value.as_s?
+        return api_error(400, "host must be a string") unless supplied_host
+        host = supplied_host.strip
+        unless host.matches?(/^[A-Za-z0-9._:\[\]-]+$/)
+          return api_error(400, "host may only contain letters, digits, dot, colon, bracket, dash, underscore")
+        end
+      end
+      if (value = body["port"]?) && !value.raw.nil?
+        supplied_port = value.as_i64?
+        unless supplied_port && supplied_port >= 1 && supplied_port <= 65535
+          return api_error(400, "port must be 1-65535")
+        end
+        port = supplied_port.to_i
+      end
+    else
+      if (value = body["pipe_path"]?) && !value.raw.nil?
+        return api_error(400, "pipe_path is only valid for smb listeners")
+      end
+      host = body["host"]?.try &.as_s?
+      if host.nil? || host.strip.empty?
+        return api_error(400, "host is required")
+      end
+      host = host.strip
+      unless host.matches?(/^[A-Za-z0-9._:\[\]-]+$/)
+        return api_error(400, "host may only contain letters, digits, dot, colon, bracket, dash, underscore")
+      end
+
+      port = body["port"]?.try &.as_i?.try &.to_i
+      if port.nil? || port <= 0 || port > 65535
+        return api_error(400, "port must be 1-65535")
+      end
     end
 
     sleep_sec = body["sleep"]?.try &.as_i?.try &.to_i || 30
@@ -448,9 +501,18 @@ module Halite
 
     notes = body["notes"]?.try &.as_s? || ""
 
-    kind = body["kind"]?.try &.as_s? || "http"
-    unless {"http", "tcp", "dns"}.includes?(kind)
-      return api_error(400, "kind must be http, tcp or dns")
+    # The enabled kill switch at creation (docs/protocol.md): absent/null
+    # defaults to true; a present non-boolean is a 400 (the PATCH route
+    # enforces the same strictness). The row AND the socket honour it —
+    # a disabled listener stays unbound until toggled on. NB: test the
+    # raw type — `enabled: false` makes `as_bool?` succeed with a FALSY
+    # value, so `||`-style guards would reject the legitimate false.
+    enabled : Bool = true
+    if (v = body["enabled"]?) && !v.raw.nil?
+      unless v.raw.is_a?(Bool)
+        return api_error(400, "enabled must be a boolean")
+      end
+      enabled = v.as_bool
     end
 
     domain = body["domain"]?.try &.as_s?
@@ -483,9 +545,13 @@ module Halite
     listener =
       begin
         store.create_listener(name, host, port, sleep_sec, jitter_pct, notes,
-          kind: kind, domain: domain, profile: profile_json)
+          enabled: enabled, kind: kind, domain: domain, profile: profile_json,
+          pipe_path: pipe_path)
       rescue ex : SQLite3::Exception
-        # Lost a name-uniqueness race against a concurrent create.
+        # A constraint violation is the duplicate-name guard; anything
+        # else (disk full, busy, corruption) is a real error and
+        # propagates as a 500 instead of being mislabeled a duplicate.
+        raise ex unless ex.code == LibSQLite3::Code::CONSTRAINT.value
         return api_error(409, "listener name already exists")
       end
     # Bind the socket now; failures are recorded, not fatal (the row stays
@@ -558,6 +624,35 @@ module Halite
     api_result { |b| b.object { b.field "ok", true } }
   end
 
+  # -------------------------------------------------------- bind addresses
+
+  # The server-provided bind-address list (docs/protocol.md "Bind
+  # addresses"): the addresses the server can offer for binds. The
+  # configured group is fed here in a fixed order — the main bind, then
+  # every listener row's host (Store#list_listeners orders by name, so the
+  # group is deterministic), then the hosting bind (the settings row once
+  # it is seeded, the config seed before that — same resolution as
+  # get_hosting). Ordering, normalization and deduplication live in
+  # BindAddresses; this operation only assembles the group and renders the
+  # envelope.
+  def self.list_bind_addresses : APIResult
+    hosting = settings.hosting || default_hosting
+    configured = [config.bind]
+    configured.concat(store.list_listeners.reject { |listener| listener.kind == "smb" }.map(&.host))
+    configured << hosting.bind
+    addresses = Halite::BindAddresses.assemble(
+      Halite::BindAddresses.local_ip_literals, configured)
+    api_result do |b|
+      b.object do
+        b.field "addresses" do
+          b.array do
+            addresses.each { |address| b.scalar(address) }
+          end
+        end
+      end
+    end
+  end
+
   # ---------------------------------------------------------------- payloads
 
   # One-shot payload generation (the listener-first flow): queues the
@@ -571,6 +666,9 @@ module Halite
     listener = store.listener(listener_id)
     return api_error(404, "listener not found") unless listener
     return api_error(409, "listener disabled") unless listener.enabled
+    if listener.kind == "smb" && listener.profile
+      return api_error(400, "smb listeners do not support profiles or crypt")
+    end
 
     if config.implant_dir.empty?
       return api_error(503,
@@ -581,7 +679,7 @@ module Halite
     end
 
     artifact = body["artifact"]?.try &.as_s? || "exe"
-    return api_error(400, "artifact must be exe, ps1 or bin") unless {"exe", "ps1", "bin"}.includes?(artifact)
+    return api_error(400, "artifact must be exe or bin") unless {"exe", "bin"}.includes?(artifact)
 
     arch = body["arch"]?.try &.as_s? || "x64"
     return api_error(400, "arch must be x64 or x86") unless {"x64", "x86"}.includes?(arch)
@@ -598,7 +696,7 @@ module Halite
     end
 
     payload_name = body["name"]?.try &.as_s?
-    # Artifact and default filename extension coincide (exe/ps1/bin).
+    # Artifact and default filename extension coincide (exe/bin).
     default_name = "geode.#{artifact}"
     payload_name = payload_name ? sanitize_payload_name(payload_name, default_name) : default_name
 
@@ -645,7 +743,7 @@ module Halite
         return api_error(400, ex.message.not_nil!)
       end
     else
-      profile_json = listener.profile.try &.to_json
+      profile_json = listener.kind == "smb" ? nil : listener.profile.try &.to_json
     end
 
     # The payload snapshots its listener's transport (and DNS zone), so
@@ -656,7 +754,7 @@ module Halite
       sleep_sec, jitter_pct, payload_name, listener.id,
       transport: listener.kind, dns_domain: listener.domain, debug: debug,
       kill_date: kill_date, sleep_tech: sleep_tech, sleep_mask: sleep_mask,
-      profile: profile_json)
+      profile: profile_json, pipe_path: listener.pipe_path)
 
     hub.broadcast do |b|
       b.object do
@@ -674,6 +772,7 @@ module Halite
   end
 
   def self.list_payloads(agent_id : String? = nil, limit : Int32 = 100) : APIResult
+    limit = limit.clamp(1, MAX_LIST_LIMIT)
     api_result do |b|
       b.object do
         b.field "payloads" do
@@ -708,6 +807,121 @@ module Halite
       end
     end
     api_result { |b| b.object { b.field "ok", true } }
+  end
+
+  # ----------------------------------------------------------------- loaders
+
+  # Editable loader templates (docs/protocol.md "Loaders"): Crinja/Jinja
+  # text rendered around a bin payload at download/hosting time. Templates
+  # are capped at 1 MiB like BOF objects; kind is the target script
+  # extension and rides the rendered download's file name.
+
+  LOADERS_MAX_BYTES = 1_i64 * 1024 * 1024
+
+  # Kind/extension token: lowercase alnum, so it is safe in a file name.
+  # Any text loader (ps1/hta/vba/...) works without a code change.
+  LOADER_KIND_RE = /\A[a-z0-9]{1,10}\z/
+
+  private def self.validate_loader_fields(name : String, kind : String, body : String) : String?
+    return "name is required" if name.strip.empty?
+    return "kind is required" if kind.empty?
+    return "kind must be 1-10 lowercase letters/digits" unless LOADER_KIND_RE.matches?(kind)
+    return "body is required" if body.empty?
+    if body.bytesize.to_i64 > LOADERS_MAX_BYTES
+      return "template too large (#{body.bytesize} > #{LOADERS_MAX_BYTES})"
+    end
+    nil
+  end
+
+  def self.list_loaders : APIResult
+    api_result do |b|
+      b.object do
+        b.field "loaders" do
+          b.array do
+            store.list_loaders.each { |loader| loader.to_json(b) }
+          end
+        end
+      end
+    end
+  end
+
+  def self.create_loader(body : JSON::Any) : APIResult
+    name = body["name"]?.try &.as_s? || ""
+    kind = body["kind"]?.try &.as_s? || ""
+    template = body["body"]?.try &.as_s? || ""
+    if (err = validate_loader_fields(name, kind, template))
+      return api_error(400, err)
+    end
+    loader =
+      begin
+        store.create_loader(name.strip, kind, template)
+      rescue ex : SQLite3::Exception
+        raise ex unless ex.code == LibSQLite3::Code::CONSTRAINT.value
+        return api_error(409, "loader name already exists")
+      end
+    api_result(201) do |b|
+      b.object do
+        b.field "loader" { loader.to_json_with_body(b) }
+      end
+    end
+  end
+
+  def self.get_loader(id : Int64?) : APIResult
+    loader = id ? store.loader(id) : nil
+    return api_error(404, "loader not found") unless loader
+    api_result do |b|
+      b.object do
+        b.field "loader" { loader.to_json_with_body(b) }
+      end
+    end
+  end
+
+  def self.update_loader(id : Int64?, body : JSON::Any) : APIResult
+    loader = id ? store.loader(id) : nil
+    return api_error(404, "loader not found") unless loader
+    name = body["name"]?.try &.as_s? || loader.name
+    kind = body["kind"]?.try &.as_s? || loader.kind
+    template = body["body"]?.try &.as_s? || loader.body
+    if (err = validate_loader_fields(name, kind, template))
+      return api_error(400, err)
+    end
+    updated =
+      begin
+        store.update_loader(loader.id, name.strip, kind, template)
+      rescue ex : SQLite3::Exception
+        raise ex unless ex.code == LibSQLite3::Code::CONSTRAINT.value
+        return api_error(409, "loader name already exists")
+      end
+    api_result do |b|
+      b.object do
+        b.field "loader" { updated.not_nil!.to_json_with_body(b) }
+      end
+    end
+  end
+
+  def self.delete_loader(id : Int64?) : APIResult
+    deleted = id ? store.delete_loader(id) : nil
+    return api_error(404, "loader not found") unless deleted
+    api_result { |b| b.object { b.field "ok", true } }
+  end
+
+  # The variables a template can reference, for the client editor's
+  # on-demand variable sidebar (single source of truth: loaders.cr).
+  def self.loader_template_variables : APIResult
+    api_result do |b|
+      b.object do
+        b.field "variables" do
+          b.array do
+            LOADER_TEMPLATE_VARIABLES.each do |name, description|
+              b.object do
+                b.field "name", name
+                b.field "description", description
+              end
+            end
+          end
+        end
+      end
+    end
   end
 
   # -------------------------------------------------------------------- bofs
@@ -767,9 +981,10 @@ module Halite
       begin
         store.create_bof(name, bytes)
       rescue ex : SQLite3::Exception
-        # Lost a name-uniqueness race against a concurrent create (same
-        # guard as webhooks: strict 409 on duplicate name — sha256
-        # duplicates under a DIFFERENT name are allowed on purpose).
+        # Strict 409 on duplicate name (sha256 duplicates under a
+        # DIFFERENT name are allowed on purpose); anything else is a
+        # real error and propagates as a 500.
+        raise ex unless ex.code == LibSQLite3::Code::CONSTRAINT.value
         return api_error(409, "bof name already exists")
       end
     api_result(201) do |b|
@@ -856,8 +1071,9 @@ module Halite
       begin
         store.create_dotnet(name, bytes)
       rescue ex : SQLite3::Exception
-        # Lost a name/version-uniqueness race against a concurrent create
-        # (same guard as bofs/webhooks: strict 409 on the identity pair).
+        # Strict 409 on the identity pair (name, .NET version); anything
+        # else is a real error and propagates as a 500.
+        raise ex unless ex.code == LibSQLite3::Code::CONSTRAINT.value
         return api_error(409, "dotnet name and .net version already exist")
       end
     api_result(201) do |b|
@@ -904,6 +1120,7 @@ module Halite
   # ------------------------------------------------------------------ events
 
   def self.list_events(agent_id : String? = nil, limit : Int32 = 100) : APIResult
+    limit = limit.clamp(1, MAX_LIST_LIMIT)
     events = store.list_events(agent_id: agent_id, limit: limit)
     api_result do |b|
       b.object do
@@ -923,7 +1140,9 @@ module Halite
       b.object do
         b.field "users" do
           b.array do
-            settings.users.each { |u| u.to_json(b) }
+            # Key-free summaries: the create response is the only place a
+            # user's API key is exposed (one-time-exposure contract).
+            settings.users.each { |u| u.summary_json(b) }
           end
         end
       end
@@ -937,8 +1156,16 @@ module Halite
     if username.nil? || username.empty? || password.nil? || password.empty?
       return api_error(400, "username and password are required")
     end
-    return api_error(409, "user already exists") if settings.find_user(username)
-    user = settings.add_user(username, password)
+    begin
+      user = settings.add_user(username, password)
+    rescue ArgumentError
+      # The create is serialized inside Settings (mutex over the
+      # read-modify-write of the users section), so a concurrent create
+      # that won the race surfaces here as a duplicate — not a lost
+      # update and not a key named in the response that was never
+      # persisted.
+      return api_error(409, "user already exists")
+    end
     api_result(201) do |b|
       b.object do
         b.field "username", user.username
@@ -1119,7 +1346,9 @@ module Halite
         store.create_webhook(name, url, events: events, template: template,
           enabled: enabled)
       rescue ex : SQLite3::Exception
-        # Lost a name-uniqueness race against a concurrent create.
+        # Strict 409 on duplicate name; anything else is a real error
+        # and propagates as a 500.
+        raise ex unless ex.code == LibSQLite3::Code::CONSTRAINT.value
         return api_error(409, "webhook name already exists")
       end
     api_result(201) do |b|
@@ -1166,6 +1395,9 @@ module Halite
         store.update_webhook(old.id, name: name, url: url, events: events,
           template: template, enabled: enabled)
       rescue ex : SQLite3::Exception
+        # Strict 409 on a duplicate name; anything else is a real error
+        # and propagates as a 500.
+        raise ex unless ex.code == LibSQLite3::Code::CONSTRAINT.value
         return api_error(409, "webhook name already exists")
       end
     return api_error(404, "webhook not found") unless updated
@@ -1230,8 +1462,9 @@ module Halite
     unless method && INJECT_METHODS.includes?(method)
       return "inject method must be one of: #{INJECT_METHODS.join(", ")}"
     end
-    pid = h["pid"]?.try &.as_i?
+    pid = h["pid"]?.try &.as_i64?
     return "inject requires an integer 'pid'" unless pid && pid > 0
+    return "inject 'pid' must fit a wire u32 (max #{TASK_ARG_MAX})" unless pid <= TASK_ARG_MAX
 
     has_id = !h["payload_id"]?.nil?
     has_b64 = !h["data_b64"]?.nil?
@@ -1240,9 +1473,9 @@ module Halite
     end
 
     if has_id
-      payload_id = h["payload_id"]?.try &.as_i?
+      payload_id = h["payload_id"]?.try &.as_i64?
       return "payload_id must be an integer" unless payload_id
-      payload = store.payload(payload_id.to_i64)
+      payload = store.payload(payload_id)
       return "payload #{payload_id} not found" unless payload
       unless payload.status == "ready"
         return "payload #{payload_id} is not injectable (status: #{payload.status})"
@@ -1290,12 +1523,14 @@ module Halite
       return "keylog action must be one of: start, stop, flush"
     end
     if (v = h["interval"]?)
-      n = v.raw.is_a?(Number) ? v.as_i? : nil
+      n = v.as_i64?
       return "keylog 'interval' must be a positive integer" unless n && n > 0
+      return "keylog 'interval' must fit a wire u32 (max #{TASK_ARG_MAX})" unless n <= TASK_ARG_MAX
     end
     if (v = h["max"]?)
-      n = v.raw.is_a?(Number) ? v.as_i? : nil
+      n = v.as_i64?
       return "keylog 'max' must be a positive integer" unless n && n > 0
+      return "keylog 'max' must fit a wire u32 (max #{TASK_ARG_MAX})" unless n <= TASK_ARG_MAX
     end
 
     nil
@@ -1326,9 +1561,9 @@ module Halite
     end
 
     if has_id
-      bof_id = h["bof_id"]?.try &.as_i?
+      bof_id = h["bof_id"]?.try &.as_i64?
       return "bof_id must be an integer" unless bof_id
-      return "bof #{bof_id} not found" unless store.bof(bof_id.to_i64)
+      return "bof #{bof_id} not found" unless store.bof(bof_id)
     else
       b64 = h["data_b64"]?.try &.as_s?
       return "data_b64 must be a string" unless b64
@@ -1392,12 +1627,22 @@ module Halite
     end
 
     if has_id
-      dotnet_id = h["dotnet_id"]?.try &.as_i?
+      dotnet_id = h["dotnet_id"]?.try &.as_i64?
       return "dotnet_id must be an integer" unless dotnet_id
-      return "dotnet #{dotnet_id} not found" unless store.dotnet(dotnet_id.to_i64)
+      return "dotnet #{dotnet_id} not found" unless store.dotnet(dotnet_id)
+    else
+      b64 = h["data_b64"]?.try &.as_s?
+      return "data_b64 must be a string" unless b64
+      # Validate the decode at creation (the bof precedent): a numeric
+      # or malformed data_b64 would otherwise 201 and silently lose
+      # TK_DATA at dispatch. No SIZE cap (the stored/uploaded blob
+      # scales; the REST body cap bounds the aggregate).
+      begin
+        Base64.decode_string(b64)
+      rescue Base64::Error | ArgumentError
+        return "data_b64 is not valid base64"
+      end
     end
-    # data_b64 needs no size check here (no cap); bad base64 rides through
-    # to dispatch like bof's (the implant fails the task gracefully).
 
     nil
   end
@@ -1420,14 +1665,15 @@ module Halite
     end
     if action == "steal"
       if (v = h["pid"]?)
-        n = v.raw.is_a?(Number) ? v.as_i? : nil
+        n = v.as_i64?
         return "token steal 'pid' must be a positive integer" unless n && n > 0
+        return "token steal 'pid' must fit a wire u32 (max #{TASK_ARG_MAX})" unless n <= TASK_ARG_MAX
       end
       if (v = h["label"]?)
         return "token steal 'label' must be a string" unless v.as_s?
       end
     elsif action == "impersonate"
-      n = h["slot"]?.try &.as_i?
+      n = h["slot"]?.try &.as_i64?
       unless n && n >= 1 && n <= TOKEN_VAULT_SLOTS
         return "token impersonate requires a 'slot' (1-#{TOKEN_VAULT_SLOTS})"
       end
@@ -1436,20 +1682,40 @@ module Halite
     nil
   end
 
-  # Validates `pivot` task args (docs/protocol.md "Pivoting"): port is a
-  # required 1-65535 integer; bind is an optional address in the listener
-  # host charset (the implant resolves it with inet_pton; absent means its
-  # built-in default, 127.0.0.1). Checking at creation gives the operator an
-  # immediate 400 instead of a dispatched-then-failed task. Args are stored
-  # UNCHANGED. Returns an error message, or nil when valid.
+  # Validates `pivot` task args. TCP retains the original port/bind shape;
+  # SMB selects a named-pipe listener and optionally grants Everyone access.
+  # The absent type is treated as TCP for compatibility with already queued
+  # tasks. Args are stored UNCHANGED; wire.cr maps the selected type to the
+  # existing task slots and per-task flag bits.
   private def self.validate_pivot_args(args : JSON::Any) : String?
     h = args.as_h?
     return "args must be a JSON object" unless h
 
+    type = h["type"]?.try &.as_s?
+    if (raw_type = h["type"]?) && !raw_type.raw.nil? && type.nil?
+      return "pivot 'type' must be tcp or smb"
+    end
+    type ||= h["pipe"]?.try(&.as_s?) ? "smb" : "tcp"
+    unless {"tcp", "smb"}.includes?(type)
+      return "pivot 'type' must be tcp or smb"
+    end
+
+    if type == "smb"
+      pipe = h["pipe"]?.try &.as_s?
+      return "pivot smb requires a 'pipe' path" unless pipe
+      unless SMB.valid_pipe_path?(pipe)
+        return "pivot 'pipe' must be \\\\.\\pipe\\name or \\\\host\\pipe\\name"
+      end
+      if (value = h["allow_all"]?)
+        return "pivot 'allow_all' must be a boolean" unless value.raw.is_a?(Bool)
+      end
+      return nil
+    end
+
     port = h["port"]?
-    n : Int32? = nil
+    n : Int64? = nil
     if port && port.raw.is_a?(Number)
-      n = port.as_i?
+      n = port.as_i64?
     end
     return "pivot requires a 'port' (1-65535)" unless n && n >= 1 && n <= 65535
 
@@ -1472,10 +1738,65 @@ module Halite
     h = args.as_h?
     return "args must be a JSON object" unless h
 
-    pid = h["pid"]?.try &.as_i?
-    return "killproc requires a positive 'pid'" unless pid && pid > 0
+    pid = h["pid"]?.try &.as_i64?
+    return "killproc requires an integer 'pid'" unless pid && pid > 0
+    return "killproc 'pid' must fit a wire u32 (max #{TASK_ARG_MAX})" unless pid <= TASK_ARG_MAX
 
     nil
+  end
+
+  # Wire u32 ceiling for task numeric args. The dispatch conversions WRAP
+  # past it (Crystal's `to_u32!` wraps, it does not raise — wire.cr's
+  # arg_u32 clamps defensively), so every numeric field is range-checked
+  # at creation: an unchecked -1 would dispatch as 4294967295 and change
+  # the implant's behavior instead of failing with a 400 here.
+  TASK_ARG_MAX = UInt32::MAX.to_i64
+
+  # One OPTIONAL numeric task arg: integer-typed and within [min, max]
+  # when present. Returns an error message, or nil when valid. NB:
+  # as_i64? — NOT as_i? — because as_i? raises OverflowError on values
+  # above Int32 instead of returning nil (a 500 instead of a 400).
+  private def self.check_numeric_arg(h : Hash(String, JSON::Any), key : String,
+                                     min : Int64, max : Int64,
+                                     label : String) : String?
+    return nil unless (v = h[key]?)
+    n = v.as_i64? || return "'#{label}' must be an integer"
+    return nil if min <= n <= max
+    "'#{label}' must be between #{min} and #{max}"
+  end
+
+  # Validates `sleep` task args (docs/protocol.md "Task types"): the
+  # beacon interval and jitter. Both are optional (absent = the implant's
+  # current values), but when present they ride wire u32 slots and must
+  # stay in the ranges the result-ingestion path clamps to (1-86400 /
+  # 0-100) — a wrapped -1 would stall or tight-loop the beacon.
+  private def self.validate_sleep_args(args : JSON::Any) : String?
+    h = args.as_h?
+    return "args must be a JSON object" unless h
+
+    if (err = check_numeric_arg(h, "seconds", 1_i64, 86_400_i64, "seconds"))
+      return err
+    end
+    check_numeric_arg(h, "jitter", 0_i64, 100_i64, "jitter")
+  end
+
+  # Validates `screenshot` task args: the JPEG quality rides a wire u32
+  # slot (the implant clamps 1-100 itself; a wrapped value would change
+  # meaning instead of failing here).
+  private def self.validate_screenshot_args(args : JSON::Any) : String?
+    h = args.as_h?
+    return "args must be a JSON object" unless h
+
+    check_numeric_arg(h, "quality", 1_i64, 100_i64, "quality")
+  end
+
+  # Validates `spawnas` task args: the target pid is optional (absent =
+  # the implant's default) but when present rides the wire u32 pid slot.
+  private def self.validate_spawnas_args(args : JSON::Any) : String?
+    h = args.as_h?
+    return "args must be a JSON object" unless h
+
+    check_numeric_arg(h, "pid", 1_i64, TASK_ARG_MAX, "pid")
   end
 
   # Dispatches the per-type arg validation (the validate_*_args helpers
@@ -1503,13 +1824,23 @@ module Halite
       # bytes are resolved at dispatch time.
       validate_bof_args(args)
     when "dotnet"
-      # mode required, exactly one of dotnet_id/data_b64, row exists; the
-      # file bytes are resolved at dispatch time, no size cap (docs/
-      # protocol.md "Dotnet").
+      # mode required, exactly one of dotnet_id/data_b64 (string + valid
+      # base64), row exists; the file bytes are resolved at dispatch
+      # time, no size cap (docs/protocol.md "Dotnet").
       validate_dotnet_args(args)
     when "token"
       # action/pid/slot/label (docs/protocol.md "Token vault").
       validate_token_args(args)
+    when "sleep"
+      # seconds/jitter ranges (wire u32 slots; the result path clamps
+      # the same ranges).
+      validate_sleep_args(args)
+    when "screenshot"
+      # quality range (wire u32 slot).
+      validate_screenshot_args(args)
+    when "spawnas"
+      # pid range (wire u32 slot).
+      validate_spawnas_args(args)
     else
       nil
     end

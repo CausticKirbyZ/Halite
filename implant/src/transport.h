@@ -50,6 +50,24 @@ const implant_transport *transport_current(void);
  * only — no matching WSACleanup; see http.c for why). 0 on success. */
 int net_wsa_init(void);
 
+/*
+ * Resolves host:port to one transport address: the inet_pton literal fast
+ * path first, then getaddrinfo (the fallback http.c uses for profile
+ * rotation hosts). *socktype picks the socket type the address is
+ * resolved for (SOCK_STREAM / SOCK_DGRAM). *addr is a caller-owned
+ * sockaddr_storage, *addrlen receives the address's real size. 0 on
+ * success, -1 when neither path resolves (a hostname used to leave the
+ * destination at 0.0.0.0 unchecked).
+ */
+int net_resolve(const char *host, int port, int socktype, void *addr,
+                int *addrlen);
+
+/* Clears a socket's inheritable flag: Winsock handles are inheritable by
+ * default, so a spawned task child (CreateProcessA with handle
+ * inheritance) would otherwise keep the listener/transport endpoint open
+ * - or read and write through it. No-op when the slot is unresolved. */
+void net_sock_no_inherit(UINT_PTR socket_handle);
+
 /* True when every ws2_32 slot the transports call is resolved. A stripped
  * host can leave them NULL; the post functions bail out with this instead
  * of calling through a NULL slot. */

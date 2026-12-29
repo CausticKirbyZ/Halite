@@ -43,7 +43,9 @@ int hex_to_bytes(const char *hex, unsigned char *out, size_t out_cap, size_t *ou
 
 /* Reads whole file; returns malloc'd buffer, sets *len. NULL on failure. */
 char *read_whole_file(const char *path, size_t *len);
-/* Writes len bytes to path. 0 on success, -1 on failure. */
+/* Writes len bytes to path. 0 on success, -1 on failure (a partial
+ * write removes the truncated remnant), -2 when the file exists and
+ * overwrite was not requested. */
 int write_whole_file(const char *path, const void *data, size_t len, int overwrite);
 
 /* Appends a formatted error line to a strbuf (heap-safe vs _snprintf). */

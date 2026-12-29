@@ -451,6 +451,12 @@ int wire_task_parse(const void *rec, size_t rec_len, wire_task *out)
             xfree((void *)args[i].data);
         }
         xfree(args);
+        /* The already-parsed TK_PATH / TK_DATA fields are owned by *out
+         * - free them too, or every malformed record with a path/data
+         * field before the bad one leaks (a large TK_DATA blob makes a
+         * buggy/malicious server an implant-memory exhaust). */
+        xfree((void *)out->path.data);
+        xfree(out->data);
         memset(out, 0, sizeof *out);
         out->type = WIRE_TASK_INVALID;
         return -1;

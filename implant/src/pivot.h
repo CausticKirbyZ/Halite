@@ -19,8 +19,8 @@
  * thread does the blocking recv, and pivot_deliver (called from
  * handle_checkin_response) writes the reply with a bounded send timeout.
  * Queued frames survive until the check-in carrying them is ACKNOWLEDGED
- * (pivot_clear_relays, mirroring the pending-results queue); a frame whose
- * reply never arrives is reaped by pivot_sweep.
+ * (pivot_ack_relays, mirroring the pending-results queue's per-record
+ * cleanup); a frame whose reply never arrives is reaped by pivot_sweep.
  *
  * Thread safety: the slot table is guarded by a tiny spinlock (the same
  * Interlocked* pattern as keylog.c - no api-table entry, PIC-safe). Only
@@ -34,6 +34,9 @@
 
 #define PIVOT_MAX_SLOTS 4          /* concurrent relayed child connections */
 #define PIVOT_DEFAULT_BIND "127.0.0.1" /* bind when the task omits one */
+/* Per-task TK_FLAGS bits shared with the server’s pivot encoder. */
+#define PIVOT_ALLOW_ALL 0x01u
+#define PIVOT_SMB       0x02u
 
 /* One queued child frame, as handed to the check-in builder. The pointers
  * are pivot-owned and stable until the next beacon-thread pivot call. */
@@ -50,6 +53,12 @@ typedef struct {
  * required ws2_32 slot is missing, or socket/bind/listen failed). */
 int pivot_start(uint32_t port, const char *bind);
 
+/* Starts (or replaces) a local SMB named-pipe listener. Bare names and
+ * \\.\pipe\name are accepted; a remote UNC path is reduced to its pipe
+ * component because the parent always creates the pipe locally. The same
+ * path/ACL is a no-op; a different listener replaces the old one. */
+int pivot_start_smb(const char *pipe, int allow_all);
+
 /* Stops the listener and closes every relay slot. Returns 0, or -1 when
  * no listener is running. */
 int pivot_stop(void);
@@ -62,14 +71,23 @@ int pivot_active(uint32_t *port_out);
 
 /* Copies references to every QUEUED child frame into *out (up to
  * PIVOT_MAX_SLOTS entries) and returns the count. build_checkin_body wraps
- * each into a CI_RELAY record. */
+ * each into a CI_RELAY record - but only those that fit the exchange's
+ * remaining budget (a relay that does not fit stays queued and rides the
+ * next check-in). */
 size_t pivot_relay_refs(pivot_relay_ref *out);
 
-/* Drops every queued frame buffer once the check-in that carried them was
- * acknowledged (mirrors clear_pending on the results queue). The slots and
+/* Total relay bytes one check-in may carry on an unlimited transport
+ * (the server's 16 MiB raw-TCP body cap bounds the parent's whole frame;
+ * see relay_put in main.c). Budgeted transports use the request budget
+ * instead. */
+#define PIVOT_RELAY_TOTAL_MAX (12u * 1024u * 1024u)
+
+/* Drops the queued frame buffers of exactly the relays the acknowledged
+ * check-in CARRIED (*rel_ids lists their relay ids; mirrors
+ * clear_pending's per-record cleanup on the results queue). The slots and
  * their sockets stay until pivot_deliver writes the reply or pivot_sweep
- * reaps the orphan. */
-void pivot_clear_relays(void);
+ * reaps the orphan. Relays that did not fit keep their frames. */
+void pivot_ack_relays(const uint64_t *rel_ids, size_t n);
 
 /* Delivers one child's COMPLETE response frame (the REL_FRAME payload of
  * an RS_RELAY record) to the slot waiting on *rel_id*: writes it to the

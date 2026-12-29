@@ -114,6 +114,29 @@ describe "payload hosting" do
     response.headers["Content-Type"].should eq "application/octet-stream"
     response.headers["Content-Disposition"].should eq %{attachment; filename="spec-hosted.exe"}
 
+    # loader_id renders a loader template around a bin payload's blob —
+    # the same helper the download API uses (docs/protocol.md "Loaders").
+    blob = "MZ-spec-hosted-blob"
+    bin_payload = Halite.store.create_payload("bin", "x64", "127.0.0.1", 8888, 60, 10, "spec-hosted.bin")
+    Halite.store.update_payload(bin_payload.id, "ready", blob.size.to_i64, "")
+    Dir.mkdir_p(Halite::Builder.payload_dir(bin_payload.id))
+    File.write(Halite::Builder.payload_file(bin_payload.id, "bin"), blob)
+    loader = Halite.store.create_loader("spec-hosted-loader", "ps1", "B64={{ payload.base64 }}\n")
+    response = HTTP::Client.get(hosting_url.call("/drop", "token=spec-drop-token&payload_id=#{bin_payload.id}&loader_id=#{loader.id}"))
+    response.status_code.should eq 200
+    response.body.should eq "B64=#{Base64.strict_encode(blob.to_slice)}\r\n"
+    response.headers["Content-Disposition"].should contain "spec-hosted.ps1"
+
+    # loader_id gates: unknown loader 404, malformed id 400, non-bin 400.
+    HTTP::Client.get(hosting_url.call("/drop", "token=spec-drop-token&payload_id=#{bin_payload.id}&loader_id=999999"))
+      .status_code.should eq 404
+    HTTP::Client.get(hosting_url.call("/drop", "token=spec-drop-token&payload_id=#{bin_payload.id}&loader_id=abc"))
+      .status_code.should eq 400
+    HTTP::Client.get(hosting_url.call("/drop", "token=spec-drop-token&payload_id=#{payload.id}&loader_id=#{loader.id}"))
+      .status_code.should eq 400
+    Halite.store.delete_loader(loader.id)
+    Halite.store.delete_payload(bin_payload.id)
+
     # Path gate: anything off the configured path is a plain 404 (the old
     # default path no longer matches).
     HTTP::Client.get(hosting_url.call("/payloads", "payload_id=#{payload.id}&token=spec-drop-token"))

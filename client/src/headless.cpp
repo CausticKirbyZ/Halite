@@ -45,6 +45,12 @@
 //   HALITE_EVENTLOG_SHOT=<pre>    Event log tab (with HALITE_DEMO).
 //   HALITE_GRAPH=<png>            Graph tab selection sync (with
 //                                 HALITE_DEMO; empty data without it).
+//   HALITE_DOCS_SHOT=<png>        Docs dialog (no server needed): drives
+//                                 the Docs menu's real action, dumps the
+//                                 topic list, checks the markdown
+//                                 rendering (fence residue, command-
+//                                 reference table, heading accent) and
+//                                 screenshots the Pivot topic.
 //
 // Runs want QT_QPA_PLATFORM=offscreen on a headless box, e.g.:
 //   HALITE_SHOT=/tmp/shot.png QT_QPA_PLATFORM=offscreen \
@@ -52,6 +58,7 @@
 // With no HALITE_* variable set, the driver falls back to the
 // production login flow, so it is a drop-in for manual checks.
 
+#include "docsviewer.h"
 #include "filesbrowser.h"
 #include "graphview.h"
 #include "logindialog.h"
@@ -68,6 +75,8 @@
 #include <QComboBox>
 #include <QContextMenuEvent>
 #include <QDialog>
+#include <QDir>
+#include <QFile>
 #include <QHeaderView>
 #include <QIcon>
 #include <QImage>
@@ -76,6 +85,7 @@
 #include <QLineEdit>
 #include <QMenu>
 #include <QMenuBar>
+#include <QMessageBox>
 #include <QMouseEvent>
 #include <QPainter>
 #include <QPlainTextEdit>
@@ -92,6 +102,8 @@
 #include <QTabWidget>
 #include <QTableWidget>
 #include <QTableView>
+#include <QTextBrowser>
+#include <QTextDocument>
 #include <QTimer>
 #include <QToolButton>
 #include <QTreeView>
@@ -359,23 +371,94 @@ static void perAgentDumpShotsConsole(MainWindow &window, const char *phase,
     }
 }
 
+// Hook-level failure counter (audit §7.5): screenshot saves and other
+// hook failures used to be ignored, so an unwritable output path
+// produced no image with a successful-looking exit. main() turns this
+// into a non-zero exit status.
+static int g_hookFailures = 0;
+
+// Widget grab + checked save: reports (and counts) a failed write.
+static bool saveImageGrab(QWidget *widget, const QString &path)
+{
+    if (widget->grab().save(path)) {
+        return true;
+    }
+    fprintf(stderr, "headless: FAILED to save screenshot to %s\n",
+            path.toUtf8().constData());
+    ++g_hookFailures;
+    return false;
+}
+
 // Demo connection: HALITE_DEMO=host:port:token drives the same path the
 // login dialog takes — applyLogin stores the credentials, points the
 // status-bar connection label at "user - server:port" and connects
 // (REST + event hub). The hooks below use it instead of the old
 // fill-the-connection-bar path (that bar is gone: login knows the
 // server now).
+//
+// Parsing (audit §7.5): the OLD code split on EVERY colon and bailed
+// silently unless there were exactly three parts, so a token containing
+// a colon (or an IPv6 host) filled nothing and the run looked healthy.
+// Now: a bracketed IPv6 host is scanned for its closing bracket, the
+// port follows, and the TOKEN is everything after the second colon —
+// colons included. Malformed input is reported, not swallowed.
 static void demoConnect(MainWindow &window, const QString &demo)
 {
-    const QStringList parts = demo.split(QLatin1Char(':'));
-    if (parts.size() != 3) {
+    QString rest = demo.trimmed();
+    if (rest.isEmpty()) {
+        fprintf(stderr, "headless: HALITE_DEMO is empty\n");
+        ++g_hookFailures;
+        return;
+    }
+    QString host;
+    if (rest.startsWith(QLatin1Char('['))) {
+        const int close = rest.indexOf(QLatin1String("]:"));
+        if (close < 0) {
+            fprintf(stderr, "headless: HALITE_DEMO bracketed host is malformed: %s\n",
+                    rest.toUtf8().constData());
+            ++g_hookFailures;
+            return;
+        }
+        host = rest.mid(1, close - 1); // inside the brackets
+        rest = rest.mid(close + 2);    // after "]:"
+    } else {
+        const int colon = rest.indexOf(QLatin1Char(':'));
+        if (colon < 0) {
+            fprintf(stderr, "headless: HALITE_DEMO needs host:port:token, got: %s\n",
+                    rest.toUtf8().constData());
+            ++g_hookFailures;
+            return;
+        }
+        host = rest.left(colon);
+        rest = rest.mid(colon + 1);
+    }
+    const int portColon = rest.indexOf(QLatin1Char(':'));
+    if (portColon < 0) {
+        fprintf(stderr, "headless: HALITE_DEMO needs host:port:token, got: %s\n",
+                demo.toUtf8().constData());
+        ++g_hookFailures;
+        return;
+    }
+    bool ok = false;
+    const int port = rest.left(portColon).toInt(&ok);
+    if (!ok || port < 1 || port > 65535) {
+        fprintf(stderr, "headless: HALITE_DEMO port is invalid: %s\n",
+                rest.left(portColon).toUtf8().constData());
+        ++g_hookFailures;
+        return;
+    }
+    // Everything after the second colon is the token — colons included.
+    const QString token = rest.mid(portColon + 1);
+    if (token.isEmpty()) {
+        fprintf(stderr, "headless: HALITE_DEMO token is empty\n");
+        ++g_hookFailures;
         return;
     }
     QUrl url;
     url.setScheme(QStringLiteral("http"));
-    url.setHost(parts.at(0));
-    url.setPort(parts.at(1).toInt());
-    window.applyLogin(url, QStringLiteral("operator"), parts.at(2));
+    url.setHost(host);
+    url.setPort(port);
+    window.applyLogin(url, QStringLiteral("operator"), token);
 }
 
 // ---------------------------------------------------------------------------
@@ -388,7 +471,16 @@ static void demoConnect(MainWindow &window, const QString &demo)
 //     ./halite_client_headless
 // shows the dialog, fills it, clicks Login, screenshots the dialog
 // and dumps the outcome as text.
-static bool startLoginShotHook(QApplication &app, MainWindow &window)
+//
+// Lifecycle (audit §7.5): the OLD hook quit the app on a fixed 900 ms
+// deadline — before a slow server's asynchronous login could even
+// finish (a false negative), and unconditionally, so enabling it
+// alongside HALITE_PERAGENT/HALITE_SHOT/... killed those longer hooks
+// mid-run. Now the hook POLLS for the attempt to settle (accepted, an
+// inline error, or a bounded 10 s timeout) and only quits when it is
+// the ONLY hook armed (*quitWhenDone*).
+static bool startLoginShotHook(QApplication &app, MainWindow &window,
+                               bool quitWhenDone)
 {
     const QString loginShot = qEnvironmentVariable("HALITE_LOGIN_SHOT");
     if (loginShot.isEmpty()) {
@@ -405,24 +497,43 @@ static bool startLoginShotHook(QApplication &app, MainWindow &window)
                          window.applyLogin(url, user, key);
                      });
     login->show();
+    // Credentials: split on the FIRST colon only — a password may
+    // contain colons (the real dialog accepts any nonempty password;
+    // the old split-on-every-colon parser silently filled nothing for
+    // "user:p:a:ss", audit §7.5).
     const QString creds = qEnvironmentVariable("HALITE_DEMO_LOGIN");
-    const QStringList parts = creds.split(QLatin1Char(':'));
+    QString demoUser;
+    QString demoPass;
+    if (!creds.isEmpty()) {
+        const int colon = creds.indexOf(QLatin1Char(':'));
+        if (colon < 0) {
+            fprintf(stderr,
+                    "headless: HALITE_DEMO_LOGIN needs user:password, got: %s\n",
+                    creds.toUtf8().constData());
+            ++g_hookFailures;
+        } else {
+            demoUser = creds.left(colon);
+            demoPass = creds.mid(colon + 1);
+        }
+    }
     const QString demoUrl = qEnvironmentVariable("HALITE_DEMO_URL");
-    QTimer::singleShot(200, [login, parts, demoUrl] {
+    QTimer::singleShot(200, [login, demoUser, demoPass, demoUrl] {
         if (!demoUrl.isEmpty()) {
             if (auto *edit = login->findChild<QLineEdit *>(
                     QStringLiteral("loginUrlEdit"))) {
                 edit->setText(demoUrl);
             }
         }
-        if (parts.size() == 2) {
+        if (!demoUser.isEmpty()) {
             if (auto *edit = login->findChild<QLineEdit *>(
                     QStringLiteral("loginUserEdit"))) {
-                edit->setText(parts.at(0));
+                edit->setText(demoUser);
             }
+        }
+        if (!demoPass.isEmpty()) {
             if (auto *edit = login->findChild<QLineEdit *>(
                     QStringLiteral("loginPassEdit"))) {
-                edit->setText(parts.at(1));
+                edit->setText(demoPass);
             }
         }
         if (auto *button = login->findChild<QPushButton *>(
@@ -430,29 +541,53 @@ static bool startLoginShotHook(QApplication &app, MainWindow &window)
             button->click();
         }
     });
-    QTimer::singleShot(900, [login, &window, &app, loginShot] {
-        // The dialog may already be gone (a fast local login accepts
-        // it and hides it); grab whichever widget is on screen.
-        if (login->isVisible()) {
-            login->grab().save(loginShot);
-        } else {
-            window.grab().save(loginShot);
-        }
-        // fprintf, not qDebug: Release builds define QT_NO_DEBUG_OUTPUT.
-        fprintf(stderr, "login dialog result: %d (1 = accepted)\n",
-                static_cast<int>(login->result()));
-        fprintf(stderr, "login dialog visible: %d\n",
-                static_cast<int>(login->isVisible()));
-        if (auto *err = login->findChild<QLabel *>(
-                QStringLiteral("loginError"))) {
-            fprintf(stderr, "loginError visible: %d text: %s\n",
-                    static_cast<int>(err->isVisible()),
-                    err->text().toUtf8().constData());
-        } else {
-            fprintf(stderr, "loginError label not found\n");
-        }
-        app.quit();
-    });
+    // Poll for the attempt to settle instead of a fixed deadline: the
+    // login request is asynchronous, and a slow server used to produce
+    // a false negative at the old 900 ms mark. Bounded at 10 s.
+    auto *pollTimer = new QTimer(login);
+    pollTimer->setInterval(100);
+    auto elapsed = std::make_shared<int>(0);
+    QObject::connect(pollTimer, &QTimer::timeout, login,
+                     [login, window = &window, app = &app, loginShot,
+                      quitWhenDone, elapsed, pollTimer]() {
+                         *elapsed += 100;
+                         QLabel *errorLabel = login->findChild<QLabel *>(
+                             QStringLiteral("loginError"));
+                         const bool settled =
+                             !login->isVisible() || // accepted: hidden
+                             (errorLabel && errorLabel->isVisible());
+                         if (!settled && *elapsed < 10000) {
+                             return; // still waiting on the server
+                         }
+                         pollTimer->stop();
+                         // The dialog may already be gone (a fast local
+                         // login accepts it and hides it); grab whichever
+                         // widget is on screen.
+                         saveImageGrab(login->isVisible()
+                                           ? static_cast<QWidget *>(login)
+                                           : static_cast<QWidget *>(window),
+                                       loginShot);
+                         // fprintf, not qDebug: Release builds define
+                         // QT_NO_DEBUG_OUTPUT.
+                         fprintf(stderr, "login dialog result: %d (1 = accepted)\n",
+                                 static_cast<int>(login->result()));
+                         fprintf(stderr, "login dialog visible: %d\n",
+                                 static_cast<int>(login->isVisible()));
+                         if (errorLabel) {
+                             fprintf(stderr, "loginError visible: %d text: %s\n",
+                                     static_cast<int>(errorLabel->isVisible()),
+                                     errorLabel->text().toUtf8().constData());
+                             if (errorLabel->isVisible()) {
+                                 ++g_hookFailures; // the login itself failed
+                             }
+                         } else {
+                             fprintf(stderr, "loginError label not found\n");
+                         }
+                         if (quitWhenDone) {
+                             app->quit();
+                         }
+                     });
+    pollTimer->start();
     return true;
 }
 
@@ -466,13 +601,53 @@ static bool startLoginShotHook(QApplication &app, MainWindow &window)
 // flow instead.
 static bool startHooks(QApplication &app, MainWindow &window)
 {
+    // Whether any of the OTHER hooks is armed decides whether the login
+    // hook may quit the app when its attempt settles (audit §7.5: the
+    // old unconditional 900 ms quit killed the longer hooks — per-agent,
+    // screenshot, graph, ... — mid-run).
+    const bool otherHooksArmed =
+        !qEnvironmentVariable("HALITE_SHOT").isEmpty() ||
+        !qEnvironmentVariable("HALITE_PERAGENT").isEmpty() ||
+        !qEnvironmentVariable("HALITE_INJECT").isEmpty() ||
+        !qEnvironmentVariable("HALITE_FILESNAV").isEmpty() ||
+        qEnvironmentVariable("HALITE_SEENAGE") == QLatin1String("1") ||
+        !qEnvironmentVariable("HALITE_DETACH_SHOT").isEmpty() ||
+        !qEnvironmentVariable("HALITE_TABTEST").isEmpty() ||
+        !qEnvironmentVariable("HALITE_EVENTLOG_SHOT").isEmpty() ||
+        !qEnvironmentVariable("HALITE_GRAPH").isEmpty() ||
+        !qEnvironmentVariable("HALITE_DOCS_SHOT").isEmpty();
+
     // The login hook is independent of the chain below — the old
     // combined main() armed it alongside them, so both can run in one
     // invocation.
-    const bool loginHook = startLoginShotHook(app, window);
+    const bool loginHook = startLoginShotHook(app, window, !otherHooksArmed);
+
+    // Verification hooks trigger destructive actions (kill, remote
+    // delete); a headless run has no operator to answer
+    // confirmDestructive's question boxes (audit §6.1 added the
+    // confirmations after these hooks were written), so approve them
+    // automatically while a hook is armed.
+    auto *confirmer = new QTimer(&window);
+    confirmer->setInterval(100);
+    QObject::connect(confirmer, &QTimer::timeout, &window, []() {
+        const QList<QWidget *> tops = QApplication::topLevelWidgets();
+        for (QWidget *w : tops) {
+            auto *box = qobject_cast<QMessageBox *>(w);
+            if (!box || !box->isVisible()) {
+                continue;
+            }
+            if (auto *yes = qobject_cast<QPushButton *>(
+                    box->button(QMessageBox::Yes))) {
+                yes->click();
+            } else {
+                box->accept();
+            }
+        }
+    });
+    confirmer->start();
 
     // Optional headless screenshot, handy for theme checks:
-    //   HALITE_SHOT=/tmp/shot.png QT_QPA_PLATFORM=offscreen ./halite_client
+    //   HALITE_SHOT=/tmp/shot.png QT_QPA_PLATFORM=offscreen ./halite_client_headless
     //
     // HALITE_DEMO=host:port:token additionally drives the UI: fills the
     // connection bar, connects, selects the first agent (the command bar
@@ -506,7 +681,7 @@ static bool startHooks(QApplication &app, MainWindow &window)
                             QApplication::sendEvent(edit, &press);
                         }
                         QTimer::singleShot(400, [&window, &app, path, holdMs] {
-                            window.grab().save(path);
+                            saveImageGrab(&window, path);
                             // Text evidence for headless verification: the
                             // command bar appeared for the selected implant.
                             // fprintf, not qDebug: Release builds compile
@@ -645,7 +820,7 @@ static bool startHooks(QApplication &app, MainWindow &window)
                                             split->setSizes({320, 400});
                                             app.processEvents();
                                         }
-                                        window.grab().save(
+                                        saveImageGrab(&window, 
                                             path + ".shots.png");
                                         // Definitive paint check: render
                                         // the gallery viewport straight
@@ -664,9 +839,17 @@ static bool startHooks(QApplication &app, MainWindow &window)
                                             scroll->viewport()->render(
                                                 &painter);
                                             painter.end();
-                                            img.save(path +
-                                                     QLatin1String(
-                                                         ".shotsvp.png"));
+                                            const QString shotsVpPath =
+                                                path + QLatin1String(".shotsvp.png");
+                                            if (!img.save(shotsVpPath)) {
+                                                // Unwritable output used to
+                                                // look successful (audit §7.5).
+                                                fprintf(stderr,
+                                                        "headless: FAILED to save "
+                                                        "gallery viewport to %s\n",
+                                                        shotsVpPath.toUtf8().constData());
+                                                ++g_hookFailures;
+                                            }
                                             fprintf(stderr,
                                                     "gallery viewport saved "
                                                     "%dx%d\n",
@@ -766,7 +949,7 @@ static bool startHooks(QApplication &app, MainWindow &window)
                                                                    Qt::FindChildrenRecursively);
                                                     for (auto *d : dialogs) {
                                                         if (d->isVisible()) {
-                                                            d->grab().save(
+                                                            saveImageGrab(d, 
                                                                 path +
                                                                 QLatin1String(
                                                                     ".dialog.png"));
@@ -843,7 +1026,7 @@ static bool startHooks(QApplication &app, MainWindow &window)
                                 auto dumpActionState = [&window, &app, path,
                                                         dumpConsole] {
                                     app.processEvents();
-                                    window.grab().save(path + ".action.png");
+                                    saveImageGrab(&window, path + ".action.png");
                                     // Definitive paint check: render each
                                     // tree's viewport straight into a fresh
                                     // image, bypassing the window
@@ -865,9 +1048,20 @@ static bool startHooks(QApplication &app, MainWindow &window)
                                             QPainter painter(&img);
                                             t->viewport()->render(&painter);
                                             painter.end();
-                                            img.save(path + QLatin1Char('.') +
-                                                     QLatin1String(tag) +
-                                                     QLatin1String(".png"));
+                                            const QString viewportPath =
+                                                path + QLatin1Char('.') +
+                                                QLatin1String(tag) +
+                                                QLatin1String(".png");
+                                            if (!img.save(viewportPath)) {
+                                                // Unwritable output used to
+                                                // look successful (audit §7.5).
+                                                fprintf(stderr,
+                                                        "headless: FAILED to save "
+                                                        "viewport %s to %s\n",
+                                                        tag,
+                                                        viewportPath.toUtf8().constData());
+                                                ++g_hookFailures;
+                                            }
                                             fprintf(stderr,
                                                     "viewport %s saved %dx%d\n",
                                                     tag,
@@ -1285,7 +1479,7 @@ static bool startHooks(QApplication &app, MainWindow &window)
                                     // deleted file's row must be gone from
                                     // the list (and the tree untouched).
                                     QTimer::singleShot(
-                                        waitMs, [&window, dumpActionState] {
+                                        waitMs, [&window, &app, dumpActionState] {
                                             // Before-evidence: the full
                                             // 3-file listing.
                                             dumpActionState();
@@ -1306,6 +1500,15 @@ static bool startHooks(QApplication &app, MainWindow &window)
                                                              browser)
                                                        : nullptr;
                                         if (!tree || !fb || !model) {
+                                            // Early return without a quit
+                                            // used to hang the run instead
+                                            // of reporting failure (audit
+                                            // §7.5).
+                                            fprintf(stderr,
+                                                    "filesops hook: filesTree/"
+                                                    "filesBrowser/DirModel not found\n");
+                                            ++g_hookFailures;
+                                            app.quit();
                                             return;
                                         }
                                         const QString victim = QStringLiteral(
@@ -1366,6 +1569,32 @@ static bool startHooks(QApplication &app, MainWindow &window)
                                             fb->downloadFile(
                                                 agent, QStringLiteral(
                                                        "C:\\Users\\op\\backup.zip"));
+                                            // The upload fixture (audit
+                                            // §7.5): nothing in the repo
+                                            // created or documented
+                                            // /tmp/opencode/e2e/upload_test.txt,
+                                            // so a clean machine rejected
+                                            // the hook's upload as "not a
+                                            // file". Create it here —
+                                            // idempotent.
+                                            {
+                                                QDir().mkpath(QStringLiteral(
+                                                    "/tmp/opencode/e2e"));
+                                                QFile fixture(QStringLiteral(
+                                                    "/tmp/opencode/e2e/upload_test.txt"));
+                                                if (fixture.open(QIODevice::WriteOnly)) {
+                                                    fixture.write(
+                                                        "halite filesops hook fixture\n");
+                                                    fixture.close();
+                                                } else {
+                                                    fprintf(stderr,
+                                                            "filesops hook: could not "
+                                                            "create upload fixture: %s\n",
+                                                            fixture.errorString()
+                                                                .toUtf8().constData());
+                                                    ++g_hookFailures;
+                                                }
+                                            }
                                             // Schedule the dialog fill
                                             // BEFORE the modal opens:
                                             // exec() pumps the event loop,
@@ -1451,7 +1680,7 @@ static bool startHooks(QApplication &app, MainWindow &window)
                                 QTimer::singleShot(
                                     debugWait,
                                     [&window, &app, path, dumpConsole] {
-                                        window.grab().save(path + ".debug.png");
+                                        saveImageGrab(&window, path + ".debug.png");
                                         dumpConsole("Debug");
                                         // Scroll behaviour: an append must
                                         // not yank the view back to the top.
@@ -1528,7 +1757,7 @@ static bool startHooks(QApplication &app, MainWindow &window)
                         });
                     });
                 } else {
-                    window.grab().save(path);
+                    saveImageGrab(&window, path);
                     app.quit();
                 }
             });
@@ -1541,7 +1770,7 @@ static bool startHooks(QApplication &app, MainWindow &window)
         // cache for it instead of being lost.
         //   HALITE_PERAGENT=/tmp/out.png HALITE_DEMO=host:port:token \
         //     HALITE_PERAGENT_A=<agent id> HALITE_PERAGENT_B=<agent id> \
-        //     QT_QPA_PLATFORM=offscreen ./halite_client
+        //     QT_QPA_PLATFORM=offscreen ./halite_client_headless
         // Driven against a live server with two simulated implants:
         //   0.3s connect; 1.2s select A; 1.5s A runs ps + Browse files;
         //   2.3s switch to B (A's results are still in flight — they
@@ -1630,7 +1859,7 @@ static bool startHooks(QApplication &app, MainWindow &window)
                            [&window, perAgentShot, markerA, markerB] {
                                // t=8.6s: A's state — everything above
                                // must be intact.
-                               window.grab().save(perAgentShot);
+                               saveImageGrab(&window, perAgentShot);
                                perAgentDumpProcesses(window, "A(on-screen)",
                                                      markerA, markerB);
                                perAgentDumpFiles(window, "A(on-screen)");
@@ -1663,7 +1892,7 @@ static bool startHooks(QApplication &app, MainWindow &window)
         // Kill dispatch):
         //   HALITE_INJECT=/tmp/out.png HALITE_DEMO=host:port:token \
         //     HALITE_INJECT_AGENT=<agent id> QT_QPA_PLATFORM=offscreen \
-        //     ./halite_client
+        //     ./halite_client_headless
         // Ingests a fake ps snapshot (with a known process: PID 4321,
         // "winword.exe") into the selected implant's process tree, then
         // drives the tree's REAL right-click menu: a synthetic
@@ -1877,7 +2106,7 @@ static bool startHooks(QApplication &app, MainWindow &window)
             });
             QTimer::singleShot(1300, [&window, &app, injectShot] {
                 // t=3.1s: post-dispatch evidence.
-                window.grab().save(injectShot);
+                saveImageGrab(&window, injectShot);
                 if (auto *console = window.findChild<QPlainTextEdit *>(
                         QStringLiteral("console"))) {
                     const QString text = console->toPlainText();
@@ -1925,7 +2154,7 @@ static bool startHooks(QApplication &app, MainWindow &window)
         // dropdown expansions never queue one):
         //   HALITE_FILESNAV=1 HALITE_DEMO=host:port:token \
         //     HALITE_FILESNAV_AGENT=<agent id> QT_QPA_PLATFORM=offscreen \
-        //     ./halite_client
+        //     ./halite_client_headless
         // Drives the Files tab against a simulated implant (the same
         // canned C:\Users\simuser\Desktop tree as /tmp's sim.py). Every
         // dump prints the fetchRequested counter (each emission = one
@@ -2049,11 +2278,13 @@ static bool startHooks(QApplication &app, MainWindow &window)
     } else if (!qEnvironmentVariableIsEmpty("HALITE_SEENAGE")) {
         // "Last seen" seconds-counter + "Last seen date" verification:
         //   HALITE_SEENAGE=1 HALITE_DEMO=host:port:token \
-        //     QT_QPA_PLATFORM=offscreen ./halite_client
-        // Dumps the agents table's Last seen counter (column 7) and Last
-        // seen date (column 8) twice, ~2.3s apart: the counter must tick
-        // up between the dumps, the date must stay put, and a never-checked-
-        // in agent must read "(pending)" / "-".
+        //     QT_QPA_PLATFORM=offscreen ./halite_client_headless
+        // Dumps the agents table's Listener (column 7), Last seen counter
+        // (column 10) and Last seen date (column 11) twice, ~2.3s apart:
+        // the counter must tick up between the dumps, the date must stay
+        // put, and a never-checked-in agent must read "(pending)" / "-".
+        // (The columns shifted when PID/Via landed — the old dump read
+        // 6/8/9 and labeled them listener/lastseen/date.)
         const QString demo = qEnvironmentVariable("HALITE_DEMO");
 
         auto dumpSeen = [&window](const char *phase) {
@@ -2063,22 +2294,22 @@ static bool startHooks(QApplication &app, MainWindow &window)
                 fprintf(stderr, "%s: agentsTable not found\n", phase);
                 return;
             }
-            fprintf(stderr, "%s headers: col6='%s' col8='%s' col9='%s'\n",
+            fprintf(stderr, "%s headers: col7='%s' col10='%s' col11='%s'\n",
                     phase,
-                    table->horizontalHeaderItem(6)
-                        ? table->horizontalHeaderItem(6)->text().toUtf8().constData()
+                    table->horizontalHeaderItem(7)
+                        ? table->horizontalHeaderItem(7)->text().toUtf8().constData()
                         : "?",
-                    table->horizontalHeaderItem(8)
-                        ? table->horizontalHeaderItem(8)->text().toUtf8().constData()
+                    table->horizontalHeaderItem(10)
+                        ? table->horizontalHeaderItem(10)->text().toUtf8().constData()
                         : "?",
-                    table->horizontalHeaderItem(9)
-                        ? table->horizontalHeaderItem(9)->text().toUtf8().constData()
+                    table->horizontalHeaderItem(11)
+                        ? table->horizontalHeaderItem(11)->text().toUtf8().constData()
                         : "?");
             for (int r = 0; r < table->rowCount(); ++r) {
                 auto *idItem = table->item(r, 0);
-                auto *listenerItem = table->item(r, 6);
-                auto *ageItem = table->item(r, 8);
-                auto *dateItem = table->item(r, 9);
+                auto *listenerItem = table->item(r, 7);
+                auto *ageItem = table->item(r, 10);
+                auto *dateItem = table->item(r, 11);
                 fprintf(stderr,
                         "%s row %d: id='%s' listener='%s' lastseen='%s' "
                         "date='%s'\n",
@@ -2106,7 +2337,7 @@ static bool startHooks(QApplication &app, MainWindow &window)
                !detachShot.isEmpty()) {
         // Detach/re-dock verification for the detachable tabs:
         //   HALITE_DETACH_SHOT=/tmp/detach QT_QPA_PLATFORM=offscreen \
-        //     ./halite_client
+        //     ./halite_client_headless
         // Detaches the Jobs tab and the Agents tab (index 0 since the
         // agents list moved into the tab bar), screenshots the main
         // window and every floating pane window, then closes the floating
@@ -2128,10 +2359,10 @@ static bool startHooks(QApplication &app, MainWindow &window)
                     listTabs().join(", ").toUtf8().constData());
         });
         QTimer::singleShot(800, [&window, &app, path = detachShot] {
-            window.grab().save(path + ".main-detached.png");
+            saveImageGrab(&window, path + ".main-detached.png");
             for (QWidget *w : QApplication::topLevelWidgets()) {
                 if (w != &window && w->isVisible()) {
-                    w->grab().save(
+                    saveImageGrab(w, 
                         path + "." + w->windowTitle() + "-detached.png");
                     // Widget-tree probe: a re-parented tab page can stay
                     // explicitly hidden (the tab stack hid it), which makes
@@ -2170,7 +2401,7 @@ static bool startHooks(QApplication &app, MainWindow &window)
                 }
             }
             QTimer::singleShot(300, [&window, &app, path, listTabs] {
-                window.grab().save(path + ".main-redocked.png");
+                saveImageGrab(&window, path + ".main-redocked.png");
                 fprintf(stderr, "tabs after re-dock: %s\n",
                         listTabs().join(", ").toUtf8().constData());
                 if (auto *table = window.findChild<QTableWidget *>(
@@ -2204,7 +2435,7 @@ static bool startHooks(QApplication &app, MainWindow &window)
                !tabTest.isEmpty()) {
         // Closeable-tabs + View-menu verification:
         //   HALITE_TABTEST=/tmp/tabtest QT_QPA_PLATFORM=offscreen \
-        //     ./halite_client
+        //     ./halite_client_headless
         // Clicks the × on the Jobs (main strip) and Screenshots (bottom
         // strip) tabs through the tab bars' close buttons, checks both
         // left the strip and their View toggles unchecked, re-opens each
@@ -2348,12 +2579,12 @@ static bool startHooks(QApplication &app, MainWindow &window)
             checkCloseButtons("bottomTabs");
 
             // Visual evidence: the window, then the open View menu.
-            window.grab().save(path + ".main.png");
+            saveImageGrab(&window, path + ".main.png");
             if (auto *viewAction = findAction(QStringLiteral("&View"))) {
                 if (auto *menu = viewAction->menu()) {
                     menu->popup(window.mapToGlobal(QPoint(10, 10)));
                     QApplication::processEvents();
-                    menu->grab().save(path + ".viewmenu.png");
+                    saveImageGrab(menu, path + ".viewmenu.png");
                     menu->close();
                 }
             }
@@ -2364,7 +2595,7 @@ static bool startHooks(QApplication &app, MainWindow &window)
                !eventLogShot.isEmpty()) {
         // Event log tab verification against a live server:
         //   HALITE_EVENTLOG_SHOT=/tmp/eventlog HALITE_DEMO=127.0.0.1:3000:<token> \
-        //     QT_QPA_PLATFORM=offscreen ./halite_client
+        //     QT_QPA_PLATFORM=offscreen ./halite_client_headless
         // Connects (which seeds the tab from the server's persisted audit
         // history and attaches the event hub), switches the main strip to
         // the Event log tab, dumps the buffered rows and saves a shot.
@@ -2398,7 +2629,7 @@ static bool startHooks(QApplication &app, MainWindow &window)
                                     .toUtf8().constData());
                     }
                 }
-                window.grab().save(path + ".png");
+                saveImageGrab(&window, path + ".png");
                 app.quit();
             });
         });
@@ -2406,7 +2637,7 @@ static bool startHooks(QApplication &app, MainWindow &window)
                !graphShot.isEmpty()) {
         // Session graph verification — empty state or against a live server:
         //   HALITE_GRAPH=/tmp/graph HALITE_DEMO=127.0.0.1:3000:<token> \
-        //     QT_QPA_PLATFORM=offscreen ./halite_client
+        //     QT_QPA_PLATFORM=offscreen ./halite_client_headless
         // Without HALITE_DEMO it runs against EMPTY data (no agents or
         // listeners): the graph must render its hint and not crash. With it,
         // connects, switches the main strip to the Graph tab, dumps the
@@ -2494,9 +2725,103 @@ static bool startHooks(QApplication &app, MainWindow &window)
                                 static_cast<int>(currentId == otherId));
                     }
                 }
-                window.grab().save(path + ".png");
+                saveImageGrab(&window, path + ".png");
                 app.quit();
             });
+        });
+    } else if (const QString docsShot = qEnvironmentVariable("HALITE_DOCS_SHOT");
+               !docsShot.isEmpty()) {
+        // Docs dialog verification (no server needed):
+        //   HALITE_DOCS_SHOT=/tmp/docs QT_QPA_PLATFORM=offscreen \
+        //     ./halite_client_headless
+        // Drives the Docs menu's REAL "How Halite works..." action:
+        // dumps the topic list, switches to the Pivot beacons topic
+        // (proving the content pane follows the selection) and grabs
+        // the dialog. The dialog is modal, so the inspect+grab+close
+        // timer is armed BEFORE the action's exec() runs — it fires
+        // inside the dialog's own event loop (the same shape as the
+        // sleep quick-action hook).
+        QTimer::singleShot(300, [&window, &app, path = docsShot] {
+            QAction *howAction = nullptr;
+            const auto actions = window.findChildren<QAction *>();
+            for (QAction *action : actions) {
+                if (action->text() ==
+                    QLatin1String("How Halite works...")) {
+                    howAction = action;
+                    break;
+                }
+            }
+            if (!howAction) {
+                fprintf(stderr, "docs hook: menu action not found\n");
+                app.quit();
+                return;
+            }
+            QTimer::singleShot(400, [&app, path] {
+                auto *dialog = qobject_cast<DocsDialog *>(
+                    QApplication::activeModalWidget());
+                if (!dialog) {
+                    fprintf(stderr, "docs hook: no modal dialog up\n");
+                    app.quit();
+                    return;
+                }
+                const QStringList titles = dialog->topicTitles();
+                fprintf(stderr, "docs hook: %d topics\n", titles.size());
+                for (const QString &title : titles) {
+                    fprintf(stderr, "  topic: %s\n",
+                            title.toUtf8().constData());
+                }
+                // The pivot how-to is the headline topic: switching to
+                // it must swap the pane's content.
+                dialog->showTopic(DocsDialog::kPivot);
+                QApplication::processEvents();
+                const QString pivotText = dialog->currentText();
+                fprintf(stderr,
+                        "docs hook: pivot topic (%d chars) starts: %s\n",
+                        pivotText.size(),
+                        pivotText.section(QLatin1Char('\n'), 0, 0)
+                            .toUtf8().constData());
+                // Fenced code blocks must PARSE, not leak: no
+                // triple-backtick residue in the rendered plain text
+                // (the pivot topic's step 1 carries a fenced command).
+                fprintf(stderr, "docs hook: pivot fence residue: %d\n",
+                        pivotText.count(QLatin1String("```")));
+                saveImageGrab(dialog, path + ".png");
+                // The command reference topic wraps the shared help
+                // table in a fenced block: it must render (the table's
+                // pivot row present, no fence residue).
+                dialog->showTopic(DocsDialog::kCommandReference);
+                QApplication::processEvents();
+                const QString commandsText = dialog->currentText();
+                fprintf(stderr,
+                        "docs hook: command reference (%d chars, "
+                        "pivot row: %d, fence residue: %d)\n",
+                        commandsText.size(),
+                        static_cast<int>(commandsText.contains(
+                            QLatin1String("pivot <port>"))),
+                        commandsText.count(QLatin1String("```")));
+                // The heading theme pass: the overview's H1 must carry
+                // the palette's heading accent (kLightCyan #7df9ff).
+                dialog->showTopic(DocsDialog::kOverview);
+                QApplication::processEvents();
+                // The heading theme pass merges the accent onto the
+                // heading text's char format; the document's HTML
+                // serialization is the readable proof (the layout's
+                // override ranges do not expose it).
+                if (auto *browser = dialog->findChild<QTextBrowser *>(
+                        QStringLiteral("docsContent"))) {
+                    const QString html = browser->document()->toHtml();
+                    fprintf(stderr,
+                            "docs hook: h1 accent (#7df9ff) in html: %d "
+                            "(want 1)\n",
+                            int(html.contains(QLatin1String("#7df9ff"))));
+                }
+                dialog->close();
+            });
+            howAction->trigger(); // blocks in exec() until the timer closes it
+            // The dialog's exec() is a NESTED loop — close() only ends
+            // that one. The hook is done: leave the main loop too (the
+            // other hooks quit the same way from their timers).
+            app.quit();
         });
     } else {
         return loginHook;
@@ -2535,5 +2860,13 @@ int main(int argc, char *argv[])
         window.applyLogin(login.url(), login.username(), login.apiKey());
     }
 
-    return app.exec();
+    const int rc = app.exec();
+    // Hook failures (failed screenshot saves, malformed HALITE_* input,
+    // a failed login attempt) make the run's exit status non-zero
+    // (audit §7.5: an empty or failed run used to look successful).
+    if (g_hookFailures != 0) {
+        fprintf(stderr, "headless: %d hook failure(s)\n", g_hookFailures);
+        return rc != 0 ? rc : 1;
+    }
+    return rc;
 }

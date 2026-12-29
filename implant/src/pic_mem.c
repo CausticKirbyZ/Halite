@@ -58,6 +58,18 @@ int pic_memcmp(const void *a, const void *b, size_t n)
     return 0;
 }
 
+void *pic_memchr(const void *s, int c, size_t n)
+{
+    const unsigned char *p = (const unsigned char *)s;
+    unsigned char cc = (unsigned char)c;
+    for (size_t i = 0; i < n; i++) {
+        if (p[i] == cc) {
+            return (void *)(p + i);
+        }
+    }
+    return NULL;
+}
+
 size_t pic_strlen(const char *s)
 {
     size_t n = 0;
@@ -220,6 +232,7 @@ void *memcpy(void *d, const void *s, size_t n) { return pic_memcpy(d, s, n); }
 void *memmove(void *d, const void *s, size_t n) { return pic_memmove(d, s, n); }
 void *memset(void *d, int c, size_t n) { return pic_memset(d, c, n); }
 int memcmp(const void *a, const void *b, size_t n) { return pic_memcmp(a, b, n); }
+void *memchr(const void *s, int c, size_t n) { return pic_memchr(s, c, n); }
 size_t strlen(const char *s) { return pic_strlen(s); }
 int strcmp(const char *a, const char *b) { return pic_strcmp(a, b); }
 int strncmp(const char *a, const char *b, size_t n) { return pic_strncmp(a, b, n); }

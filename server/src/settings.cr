@@ -35,9 +35,31 @@ module Halite
           b.field "created_at", created_at
         end
       end
+
+      # The LISTING form: username + timestamp, NO API key. The create
+      # response is the only place a key is exposed (one-time-exposure
+      # contract); a listing carrying every persistent key multiplies the
+      # exposure through logs, browser history, screenshots and
+      # downstream clients.
+      def summary_json(b : JSON::Builder)
+        b.object do
+          b.field "username", username
+          b.field "created_at", created_at
+        end
+      end
     end
 
     getter db : DB::Database
+
+    # Serializes the users-section read-modify-write cycles: the section
+    # is ONE JSON document, so concurrent create/delete/update requests
+    # would otherwise lose updates (the later write erases the earlier
+    # successful change — and a create response could name an API key
+    # that was never persisted). Single-process server: a mutex is
+    # sufficient. The private *_locked methods carry the bodies; the
+    # public methods only take the lock (upsert_user delegates to
+    # add_user, and Mutex is not reentrant).
+    @mutex = Mutex.new
 
     def initialize(@db)
     end
@@ -55,7 +77,9 @@ module Halite
           created_at: entry["created_at"]?.try(&.as_s) || "",
         )
       end
-    rescue JSON::ParseException
+    rescue JSON::ParseException | TypeCastError
+      # Corrupt row (bad JSON OR valid JSON of the wrong shape): degrade
+      # to an empty section rather than raising on every auth check.
       [] of User
     end
 
@@ -66,6 +90,10 @@ module Halite
     # Creates an account and rewrites the section. *api_key* is generated
     # when not given. Raises ArgumentError on a duplicate username.
     def add_user(username : String, password : String, api_key : String? = nil) : User
+      @mutex.synchronize { add_user_locked(username, password, api_key) }
+    end
+
+    private def add_user_locked(username : String, password : String, api_key : String?) : User
       raise ArgumentError.new("username must not be empty") if username.strip.empty?
       raise ArgumentError.new("password must not be empty") if password.empty?
       existing = users
@@ -87,11 +115,15 @@ module Halite
     # *api_key* is given — an existing user otherwise keeps its key, so
     # restarts don't invalidate logged-in clients.
     def upsert_user(username : String, password : String, api_key : String? = nil) : User
+      @mutex.synchronize { upsert_user_locked(username, password, api_key) }
+    end
+
+    private def upsert_user_locked(username : String, password : String, api_key : String?) : User
       raise ArgumentError.new("username must not be empty") if username.strip.empty?
       raise ArgumentError.new("password must not be empty") if password.empty?
       existing = users
       unless existing.any? { |u| u.username == username }
-        return add_user(username, password, api_key)
+        return add_user_locked(username, password, api_key)
       end
       updated = existing.map do |u|
         next u unless u.username == username
@@ -107,6 +139,10 @@ module Halite
     end
 
     def remove_user(username : String) : Bool
+      @mutex.synchronize { remove_user_locked(username) }
+    end
+
+    private def remove_user_locked(username : String) : Bool
       remaining = users.reject { |u| u.username == username }
       return false if remaining.size == users.size
       put_section(remaining)
@@ -140,12 +176,14 @@ module Halite
     # surfaced at startup. Returns the user, whether it was created now,
     # and the password in use.
     def ensure_bootstrap(username : String, password : String, api_key : String) : {User, Bool, String}
-      existing = users
-      return {existing.first, false, password} unless existing.empty?
-      generated = password.empty?
-      password = Random::Secure.hex(12) if generated
-      user = add_user(username, password, api_key)
-      {user, true, password}
+      @mutex.synchronize do
+        existing = users
+        return {existing.first, false, password} unless existing.empty?
+        generated = password.empty?
+        password = Random::Secure.hex(12) if generated
+        user = add_user_locked(username, password, api_key)
+        {user, true, password}
+      end
     end
 
     # -------------------------------------------------------- hosting section
@@ -189,12 +227,14 @@ module Halite
     end
 
     # The stored hosting settings, or nil when the row was never seeded
-    # (or is corrupt — the caller falls back to the config defaults).
+    # (or is corrupt — the caller falls back to the config defaults). The
+    # rescue covers valid JSON of the wrong shape too (TypeCastError),
+    # which would otherwise raise on every hosting read.
     def hosting : Hosting?
       raw = get("hosting")
       return nil unless raw
       Hosting.from_json(raw)
-    rescue JSON::ParseException
+    rescue JSON::ParseException | TypeCastError
       nil
     end
 

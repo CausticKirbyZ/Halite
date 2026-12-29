@@ -50,11 +50,18 @@ def pe_machine(body : String) : UInt16
   le16.call(lfanew + 4)
 end
 
-# Pulls the base64-embedded implant binary back out of a ps1 dropper script.
-def dropper_payload(dropper : String) : String
-  lines = dropper.split("\r\n")
-  start = lines.index(&.ends_with?("@'")).not_nil!
-  stop = lines.index("'@)").not_nil!
+# Pulls the base64-embedded PIC blob back out of a loader artifact. The blob
+# rides in the literal here-string following FromBase64String: the first
+# here-string in a ps1 loader carries the C# reflective-engine source, and
+# the hta wrapper carries the whole (entity-escaped) ps1 script in a
+# textarea - the base64 lines themselves need no escaping.
+def loader_payload(script : String) : String
+  lines = script.split("\r\n")
+  start = lines.index(&.includes?("FromBase64String")).not_nil!
+  stop = start + 1
+  while !lines[stop].starts_with?("'@")
+    stop += 1
+  end
   Base64.decode_string(String.build { |io| lines[(start + 1)...stop].each { |line| io << line } })
 end
 
@@ -1500,6 +1507,20 @@ describe "Halite HTTP API" do
     # Clear the bind-conflicted row so it does not shadow the listing below.
     client.delete("/api/v1/listeners/#{conflict_id}", headers).status_code.should eq 200
 
+    # Creation honours the enabled kill switch: a disabled listener is
+    # created UNBOUND (row kept, no socket) until toggled on; a present
+    # non-boolean enabled is a 400 (the PATCH strictness).
+    response = client.post("/api/v1/listeners", headers,
+      %({"name":"spec-disabled","host":"127.0.0.1","port":#{port + 100},"enabled":false}))
+    response.status_code.should eq 201
+    disabled = JSON.parse(response.body)["listener"]
+    disabled["enabled"].as_bool.should be_false
+    disabled["listening"].as_bool.should be_false
+    response = client.post("/api/v1/listeners", headers,
+      %({"name":"spec-badflag","host":"127.0.0.1","port":#{port + 100},"enabled":"yes"}))
+    response.status_code.should eq 400
+    client.delete("/api/v1/listeners/#{disabled["id"].as_s}", headers).status_code.should eq 200
+
     # The enabled toggle is the only mutable field: disabling closes the
     # socket, enabling re-binds it.
     response = client.patch("/api/v1/listeners/#{listener_id}", headers, %({"enabled":false}))
@@ -1547,6 +1568,38 @@ describe "Halite HTTP API" do
     listed.all? { |l| l["listening"].as_bool? }
 
     # spec-main stays for the check-in specs; the next test cleans it up.
+  end
+
+  it "serves the bind-address list" do
+    client = api_client
+    headers = auth_headers
+
+    # Auth like every other /api/v1 route (AuthHandler).
+    response = HTTP::Client.get("#{base_url}/api/v1/bind-addresses")
+    response.status_code.should eq 401
+
+    response = client.get("/api/v1/bind-addresses", headers)
+    response.status_code.should eq 200
+    addresses = JSON.parse(response.body)["addresses"].as_a.map(&.as_s)
+    addresses.should_not be_empty
+    addresses.should eq addresses.uniq
+    addresses.all? { |address| !address.empty? }
+    # The stable wildcard/loopback candidates come first, in order.
+    addresses.first(4).should eq ["0.0.0.0", "127.0.0.1", "::", "::1"]
+
+    # Configured addresses join the list: a listener row's host the
+    # machine does not own must still appear (the local group is the
+    # machine's, the configured group is the server's). The row is
+    # throwaway — the suite shares one database, so clean it up.
+    response = client.post("/api/v1/listeners", headers,
+      %({"name":"spec-bindaddr","host":"192.0.2.77","port":39911}))
+    response.status_code.should eq 201
+    listener_id = JSON.parse(response.body)["listener"]["id"].as_s
+    response = client.get("/api/v1/bind-addresses", headers)
+    addresses = JSON.parse(response.body)["addresses"].as_a.map(&.as_s)
+    addresses.should contain("192.0.2.77")
+    addresses.should eq addresses.uniq
+    client.delete("/api/v1/listeners/#{listener_id}", headers).status_code.should eq 200
   end
 
   it "generates payloads from a listener" do
@@ -1926,48 +1979,138 @@ describe "Halite HTTP API" do
     client.delete("/api/v1/listeners/#{listener_id}", headers)
   end
 
-  it "embeds the implant in a ps1 dropper" do
+  it "manages editable loader templates" do
     client = api_client
     headers = auth_headers
 
+    # The ps1/hta bases are seeded into an empty loaders table; the list
+    # carries metadata only (the body rides the single-get response).
+    response = client.get("/api/v1/loaders", headers)
+    response.status_code.should eq 200
+    loaders = JSON.parse(response.body)["loaders"].as_a
+    names = loaders.map { |l| l["name"].as_s }
+    names.should contain "base-ps1"
+    names.should contain "base-hta"
+    loaders.each { |l| l.as_h.has_key?("body").should be_false }
+
+    # The variable sidebar's source: the variables a template can reference.
+    response = client.get("/api/v1/loaders/variables", headers)
+    response.status_code.should eq 200
+    variables = JSON.parse(response.body)["variables"].as_a.map { |v| v["name"].as_s }
+    variables.should contain "payload.base64"
+
+    # Create: the full template body rides the response.
+    response = client.post("/api/v1/loaders", headers,
+      %({"name":"spec-loader","kind":"ps1","body":"B64={{ payload.base64 }}"}))
+    response.status_code.should eq 201
+    loader = JSON.parse(response.body)["loader"]
+    loader_id = loader["id"].as_i64
+    loader["body"].as_s.should eq "B64={{ payload.base64 }}"
+    loader["size"].as_i.should eq loader["body"].as_s.bytesize
+
+    # Duplicate name is a 409; bad fields are 400s.
+    client.post("/api/v1/loaders", headers,
+      %({"name":"spec-loader","kind":"ps1","body":"x"})).status_code.should eq 409
+    client.post("/api/v1/loaders", headers,
+      %({"name":"spec-bad-kind","kind":"PS1","body":"x"})).status_code.should eq 400
+    client.post("/api/v1/loaders", headers,
+      %({"name":"spec-empty-body","kind":"ps1","body":""})).status_code.should eq 400
+    client.post("/api/v1/loaders", headers,
+      %({"kind":"ps1","body":"x"})).status_code.should eq 400
+
+    # Single get includes the body; update replaces it.
+    response = client.get("/api/v1/loaders/#{loader_id}", headers)
+    JSON.parse(response.body)["loader"]["body"].as_s.should eq "B64={{ payload.base64 }}"
+    response = client.put("/api/v1/loaders/#{loader_id}", headers,
+      %({"body":"ID={{ payload.id }}"}))
+    response.status_code.should eq 200
+    JSON.parse(response.body)["loader"]["body"].as_s.should eq "ID={{ payload.id }}"
+
+    client.delete("/api/v1/loaders/#{loader_id}", headers).status_code.should eq 200
+    client.get("/api/v1/loaders/#{loader_id}", headers).status_code.should eq 404
+  end
+
+  it "renders a loader template around a bin payload" do
+    client = api_client
+    headers = auth_headers
+
+    # Seed a ready bin payload + its blob directly — rendering only needs
+    # the row and the file, not a build.
+    blob = "MZ-spec-loader-blob"
+    payload = Halite.store.create_payload("bin", "x64", "127.0.0.1", 8888, 60, 10, "spec-render.bin")
+    Halite.store.update_payload(payload.id, "ready", blob.size.to_i64, "")
+    Dir.mkdir_p(Halite::Builder.payload_dir(payload.id))
+    File.write(Halite::Builder.payload_file(payload.id, "bin"), blob)
+    blob_b64 = Base64.strict_encode(blob.to_slice)
+
+    # A custom template renders with full Jinja variables; the output uses
+    # CRLF and keeps its trailing newline. (\n in the JSON body = a real
+    # newline in the stored template.)
+    response = client.post("/api/v1/loaders", headers,
+      %({"name":"spec-render-loader","kind":"ps1","body":"B64={{ payload.base64 }}\\nID={{ payload.id }}\\n"}))
+    response.status_code.should eq 201
+    loader_id = JSON.parse(response.body)["loader"]["id"].as_i64
+
+    response = client.get("/api/v1/payloads/#{payload.id}/download?loader_id=#{loader_id}", headers)
+    response.status_code.should eq 200
+    response.headers["Content-Disposition"].should contain "spec-render.ps1"
+    response.body.should eq "B64=#{blob_b64}\r\nID=#{payload.id}\r\n"
+
+    # The seeded base templates embed the same blob: ps1 in its here-string,
+    # hta around the whole ps1 script.
+    seeds = JSON.parse(client.get("/api/v1/loaders", headers).body)["loaders"].as_a
+    ps1_seed = seeds.find { |l| l["name"].as_s == "base-ps1" }.not_nil!
+    response = client.get("/api/v1/payloads/#{payload.id}/download?loader_id=#{ps1_seed["id"].as_i64}", headers)
+    response.status_code.should eq 200
+    script = response.body
+    script.should start_with "# geode implant loader"
+    script.should contain "Add-Type -TypeDefinition"
+    loader_payload(script).should eq blob
+    # The blob rides in the template exactly once: a second placeholder (say
+    # in a comment) would duplicate the whole base64 blob in the output.
+    script.split(blob_b64).size.should eq 2
+
+    hta_seed = seeds.find { |l| l["name"].as_s == "base-hta" }.not_nil!
+    response = client.get("/api/v1/payloads/#{payload.id}/download?loader_id=#{hta_seed["id"].as_i64}", headers)
+    response.status_code.should eq 200
+    page = response.body
+    page.should contain "<HTA:APPLICATION"
+    page.should contain blob_b64
+    page.split(blob_b64).size.should eq 2
+
+    # Error contract: unknown/malformed loader ids, non-bin payloads and
+    # templates that do not parse.
+    client.get("/api/v1/payloads/#{payload.id}/download?loader_id=999999", headers)
+      .status_code.should eq 404
+    client.get("/api/v1/payloads/#{payload.id}/download?loader_id=abc", headers)
+      .status_code.should eq 400
+
+    exe_payload = Halite.store.create_payload("exe", "x64", "127.0.0.1", 8888, 60, 10, "spec-render.exe")
+    response = client.get("/api/v1/payloads/#{exe_payload.id}/download?loader_id=#{loader_id}", headers)
+    response.status_code.should eq 400
+    JSON.parse(response.body)["error"].as_s.should contain "requires a 'bin' artifact"
+
+    response = client.post("/api/v1/loaders", headers,
+      %({"name":"spec-broken-loader","kind":"ps1","body":"{% if payload.id %}"}))
+    response.status_code.should eq 201
+    broken_id = JSON.parse(response.body)["loader"]["id"].as_i64
+    response = client.get("/api/v1/payloads/#{payload.id}/download?loader_id=#{broken_id}", headers)
+    response.status_code.should eq 400
+    JSON.parse(response.body)["error"].as_s.should contain "loader template error"
+
+    # ps1 is a loader template now, not a payload artifact kind.
     response = client.post("/api/v1/listeners", headers,
-      %({"name":"spec-ps1","host":"127.0.0.1","port":#{Halite::TEST_LISTENER_PORT2}}))
+      %({"name":"spec-no-ps1-artifact","host":"127.0.0.1","port":#{Halite::TEST_LISTENER_PORT2}}))
     response.status_code.should eq 201
     listener_id = JSON.parse(response.body)["listener"]["id"].as_s
+    response = client.post("/api/v1/listeners/#{listener_id}/payloads", headers, %({"artifact":"ps1"}))
+    response.status_code.should eq 400
+    JSON.parse(response.body)["error"].as_s.should eq "artifact must be exe or bin"
 
-    # ps1 payloads build the same binary, then wrap it: the artifact is a
-    # dropper script with the exe base64-embedded, not the raw binary.
-    response = client.post("/api/v1/listeners/#{listener_id}/payloads", headers,
-      %({"artifact":"ps1"}))
-    response.status_code.should eq 202
-    body = JSON.parse(response.body)
-    payload = body["payload"]
-    payload_id = payload["id"].as_i64
-    # Default names track the artifact type.
-    payload["name"].as_s.should eq "geode.ps1"
-
-    payload = wait_for_payload(client, headers, payload_id)
-    payload["status"].as_s.should eq "ready"
-    response = client.get("/api/v1/payloads/#{payload_id}/download", headers)
-    response.status_code.should eq 200
-    response.headers["Content-Disposition"].should contain ".ps1"
-    dropper = response.body
-    dropper.should start_with "# geode implant dropper"
-    dropper.should contain "@'" # literal here-string wrapping the base64
-    # Size reflects the wrapped script, not the bare binary.
-    payload["size"].as_i.should eq dropper.bytesize
-
-    # The embedded binary is the implant itself: a PE image for x64 when the
-    # specs compiled the real tree, the stub's compiler fingerprint else.
-    embedded = dropper_payload(dropper)
-    if Halite.stub_implant?
-      embedded.should eq "x86_64-w64-mingw32-gcc"
-    else
-      embedded[0, 2].should eq "MZ"
-      pe_machine(embedded).should eq 0x8664_u16
-    end
-
-    client.delete("/api/v1/payloads/#{payload_id}", headers)
+    client.delete("/api/v1/loaders/#{loader_id}", headers)
+    client.delete("/api/v1/loaders/#{broken_id}", headers)
+    client.delete("/api/v1/payloads/#{payload.id}", headers)
+    client.delete("/api/v1/payloads/#{exe_payload.id}", headers)
     client.delete("/api/v1/listeners/#{listener_id}", headers)
   end
 
@@ -2246,5 +2389,40 @@ describe "Halite HTTP API" do
     detail = JSON.parse(response.body)["agent"]
     detail["sleep"].as_i.should eq 90
     detail["jitter"].as_i.should eq 35
+  end
+end
+
+# The bind-address list's contract semantics (docs/protocol.md "Bind
+# addresses"), pinned independently of the machine the specs run on: the
+# group ordering, the deterministic local-group sort, the scope stripping
+# / canonicalization and the hostname pass-through.
+describe "Halite::BindAddresses" do
+  it "assembles the stable, local and configured groups in order, deduplicated" do
+    # The local group arrives in enumeration order (deliberately mixed);
+    # the served list must sort it (IPv4 ascending, then IPv6) and drop
+    # every value an earlier group already carries.
+    local = ["10.0.0.5", "fe80::1", "192.168.1.1", "127.0.0.1", "::1"]
+    configured = ["192.168.1.1", "callback.example", "10.0.0.5", "0.0.0.0", "fe80::1%eth0"]
+    Halite::BindAddresses.assemble(local, configured).should eq [
+      "0.0.0.0", "127.0.0.1", "::", "::1",
+      "10.0.0.5", "192.168.1.1", "fe80::1",
+      "callback.example",
+    ]
+  end
+
+  it "normalizes IP literals and preserves hostnames" do
+    # Scope suffixes are interface metadata: stripped, never served.
+    Halite::BindAddresses.normalize(" fe80::1%eth0 ").should eq "fe80::1"
+    Halite::BindAddresses.normalize("fe80::1%2").should eq "fe80::1"
+    # Plain literals canonicalize (lowercase hex, RFC 5952 compression).
+    Halite::BindAddresses.normalize("FE80::0:0:1").should eq "fe80::1"
+    Halite::BindAddresses.normalize("0:0:0:0:0:0:0:1").should eq "::1"
+    Halite::BindAddresses.normalize("2001:DB8::0001:1").should eq "2001:db8::1:1"
+    Halite::BindAddresses.normalize("127.0.0.1").should eq "127.0.0.1"
+    # Hostnames ride through exactly as configured.
+    Halite::BindAddresses.normalize("callback.example").should eq "callback.example"
+    Halite::BindAddresses.normalize("Callback-Host").should eq "Callback-Host"
+    # Empty carries nothing.
+    Halite::BindAddresses.normalize("   ").should be_nil
   end
 end

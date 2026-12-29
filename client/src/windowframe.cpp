@@ -66,8 +66,12 @@ private:
     static QToolButton *button(QHBoxLayout *row, const QString &symbol, const QString &name)
     {
         auto *control = new QToolButton;
-        // Window controls should never take initial focus from a form.
-        control->setFocusPolicy(Qt::NoFocus);
+        // Tab-reachable (audit §7.4): the old Qt::NoFocus kept keyboard
+        // users from tabbing to minimize/maximize/close on frameless
+        // windows. The buttons still do not steal INITIAL focus from a
+        // form (that is the focus chain's job, and these sit last in
+        // tab order only where the frame puts them).
+        control->setFocusPolicy(Qt::StrongFocus);
         control->setText(symbol);
         control->setAccessibleName(name);
         control->setToolTip(name);

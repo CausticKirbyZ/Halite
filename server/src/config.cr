@@ -299,9 +299,13 @@ module Halite
     end
 
     # Pulls the -c/--config value out of raw args the way OptionParser
-    # resolves it (-c VALUE, --config VALUE, --config=VALUE; the last
-    # occurrence wins), so the config file can be located before the parser
-    # runs. Returns nil when the flag is absent or value-less (the parser
+    # resolves it (-c VALUE, -cVALUE, --config VALUE, --config=VALUE; the
+    # last occurrence wins), so the config file can be located before the parser
+    # runs. The ATTACHED short form matters: OptionParser accepts
+    # "-chalite.yaml" as -c with the value glued to the flag, and a
+    # pre-scan that only knew the standalone forms would silently skip
+    # the file (defaults/environment instead of the seeded database).
+    # Returns nil when the flag is absent or value-less (the parser
     # itself then reports the missing value).
     private def self.extract_config_path(args : Array(String)) : String?
       found = nil.as(String?)
@@ -312,6 +316,11 @@ module Halite
         end
         if arg.starts_with?("--config=")
           found = arg["--config=".size..]
+        elsif arg.size > 2 && arg.starts_with?("-c") && !arg.starts_with?("--")
+          # Attached short value (-cPATH / -chalite.yaml): OptionParser
+          # strips the flag and hands the remainder over as the value,
+          # so mirror exactly that split here.
+          found = arg["-c".size..]
         end
       end
       found

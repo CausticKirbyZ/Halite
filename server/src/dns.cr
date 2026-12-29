@@ -57,6 +57,15 @@ module Halite
   # out regardless — the first-task-always rule — and rides the raised
   # DNS_MAX_RESPONSE cap above.
   DNS_TASK_BUDGET      = 1536_i64
+  # Hard per-task ceiling for DNS dispatch: the implant ABORTS an exchange
+  # whose response stream grows past DNS_MAX_RESPONSE (its mirror), so a
+  # task whose resolved size (args + the TK_DATA blob wire.cr resolves at
+  # dispatch) cannot fit one response can never complete over DNS — and
+  # dispatching it would burn the exchange plus the stale-requeue cycle
+  # forever. Such a task stays QUEUED instead (Store#dispatch_tasks skips
+  # it). The headroom covers the frame overhead (header, sleep/jitter,
+  # upload ack) around the first-task-always rule.
+  DNS_TASK_MAX         = DNS_MAX_RESPONSE - 4096_i64
   # Phases under this many packets are routine check-ins and stay quiet in
   # the progress stream; mirrored by implant/src/dns.c (DNS_PROGRESS_MIN).
   DNS_PROGRESS_MIN     = 3
@@ -82,7 +91,9 @@ module Halite
     # Next request-chunk index expected (lock-step: chunks arrive 0,1,2...).
     # A query repeating an index below this is a retransmission whose ACK
     # reply was lost — it must be answered, but NOT folded in again.
-    property expected : Int32
+    # Int64: the counter is checked against Int32::MAX at parse time, so
+    # the +1 below can never overflow (a wire seq of Int32::MAX would).
+    property expected : Int64
     getter created : Time
     # Implant this session's check-in belongs to, once known: the upload
     # announcement ("pu" query) carries it up front, the processed check-in
@@ -98,7 +109,7 @@ module Halite
       @chars = String.new
       @completed = false
       @chunks = [] of String
-      @expected = 0
+      @expected = 0_i64
       @created = Time.utc
       @agent_id = nil
       @upload_total = nil
@@ -136,9 +147,13 @@ module Halite
     end
   end
 
-  # {client ip, sid} -> session. Guarded by @@dns_mutex; pruned on every
-  # datagram (TTL + cap eviction).
-  @@dns_sessions = {} of {String, String} => DnsSession
+  # {client ip, source port, sid} -> session. Guarded by @@dns_mutex;
+  # pruned on every datagram (TTL + cap eviction). The source port joins
+  # the key so sid_chars:0 profiles (no sid label on the wire) do not
+  # collapse concurrent — or consecutive, the implant opens one UDP
+  # socket per exchange — exchanges from one client into a single
+  # session; the port is unknown (0) for callers that only have an ip.
+  @@dns_sessions = {} of {String, Int32, String} => DnsSession
   @@dns_mutex = Mutex.new
 
   # A parsed check-in query: the question-section tid, the exchange sid,
@@ -478,10 +493,12 @@ module Halite
   end
 
   # Public entry point (ListenerManager's UDP loop and the specs): handles
-  # one datagram from *remote* (client ip) that arrived on the DNS
-  # listener *listener_id*. Returns the reply datagram, or nil when the
-  # datagram is not a well-formed query for the listener's zone.
-  def self.handle_datagram(data : Bytes, remote : String, listener_id : String?) : Bytes?
+  # one datagram from *remote* (client ip, *remote_port* the source port
+  # when known) that arrived on the DNS listener *listener_id*. Returns
+  # the reply datagram, or nil when the datagram is not a well-formed
+  # query for the listener's zone.
+  def self.handle_datagram(data : Bytes, remote : String, listener_id : String?,
+                           remote_port : Int32? = nil) : Bytes?
     listener = listener_id ? store.listener(listener_id) : nil
     if listener_id
       # Deleted/disabled listeners must not keep serving their agents.
@@ -506,34 +523,51 @@ module Halite
     request_cap = shaping ? shaping.request_cap : DNS_REQUEST_CAP
     rtype = dns_response_rtype(query, shaping)
 
+    # Session key: (client ip, source port, sid) — the port keeps
+    # sid_chars:0 exchanges from one client from collapsing into one
+    # session (see the session-table comment).
+    key = {remote, remote_port || 0, query.sid}
+
+    # ---- phase 1: session state under the global mutex ----------------
+    # ONLY classification and session mutation happen under the lock; the
+    # heavy work (check-in processing, response encoding, hub fan-out)
+    # runs outside it, so a slow DB write or a slow operator socket
+    # cannot serialize every DNS listener's packets. The lock section
+    # records what to do in *reply_chunk* / *progress* / the pending
+    # end-marker fields below.
+    reply_chunk = String.new
+    progress = nil.as({String, String, Int64, Int64}?) # agent, direction, done, total
+    drop = false
+    pending_chars = nil.as(String?)
+    pending_session = nil.as(DnsSession?)
+
     @@dns_mutex.synchronize do
       prune_dns_sessions(Time.utc)
-      key = {remote, query.sid}
       session = @@dns_sessions[key]?
       session = @@dns_sessions[key] = DnsSession.new if session.nil?
 
       # ---- fetch phase: "f<k>" selects response chunk k ----
       if query.seq.starts_with?('f')
         k = query.seq[1..].to_i?
-        return nil unless k
-        chunk =
-          if session.completed && k >= 0 && k < session.chunks.size
-            # Serving a real chunk: stream the fetch progress (the server
-            # chunked the whole response, so the packet total is known —
-            # no implant involvement). Same ~20-checkpoint cadence as the
-            # implant's own console line.
-            if (agent = session.agent_id) &&
-               dns_progress_due(k.to_i64 + 1, session.chunks.size.to_i64)
-              broadcast_dns_progress(agent, "fetch", k.to_i64 + 1,
-                session.chunks.size.to_i64)
-            end
-            session.chunks[k]
-          else
-            ""
+        drop = k.nil?
+        if k && session.completed && k >= 0 && k < session.chunks.size
+          # Serving a real chunk: stream the fetch progress (the server
+          # chunked the whole response, so the packet total is known —
+          # no implant involvement). Same ~20-checkpoint cadence as the
+          # implant's own console line. The trailing EMPTY chunk (exact
+          # multiples of the chunk size only) is the fetch loop's end
+          # marker, not a data packet: it stays out of the denominator —
+          # matching the implant's own packet count — and fetching it
+          # emits no line (the last data chunk already hit 100%).
+          total = session.chunks.size.to_i64
+          total -= 1 if total > 0 && session.chunks.last.empty?
+          if k < total && (agent = session.agent_id) &&
+             dns_progress_due(k.to_i64 + 1, total)
+            progress = {agent, "fetch", k.to_i64 + 1, total}
           end
-        return build_dns_response(data, query.tid, chunk, rtype, label_max)
-      end
-
+          reply_chunk = session.chunks[k]
+        end
+        # else: not completed / out of range -> the empty ACK below.
       # ---- upload progress announcement: "pu<total>" ----
       # Sent by the implant before it starts uploading a multi-packet
       # request: the seq label carries the packet total, the data label the
@@ -541,89 +575,120 @@ module Halite
       # until the end marker). Progress then streams from the chunk queries
       # below; the announcement itself just answers the empty ACK. The id
       # rides plaintext (transport metadata, like HTTP's static params).
-      if query.seq.starts_with?("pu")
+      elsif query.seq.starts_with?("pu")
         if total = query.seq[2..]?.try &.to_i64?
           session.upload_total = total if total > 0_i64
           session.agent_id = query.data unless query.data.empty?
         end
-        return build_dns_response(data, query.tid, "", rtype, label_max)
-      end
-
-      return nil unless query.seq.matches?(/^\d+$/)
-      seq_num = query.seq.to_i
-
-      if session.completed
-        # Request-phase query on a finished session: a retried (lost
-        # reply) marker query. Answer empty; the implant self-heals by
-        # fetching chunk 0.
-        return build_dns_response(data, query.tid, "", rtype, label_max)
-      end
-
-      if seq_num < session.expected
-        # Retransmission of a chunk already folded in (its empty-ACK
-        # reply was lost): answer again WITHOUT re-appending, or the
-        # reassembled body would carry that chunk twice.
-        return build_dns_response(data, query.tid, "", rtype, label_max)
-      end
-
-      # ---- request phase ----
-      # Reassemble: append this chunk's chars, capped at the request
-      # stream limit so a rogue implant cannot grow a session unbounded.
-      room = request_cap - session.chars.size
-      session.chars += query.data[0, room] if room > 0
-      session.expected = seq_num + 1
-
-      # Fresh chunk folded in (retransmissions returned above): stream the
-      # upload progress when the implant announced a packet total up front.
-      # The end marker is the final packet, so this also emits the 100% line.
-      if (total = session.upload_total) && (agent = session.agent_id) &&
-         dns_progress_due(seq_num.to_i64 + 1, total)
-        broadcast_dns_progress(agent, "upload", seq_num.to_i64 + 1, total)
-      end
-
-      unless query.data.size == chunk_max
-        # Short or empty chunk = end marker: the request is complete.
-        # Decode (shaped: the profile's encoding + crypt, falling back to
-        # the legacy base32 codec when the stream does not line up), run
-        # the check-in, chunk the response frame back out.
-        session.completed = true
-        body =
-          if shaping
-            decoded = ProfileEncoding.decode(shaping.dns.encoding, session.chars)
-            if decoded && shaping.crypt
-              ProfileCrypt.decrypt(shaping.profile.crypt_mode,
-                shaping.profile.crypt_key, decoded) || b32_decode(session.chars)
-            else
-              decoded || b32_decode(session.chars)
-            end
-          else
-            b32_decode(session.chars)
-          end
-        # Mapped listeners carry the components' TLV records with no frame
-        # header: re-wrap a fresh check-in frame (passthrough when the
-        # stream already carries one or does not walk cleanly).
-        body = shaping.profile.dns_rebuild_frame(body) if shaping
-        reply = process_checkin(nil, body, listener_id, remote, DNS_TASK_BUDGET)
-        # Attribute the session's response fetches to this check-in's agent
-        # (the announcement already did for the upload direction; this also
-        # covers exchanges too small to announce).
-        session.agent_id = reply.agent_id if reply.agent_id
-        # Response unit: the complete frame, profile-crypted and encoded
-        # per the shaping (legacy: base32, no crypt).
-        unit = reply.body
-        if shaping && shaping.crypt
-          unit = ProfileCrypt.encrypt(shaping.profile.crypt_mode,
-            shaping.profile.crypt_key, unit)
+      else
+        # Decimal chunk index, CHECKED: an all-digit label above Int32
+        # would raise ArgumentError from a bare to_i (and kill the
+        # persistent receive loop with it); such a datagram is dropped
+        # like any other non-query.
+        seq_num : Int64? = nil
+        if query.seq.matches?(/^\d+$/)
+          parsed = query.seq.to_i64?
+          seq_num = parsed if parsed && parsed <= Int32::MAX.to_i64
         end
-        chars = shaping ? ProfileEncoding.encode(shaping.dns.encoding, unit) : b32_encode(unit)
-        session.chunks = chunk_dns_stream(chars, chunk_max)
-        # Fast path: this reply carries response chunk 0. The implant
-        # only fetches f1.. when chunk 0 was full-length.
-        return build_dns_response(data, query.tid, session.chunks.first, rtype, label_max)
-      end
 
-      # Incomplete request chunk: an empty ACK doubles as the keep-alive.
-      build_dns_response(data, query.tid, "", rtype, label_max)
+        if seq_num.nil?
+          drop = true
+        elsif session.completed
+          # Request-phase query on a finished session: a retried (lost
+          # reply) marker query. Answer empty; the implant self-heals by
+          # fetching chunk 0.
+          nil
+        elsif seq_num < session.expected
+          # Retransmission of a chunk already folded in (its empty-ACK
+          # reply was lost): answer again WITHOUT re-appending, or the
+          # reassembled body would carry that chunk twice.
+          nil
+        else
+          # ---- request phase ----
+          # Reassemble: append this chunk's chars, capped at the request
+          # stream limit so a rogue implant cannot grow a session unbounded.
+          room = request_cap - session.chars.size
+          session.chars += query.data[0, room] if room > 0
+          session.expected = seq_num + 1
+
+          # Fresh chunk folded in (retransmissions returned above): stream
+          # the upload progress when the implant announced a packet total
+          # up front. The end marker is the final packet, so this also
+          # emits the 100% line.
+          if (total = session.upload_total) && (agent = session.agent_id) &&
+             dns_progress_due(seq_num + 1, total)
+            progress = {agent, "upload", seq_num + 1, total}
+          end
+
+          unless query.data.size == chunk_max
+            # Short or empty chunk = end marker: the request is complete.
+            # Reserve the session (completed) HERE so a retransmitted
+            # marker query during the heavy work below answers the empty
+            # ACK; the decoded body runs through the unlocked finish
+            # path, which commits the chunked response afterwards.
+            session.completed = true
+            pending_chars = session.chars
+            pending_session = session
+          end
+        end
+      end
     end
+
+    return nil if drop
+
+    # Stream the transfer-progress line OUTSIDE the session lock (the hub
+    # fan-out must not serialize listeners; the hub itself is per-client
+    # non-blocking now).
+    if (prog = progress)
+      broadcast_dns_progress(prog[0], prog[1], prog[2], prog[3])
+    end
+
+    # ---- end-marker finish: the heavy, unlocked half of the exchange ----
+    if (chars_snapshot = pending_chars) && (session = pending_session)
+      # Decode (shaped: the profile's encoding + crypt, falling back to
+      # the legacy base32 codec when the stream does not line up), run
+      # the check-in, chunk the response frame back out.
+      body =
+        if shaping
+          decoded = ProfileEncoding.decode(shaping.dns.encoding, chars_snapshot)
+          if decoded && shaping.crypt
+            ProfileCrypt.decrypt(shaping.profile.crypt_mode,
+              shaping.profile.crypt_key, decoded) || b32_decode(chars_snapshot)
+          else
+            decoded || b32_decode(chars_snapshot)
+          end
+        else
+          b32_decode(chars_snapshot)
+        end
+      # Mapped listeners carry the components' TLV records with no frame
+      # header: re-wrap a fresh check-in frame (passthrough when the
+      # stream already carries one or does not walk cleanly).
+      body = shaping.profile.dns_rebuild_frame(body) if shaping
+      reply = process_checkin(nil, body, listener_id, remote,
+        DNS_TASK_BUDGET, DNS_TASK_MAX)
+      # Attribute the session's response fetches to this check-in's agent
+      # (the announcement already did for the upload direction; this also
+      # covers exchanges too small to announce).
+      # Response unit: the complete frame, profile-crypted and encoded
+      # per the shaping (legacy: base32, no crypt).
+      unit = reply.body
+      if shaping && shaping.crypt
+        unit = ProfileCrypt.encrypt(shaping.profile.crypt_mode,
+          shaping.profile.crypt_key, unit)
+      end
+      chars = shaping ? ProfileEncoding.encode(shaping.dns.encoding, unit) : b32_encode(unit)
+      chunks = chunk_dns_stream(chars, chunk_max)
+      @@dns_mutex.synchronize do
+        session.chunks = chunks
+        session.agent_id = reply.agent_id if reply.agent_id
+      end
+      # Fast path: this reply carries response chunk 0. The implant
+      # only fetches f1.. when chunk 0 was full-length.
+      reply_chunk = chunks.first
+    end
+
+    # Answer with the chunk phase 1 (or the finish above) selected — ""
+    # is the empty ACK (request phase) / end marker (fetch phase).
+    build_dns_response(data, query.tid, reply_chunk, rtype, label_max)
   end
 end

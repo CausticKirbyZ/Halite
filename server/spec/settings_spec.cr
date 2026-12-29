@@ -163,7 +163,9 @@ describe "settings login and users API" do
     ok = client.get("/api/v1/agents", HTTP::Headers{"Authorization" => "Bearer #{op_key}"})
     ok.status_code.should eq 200
 
-    # The users listing exposes keys but never password hashes.
+    # The users listing is key-free (one-time-exposure contract): a
+    # username + timestamp summary only — never API keys, never password
+    # hashes. The create response above is the only place the key shows.
     listing = client.get("/api/v1/settings/users", headers.dup)
     listing.status_code.should eq 200
     users = JSON.parse(listing.body)["users"].as_a
@@ -171,6 +173,7 @@ describe "settings login and users API" do
     usernames.should contain "spec-operator"
     usernames.should contain Halite::TEST_ADMIN_USER
     users.each do |u|
+      u.as_h.has_key?("api_key").should be_false
       u.to_json.should_not contain("password_hash")
     end
 

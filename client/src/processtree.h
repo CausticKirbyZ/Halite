@@ -60,9 +60,18 @@ public:
     // the tree. Empty id = no agent selected.
     void setAgent(const QString &agentId, const QString &displayName);
 
+    // The implant the tree is scoped to ("" = none): the window's Refresh
+    // wiring dispatches `ps` to THIS implant, not to whatever happens to
+    // be selected (audit §3.3).
+    QString agentId() const { return m_agentId; }
+
     // Drop every scrap of state for an implant (agent deleted); resets
     // the view when it was the one on screen.
     void dropAgent(const QString &agentId);
+
+    // Every implant with a cached snapshot (a session reset drops them
+    // all).
+    QStringList cachedAgents() const { return m_snapshots.keys(); }
 
     // Parse `ps` stdout belonging to *agentId* into its cache. Returns the
     // number of processes parsed (0 = nothing usable was found). The view
@@ -73,12 +82,16 @@ signals:
     void refreshRequested();
     // Right-click on a process row → "Inject" submenu: the operator picked
     // a technique; pid is the row's process id (the dialog prefills it).
-    void injectRequested(const QString &method, qint64 pid);
+    // *agentId* is the implant the tree belongs to — the window routes
+    // the action to THAT implant even if the selection moved while the
+    // dialog was open (audit §3.3).
+    void injectRequested(const QString &method, qint64 pid,
+                         const QString &agentId);
     // Right-click on a process row → "Steal Token": duplicate that
     // process's token into the implant's vault (token steal).
-    void stealTokenRequested(qint64 pid);
+    void stealTokenRequested(qint64 pid, const QString &agentId);
     // Right-click on a process row → "Kill": terminate that process.
-    void killRequested(qint64 pid);
+    void killRequested(qint64 pid, const QString &agentId);
 
 private:
     // Rebuild the view from m_procs with the current search text applied.

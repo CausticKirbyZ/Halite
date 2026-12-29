@@ -293,20 +293,25 @@ static int rop_capture_ready(HANDLE h_cap, const CONTEXT *cap)
  * memset/memcpy/section-table reads (those are image code/data).
  *
  * dec/dec_b: undo the cipher steps that ran without their inverse
- * (rop_recover_flags decides which, per chain layout). The in-image
- * pass is symmetric and counter-resetting, so one call over the whole
- * image inverts whatever the encrypt step did. */
+ * (rop_recover_flags decides which, per chain layout). The two RC4
+ * ranges are INDEPENDENT: rng_a's decrypt can have run (dec clear)
+ * while rng_b's has not (dec_b set) - nesting dec_b under dec left
+ * rng_b encrypted and the next cycle executed ciphertext. The
+ * in-image pass is symmetric and counter-resetting, so one call over
+ * the whole image inverts whatever the encrypt step did. */
 static __attribute__((noinline)) void
 mask_recover(rop_chain *c, int dec, int dec_b, int restore)
 {
-    if (dec) {
-        if (c->pass_mode) {
+    if (c->pass_mode) {
+        if (dec) {
             c->w_pass(&c->cipher, c->img_base, c->img_size);
-        } else {
+        }
+    } else {
+        if (dec) {
             c->w_sys032(&c->rng_a, &c->key_us);
-            if (dec_b) {
-                c->w_sys032(&c->rng_b, &c->key_us);
-            }
+        }
+        if (dec_b) {
+            c->w_sys032(&c->rng_b, &c->key_us);
         }
     }
     if (restore) {

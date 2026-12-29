@@ -389,11 +389,6 @@ void DirModel::startFetch(DirNode *node)
     }
     node->loading = true;
     node->requestedPath = node->path; // nodes always request their own path
-    // Placeholder row so the expansion has something to render in flight.
-    auto *placeholder = new DirNode;
-    placeholder->name = QStringLiteral("…");
-    placeholder->loading = true;
-    placeholder->parent = node;
     // The row the placeholder will occupy: the end of the folder's tree
     // rows (files occupy none, so the count skips them).
     int row = 0;
@@ -402,27 +397,125 @@ void DirModel::startFetch(DirNode *node)
             ++row;
         }
     }
+    const QModelIndex parentIndex = indexFromNode(node);
+    // beginInsertRows BEFORE the model changes (audit §6.12): Qt's
+    // contract is that the signal brackets the mutation, and the old
+    // code appended the placeholder first — a view querying the model
+    // mid-insert saw an inconsistent row count.
+    beginInsertRows(parentIndex, row, row);
+    // Placeholder row so the expansion has something to render in flight.
+    auto *placeholder = new DirNode;
+    placeholder->name = QStringLiteral("…");
+    placeholder->loading = true;
+    placeholder->parent = node;
     node->children.append(placeholder);
     m_pending.insert(node->path, node);
-    const QModelIndex parentIndex = indexFromNode(node);
-    beginInsertRows(parentIndex, row, row);
     endInsertRows();
     emit fetchRequested(node->requestedPath);
 }
 
-QString DirModel::ingestListing(const QString &stdoutJson)
+void DirModel::noteTaskId(qint64 taskId, const QString &requestedPath)
+{
+    if (taskId == 0) {
+        return;
+    }
+    // The window knows the task id a pending listing was dispatched as
+    // (the creation reply / hub announcement): remember it so the
+    // completion correlates by id instead of guessing from path
+    // suffixes (audit §6.12).
+    DirNode *node = m_pending.value(requestedPath);
+    if (node) {
+        m_pendingByTask.insert(taskId, node);
+    } else if (requestedPath.isEmpty() && m_cwdPending) {
+        m_cwdTaskId = taskId; // the session-cwd probe
+    }
+}
+
+void DirModel::failFetch(qint64 taskId, const QString &requestedPath)
+{
+    // A dispatched listing FAILED (task status != done): clear the
+    // pending state so the folder can be retried — the old code left
+    // the placeholder stuck forever on a failed enumeration (audit
+    // §2.3/§6.12).
+    DirNode *node = taskId != 0 ? m_pendingByTask.value(taskId) : nullptr;
+    if (!node) {
+        node = m_pending.value(requestedPath);
+    }
+    if (taskId != 0) {
+        m_pendingByTask.remove(taskId);
+    }
+    if (taskId != 0 && taskId == m_cwdTaskId) {
+        m_cwdTaskId = 0;
+    }
+    if (node) {
+        node->loading = false;
+        node->requestedPath.clear();
+        m_pending.remove(node->path);
+        // Drop the in-flight placeholder row.
+        for (int i = node->children.size() - 1; i >= 0; --i) {
+            DirNode *child = node->children.at(i);
+            if (!child->isDir && child->loading) {
+                int row = 0;
+                for (int j = 0; j < i; ++j) {
+                    if (hasTreeRow(node->children.at(j))) {
+                        ++row;
+                    }
+                }
+                const QModelIndex parentIndex = indexFromNode(node);
+                beginRemoveRows(parentIndex, row, row);
+                node->children.removeAt(i);
+                child->parent = nullptr;
+                delete child;
+                endRemoveRows();
+            }
+        }
+    } else if (requestedPath.isEmpty()) {
+        m_cwdPending = false;
+    }
+}
+
+void DirModel::noteCwdChange(const QString &path)
+{
+    // A successful `cd` moved the implant: the cached resolved cwd is
+    // stale. Drop it so the next probe re-resolves (relative path-box
+    // entries and relative deletes re-anchor instead of using the old
+    // location — audit §6.12).
+    Q_UNUSED(path);
+    m_cwdPath.clear();
+}
+
+QString DirModel::ingestListing(qint64 taskId, const QString &stdoutJson)
 {
     const QJsonDocument doc = QJsonDocument::fromJson(stdoutJson.toUtf8());
     if (!doc.isObject()) {
+        // Parse failure on a known fetch: clear its pending state so the
+        // folder can be retried (audit §6.12 — the old code returned
+        // with loading/m_pending set and Refresh refused to retry).
+        if (taskId != 0) {
+            failFetch(taskId, QString());
+        } else if (m_cwdPending) {
+            m_cwdPending = false;
+        }
         return QString();
     }
     const QJsonObject obj = doc.object();
     const QString resolved = obj.value(QStringLiteral("path")).toString();
 
-    // Match the pending fetch: exact path first (subfolders are always
-    // requested by their absolute path, which is what comes back).
+    // Task-id correlation first (audit §6.12): the window registered
+    // the id when the fetch was dispatched, so the listing lands on
+    // exactly the node it answers.
     DirNode *node = nullptr;
-    if (!resolved.isEmpty()) {
+    if (taskId != 0) {
+        node = m_pendingByTask.take(taskId);
+        if (taskId == m_cwdTaskId) {
+            m_cwdTaskId = 0;
+            m_cwdPending = false;
+        }
+    }
+    if (!node && !resolved.isEmpty()) {
+        // Fallback (no correlation available): match the pending fetch
+        // by path — exact first (subfolders are always requested by
+        // their absolute path, which is what comes back).
         for (DirNode *pending : m_pending) {
             if (pathEquals(pending->requestedPath, resolved) ||
                 pathEquals(pending->path, resolved)) {
@@ -431,12 +524,15 @@ QString DirModel::ingestListing(const QString &stdoutJson)
             }
         }
     }
-    if (!node && !resolved.isEmpty()) {
+    if (!node && !resolved.isEmpty() && taskId == 0) {
         // Second pass: the path box accepts relative paths, and the
         // implant resolves them against the session cwd — a typed
         // "Documents" comes back as the absolute "C:\Users\op\Documents"
         // the client never requested by that name. Match the wanted
         // path as a full trailing segment so the listing still lands.
+        // (Only without task correlation: with an id the suffix guess
+        // could attach a cwd listing to an unrelated node — audit
+        // §6.12.)
         for (DirNode *pending : m_pending) {
             const QString wanted = pending->requestedPath.isEmpty()
                                        ? pending->path
@@ -451,7 +547,8 @@ QString DirModel::ingestListing(const QString &stdoutJson)
     // the resolved absolute path — no node existed when the fetch went
     // out, so build that path's chain here and land the listing on its
     // last level (the drive row at the top of the dropdown).
-    if (!node && m_cwdPending && !resolved.isEmpty()) {
+    if (!node && (m_cwdPending || (taskId != 0 && taskId == m_cwdTaskId)) &&
+        !resolved.isEmpty()) {
         m_cwdPending = false;
         m_cwdPath = resolved;
         node = ensureChain(resolved);
@@ -489,7 +586,20 @@ QString DirModel::seedListing(const QString &stdoutJson)
 QString DirModel::landListing(DirNode *node, const QJsonObject &obj,
                               const QString &resolved)
 {
-    const QJsonArray entries = obj.value(QStringLiteral("entries")).toArray();
+    // A missing or wrong-typed "entries" is a MALFORMED listing, not an
+    // empty directory (audit §6.12): the old toArray() default wiped the
+    // folder's cached children as if the implant had listed an empty
+    // dir. Reject it and keep the cache.
+    const QJsonValue entriesValue = obj.value(QStringLiteral("entries"));
+    if (!entriesValue.isArray()) {
+        node->loading = false;
+        node->requestedPath.clear();
+        m_pending.remove(node->path);
+        return QStringLiteral("enum_dir at %1: malformed listing (no entries array)")
+            .arg(resolved.isEmpty() ? node->path : resolved);
+    }
+    const QJsonArray entries = entriesValue.toArray();
+    const bool truncated = jsonTruthy(obj.value(QStringLiteral("truncated")));
 
     // A relative path-box entry typed BEFORE the session cwd was known
     // created its stub with the literal segments; the listing resolved
@@ -507,6 +617,7 @@ QString DirModel::landListing(DirNode *node, const QJsonObject &obj,
     node->requestedPath.clear();
     node->fetched = true;
     node->loading = false;
+    node->truncated = truncated;
     if (!resolved.isEmpty()) {
         node->path = resolved;
     }
@@ -522,8 +633,9 @@ QString DirModel::landListing(DirNode *node, const QJsonObject &obj,
         auto *child = new DirNode;
         child->name = entry.value(QStringLiteral("name")).toString();
         child->isDir = jsonTruthy(entry.value(QStringLiteral("is_dir")));
-        child->size = static_cast<qint64>(
-            entry.value(QStringLiteral("size")).toDouble());
+        // Integer-preserving size read (audit §6.12: toDouble() turned a
+        // missing/wrong-typed field into a plausible 0).
+        child->size = jsonId(entry.value(QStringLiteral("size")));
         child->modified = entry.value(QStringLiteral("modified")).toString();
         child->attrs = entry.value(QStringLiteral("attrs")).toString();
         const QString sep =
@@ -538,15 +650,14 @@ QString DirModel::landListing(DirNode *node, const QJsonObject &obj,
 
     emit listingArrived(node->path, static_cast<int>(entries.size()));
 
-    const QString truncated =
-        jsonTruthy(obj.value(QStringLiteral("truncated")))
-            ? QStringLiteral(" (truncated at %1 entries)").arg(4096)
-            : QString();
+    const QString truncatedNote = truncated
+        ? QStringLiteral(" (truncated at %1 entries)").arg(4096)
+        : QString();
     return QStringLiteral("enum_dir: %1 %2 at %3%4")
         .arg(entries.size())
         .arg(entries.size() == 1 ? QStringLiteral("entry")
                                  : QStringLiteral("entries"))
-        .arg(node->path, truncated);
+        .arg(node->path, truncatedNote);
 }
 
 // Replace *node*'s listing with the freshly built *incoming* children:
@@ -616,6 +727,24 @@ void DirModel::applyListing(DirNode *node,
     // everything new (folders as greyed stubs, files for the right-hand
     // list). Kept folders hold their old position; the implant lists
     // directories first, so the resulting order tracks the listing.
+    //
+    // The incoming list is deduped by path FIRST (audit §6.12): a
+    // listing that carries the same folder twice used to be counted as
+    // two new rows but appended once (the second copy matched the first
+    // as "kept"), so views saw an inconsistent row count between
+    // beginInsertRows and the actual children.
+    QSet<QString> incomingSeen;
+    QVector<DirNode *> unique;
+    unique.reserve(incoming.size());
+    for (DirNode *entry : incoming) {
+        if (incomingSeen.contains(entry->path)) {
+            delete entry;
+            continue;
+        }
+        incomingSeen.insert(entry->path);
+        unique.append(entry);
+    }
+
     int keptRows = 0;
     for (DirNode *child : node->children) {
         if (hasTreeRow(child)) {
@@ -623,7 +752,7 @@ void DirModel::applyListing(DirNode *node,
         }
     }
     int newFolderRows = 0;
-    for (DirNode *entry : incoming) {
+    for (DirNode *entry : unique) {
         if (entry->isDir && !findChildByPath(node, entry->path)) {
             ++newFolderRows;
         }
@@ -631,7 +760,7 @@ void DirModel::applyListing(DirNode *node,
     if (newFolderRows > 0) {
         beginInsertRows(parentIndex, keptRows, keptRows + newFolderRows - 1);
     }
-    for (DirNode *entry : incoming) {
+    for (DirNode *entry : unique) {
         DirNode *kept = entry->isDir ? findChildByPath(node, entry->path)
                                      : nullptr;
         if (kept) {
@@ -667,6 +796,29 @@ void DirModel::refreshNode(DirNode *node)
     startFetch(node);
 }
 
+// Collapse "." segments and resolve ".." against the segments before it
+// (audit §6.11): chains built from raw path segments left a
+// "C:\a\..\b" stub unmatched against the server's resolved listing
+// ("C:\b") and grew a disconnected duplicate chain. Dot segments are
+// resolved HERE, before the chain is built or matched.
+static QStringList normalizeSegments(const QStringList &segs)
+{
+    QStringList out;
+    for (const QString &seg : segs) {
+        if (seg == QLatin1String(".")) {
+            continue;
+        }
+        if (seg == QLatin1String("..")) {
+            if (!out.isEmpty()) {
+                out.removeLast();
+            }
+            continue; // ".." above the root drops
+        }
+        out.append(seg);
+    }
+    return out;
+}
+
 // Split a path into its cumulative chain of folder paths from the top:
 // "C:\Users\op" -> {"C:\\", "C:\\Users", "C:\\Users\\op"}; a leading
 // "\\" starts a UNC share. Relative paths are anchored at the session
@@ -687,9 +839,10 @@ static QStringList chainSegments(const QString &cwdPath, const QString &raw)
     QStringList parts;
     if (path.startsWith(QLatin1String("\\\\"))) {
         // UNC: \\server\share\...
-        const QStringList segs = path.mid(2)
-                                      .split(QLatin1Char('\\'),
-                                             Qt::SkipEmptyParts);
+        const QStringList segs =
+            normalizeSegments(path.mid(2)
+                                  .split(QLatin1Char('\\'),
+                                         Qt::SkipEmptyParts));
         QString prefix;
         for (int i = 0; i < segs.size(); ++i) {
             prefix = i == 0
@@ -699,9 +852,10 @@ static QStringList chainSegments(const QString &cwdPath, const QString &raw)
         }
     } else if (path.startsWith(QLatin1Char('\\'))) {
         // Rooted without a drive: \foo\bar
-        const QStringList segs = path.mid(1)
-                                      .split(QLatin1Char('\\'),
-                                             Qt::SkipEmptyParts);
+        const QStringList segs =
+            normalizeSegments(path.mid(1)
+                                  .split(QLatin1Char('\\'),
+                                         Qt::SkipEmptyParts));
         QString prefix;
         for (int i = 0; i < segs.size(); ++i) {
             prefix = i == 0
@@ -713,7 +867,9 @@ static QStringList chainSegments(const QString &cwdPath, const QString &raw)
         // Drive-relative or absolute: C:\ then each level below it.
         parts << path.left(2).toUpper() + QLatin1Char('\\');
         const QStringList segs =
-            path.mid(2).split(QLatin1Char('\\'), Qt::SkipEmptyParts);
+            normalizeSegments(path.mid(2)
+                                  .split(QLatin1Char('\\'),
+                                         Qt::SkipEmptyParts));
         for (const QString &seg : segs) {
             // The drive part already ends with its separator: do not
             // add a second one ("C:\\" + "Windows" would double it).
@@ -728,7 +884,8 @@ static QStringList chainSegments(const QString &cwdPath, const QString &raw)
         // (the listing resolves them; ingestListing moves the stub onto
         // its real chain on arrival).
         const QStringList segs =
-            path.split(QLatin1Char('\\'), Qt::SkipEmptyParts);
+            normalizeSegments(path.split(QLatin1Char('\\'),
+                                         Qt::SkipEmptyParts));
         for (const QString &seg : segs) {
             parts << (parts.isEmpty()
                           ? seg
@@ -963,6 +1120,8 @@ FilesBrowser::FilesBrowser(QWidget *parent) : QWidget(parent)
         "(case-insensitive; clearing the box shows every file)"));
     m_agentLabel = new QLabel(noAgentSelectedText());
     m_agentLabel->setObjectName(QStringLiteral("filesAgentLabel"));
+    // Implant names are not HTML-safe (audit §6.10): plain text only.
+    m_agentLabel->setTextFormat(Qt::PlainText);
     toolbar->addWidget(m_refreshButton);
     toolbar->addWidget(m_pathBox, 1);
     toolbar->addWidget(m_agentLabel);
@@ -1200,7 +1359,7 @@ void FilesBrowser::dropAgent(const QString &agentId)
     model->deleteLater();
 }
 
-QString FilesBrowser::ingestResult(const QString &agentId,
+QString FilesBrowser::ingestResult(const QString &agentId, qint64 taskId,
                                    const QString &stdoutJson)
 {
     // Route into the owning agent's tree — even when another implant is
@@ -1209,7 +1368,33 @@ QString FilesBrowser::ingestResult(const QString &agentId,
     if (!model) {
         return QString();
     }
-    return model->ingestListing(stdoutJson);
+    return model->ingestListing(taskId, stdoutJson);
+}
+
+void FilesBrowser::failFetch(const QString &agentId, qint64 taskId,
+                             const QString &requestedPath)
+{
+    DirModel *model = m_models.value(agentId);
+    if (!model) {
+        return;
+    }
+    model->failFetch(taskId, requestedPath);
+}
+
+void FilesBrowser::noteEnumDirTask(const QString &agentId, qint64 taskId,
+                                   const QString &requestedPath)
+{
+    // The tree is created on demand: a listing can be dispatched for an
+    // implant the operator never opened in this run.
+    ensureModel(agentId)->noteTaskId(taskId, requestedPath);
+}
+
+void FilesBrowser::noteCwdChange(const QString &agentId, const QString &path)
+{
+    DirModel *model = m_models.value(agentId);
+    if (model) {
+        model->noteCwdChange(path);
+    }
 }
 
 QString FilesBrowser::seedListing(const QString &agentId,
@@ -1233,7 +1418,23 @@ void FilesBrowser::applyRemoteDelete(const QString &agentId,
     if (!model) {
         return;
     }
-    DirNode *node = model->nodeForPath(path);
+    // A relative delete path resolves against the implant's session cwd
+    // (audit §6.12): the raw task path is what the operator typed, and
+    // looking it up unresolved misses the cached node (and leaves the
+    // row on screen after a successful del).
+    QString resolved = path;
+    if (!isAbsolutePath(path) && !model->cwdPath().isEmpty()) {
+        const QString sep =
+            (model->cwdPath().endsWith(QLatin1Char('\\')) ||
+             model->cwdPath().endsWith(QLatin1Char('/')))
+                ? QString()
+                : QStringLiteral("\\");
+        resolved = model->cwdPath() + sep + path;
+    }
+    DirNode *node = model->nodeForPath(resolved);
+    if (!node && resolved != path) {
+        node = model->nodeForPath(path); // fall back to the raw path
+    }
     if (!node) {
         return; // not cached: nothing to drop
     }
@@ -1267,6 +1468,11 @@ void FilesBrowser::saveViewState()
 void FilesBrowser::collectExpanded(DirNode *node, QStringList &paths) const
 {
     if (!node) {
+        return;
+    }
+    // Bounded (audit §6.11): the remembered expansion set must not grow
+    // without limit across a long session.
+    if (paths.size() >= kExpandedPathsMax) {
         return;
     }
     const QModelIndex rootIndex = m_model->indexFromNode(node);
@@ -1314,16 +1520,19 @@ void FilesBrowser::restoreExpandedChildren(DirNode *node,
     }
 }
 
-// Rebuild the path combo from the agent's remembered history; the newest
-// listing (the first entry) becomes the current text.
+// Rebuild the path combo from the agent's remembered history. The TEXT
+// stays empty: attachTreeModel() clears the selection, so naming the
+// newest historical path would show a folder that is not selected or
+// shown (audit §6.11) — onTreeSelectionChanged moves the combo when the
+// operator actually selects a folder.
 void FilesBrowser::restorePathBox(const QString &agentId)
 {
     m_pathBox->clear();
     const QStringList history = m_pathHistories.value(agentId);
     if (!history.isEmpty()) {
         m_pathBox->addItems(history);
-        m_pathBox->setCurrentText(history.first());
     }
+    m_pathBox->setCurrentText(QString());
 }
 
 void FilesBrowser::onRefresh()
@@ -1469,10 +1678,20 @@ void FilesBrowser::updateFileList()
         label = m_selectedFolder->path.isEmpty()
                     ? m_selectedFolder->name
                     : m_selectedFolder->path;
+        // The truncation flag lives in the LIST itself (audit §6.12): a
+        // folder whose listing hit the server's entry cap shows it here,
+        // so a missing tail of files is not mistaken for a complete dir.
+        if (m_selectedFolder->truncated) {
+            label += QStringLiteral("  (truncated listing — some entries "
+                                    "may be missing)");
+        }
         const QString filter = m_searchBox->text().trimmed();
         for (DirNode *child : m_selectedFolder->children) {
-            if (child->loading) {
-                continue; // a placeholder is no entry
+            // Only the in-flight PLACEHOLDER is no entry (audit §6.12:
+            // skipping every loading child made a real subfolder vanish
+            // from its parent's list while its own fetch was running).
+            if (child->loading && !child->isDir) {
+                continue;
             }
             // Folders show up here too (double-click navigates into
             // them; the tree keeps its own branch for each).
@@ -1632,6 +1851,11 @@ void FilesBrowser::rememberPath(const QString &agentId, const QString &path,
         return;
     }
     history.prepend(path);
+    // Bounded history (audit §6.11): a long browsing session must not
+    // grow the per-agent state without limit.
+    while (history.size() > kPathHistoryMax) {
+        history.removeLast();
+    }
     if (agentId == m_agentId) {
         // Mirror into the visible combo (the off-screen agent's combo is
         // rebuilt from the history when it is selected). Only the folder

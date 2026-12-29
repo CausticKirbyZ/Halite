@@ -8,8 +8,22 @@
 
 /*
  * Event-hub WebSocket client with automatic reconnect.
- * Auth rides in the ?token= query parameter (the server's documented
- * fallback for clients that cannot set upgrade headers).
+ *
+ * The URL is built from the SAME normalized origin the REST client uses
+ * (serverurl::parseServerUrl's output): https stays wss, http stays ws,
+ * and a reverse-proxy path prefix is preserved. Auth rides the
+ * Authorization: Bearer upgrade header (the server accepts it —
+ * auth_handler.cr), so the API key no longer leaks into proxy/access
+ * logs via a ?token= query parameter (audit §1.6).
+ *
+ * Lifecycle (audit §1.5): start()/stop()/openSocket() cancel any
+ * pending reconnect timer, so a stale timer can never close a healthy
+ * new connection. Failed opens classify auth/TLS errors (surfaced once,
+ * no infinite retry on a revoked token or a broken certificate) apart
+ * from transient network errors (which keep the exponential backoff),
+ * and a connect timeout bounds the "accepted but never answers" case.
+ * Fragmented messages are reassembled by Qt's textMessageReceived (the
+ * old code read raw textFrameReceived and dropped every partial frame).
  */
 class WsClient : public QObject
 {
@@ -17,7 +31,9 @@ class WsClient : public QObject
 public:
     explicit WsClient(QObject *parent = nullptr);
 
-    void start(const QString &host, int port, const QString &token);
+    // *base* is the normalized http(s) origin (scheme included); the
+    // hub URL is derived from it (ws/wss, path prefix preserved).
+    void start(const QUrl &base, const QString &token);
     void stop();
     bool isConnected() const;
 
@@ -32,16 +48,20 @@ signals:
 private slots:
     void onConnected();
     void onDisconnected();
-    void onTextFrame(const QString &frame);
-    void onErrorOccurred(int error);
+    void onTextMessage(const QString &message);
+    void onErrorOccurred(QAbstractSocket::SocketError error);
 
 private:
     void openSocket();
     void scheduleReconnect();
+    void onConnectTimeout();
 
     QWebSocket m_socket;
     QTimer m_reconnectTimer;
+    QTimer m_connectTimer; // bounds a connect that never completes
     QUrl m_url;
+    QString m_token;
     bool m_wanted = false;
+    bool m_gaveUp = false; // permanent error surfaced; no more retries
     int m_reconnectDelayMs = 500;
 };

@@ -150,7 +150,7 @@ module Halite
           end
         end
       end
-    rescue IndexError | ArgumentError | OverflowError
+    rescue IndexError | ArgumentError | OverflowError | NilAssertionError
       json.object { json.field "valid", false }
     end
 

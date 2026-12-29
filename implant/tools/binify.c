@@ -97,16 +97,27 @@ int main(int argc, char **argv)
     }
     fclose(fp);
 
-    if (len < 64 || rd32(f + 0x3c) + 4 > (uint32_t)len) {
+    if (len < 64) {
         die("not a PE file");
     }
     uint32_t pcoff = rd32(f + 0x3c);
+    /* 64-bit arithmetic: a pcoff near UINT32_MAX must not wrap past
+     * len (the old +4 check did), and the optional header plus the
+     * ENTIRE section table must be inside the file - a truncated blob
+     * used to read the section records (and their rawoff/rawsize) out
+     * of bounds. */
+    if ((uint64_t)pcoff + 24 > (uint64_t)len) {
+        die("not a PE file");
+    }
     if (rd32(f + pcoff) != PE_SIG) {
         die("missing PE signature");
     }
 
     uint16_t nsec = rd16(f + pcoff + 6);
     uint16_t optsize = rd16(f + pcoff + 20);
+    if ((uint64_t)pcoff + 24 + optsize + (uint64_t)nsec * 40 > (uint64_t)len) {
+        die("truncated PE headers");
+    }
     unsigned char *opt = f + pcoff + 24;
     uint16_t magic = rd16(opt); /* 0x20b = PE32+, 0x10b = PE32 */
     if (magic != 0x20b) {
@@ -118,7 +129,18 @@ int main(int argc, char **argv)
     }
     uint32_t entry_rva = rd32(opt + 16); /* AddressOfEntryPoint */
     uint32_t filealign = rd32(opt + 0x24);
+    if (filealign == 0) {
+        die("FileAlignment is zero (division by zero below)");
+    }
     unsigned char *secoff = opt + optsize;
+    /* Every section's raw extent must be inside the file before the
+     * relocation walk / section copy touch it. */
+    for (int i = 0; i < nsec; i++) {
+        sec_hdr *s = (sec_hdr *)(secoff + (size_t)i * 40);
+        if ((uint64_t)s->rawoff + s->rawsize > (uint64_t)len) {
+            die("section raw data out of range");
+        }
+    }
 
     /* ---- pass 1: apply base relocations at image base 0 ---- */
     int reloc_idx = -1, idata_idx = -1;
@@ -138,6 +160,11 @@ int main(int argc, char **argv)
         sec_hdr *rs = (sec_hdr *)(secoff + reloc_idx * 40);
         roff = rs->rawoff;
         rlen = rs->vsize;
+        /* The walk reads vsize bytes from rawoff (vsize may exceed
+         * rawsize): bound it against the file, not just rawsize. */
+        if ((uint64_t)roff + rlen > (uint64_t)len) {
+            die("truncated .reloc section");
+        }
     }
     uint32_t pos = 0;
     long applied = 0, padding = 0;
@@ -249,6 +276,9 @@ int main(int argc, char **argv)
     /* Shrink SizeOfImage to the surviving sections (rounded up to the
      * section alignment, as the PE spec requires). */
     uint32_t secalign = rd32(outopt + 0x20);
+    if (secalign == 0) {
+        die("SectionAlignment is zero");
+    }
     uint32_t new_soi = (max_virt_end + secalign - 1) / secalign * secalign;
     if (new_soi < max_virt_end) { /* overflow guard */
         die("SizeOfImage overflow");

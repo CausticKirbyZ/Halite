@@ -15,13 +15,14 @@
 #include <QVBoxLayout>
 #include <QWidget>
 
-ListenerDialog::ListenerDialog(QWidget *parent)
+ListenerDialog::ListenerDialog(QWidget *parent, const QStringList &bindAddresses)
     : QDialog(parent)
 {
     setModal(true);
     frameDialog(this, QStringLiteral("Listener"));
 
     auto *form = new QFormLayout;
+    m_form = form;
 
     m_nameEdit = new QLineEdit;
     m_nameEdit->setPlaceholderText(QStringLiteral("unique name"));
@@ -31,20 +32,36 @@ ListenerDialog::ListenerDialog(QWidget *parent)
     m_kindCombo->addItem(QStringLiteral("http"), QStringLiteral("http"));
     m_kindCombo->addItem(QStringLiteral("tcp — raw socket, no HTTP"), QStringLiteral("tcp"));
     m_kindCombo->addItem(QStringLiteral("dns — TXT-query beacon"), QStringLiteral("dns"));
+    m_kindCombo->addItem(QStringLiteral("smb — named-pipe pivot child"), QStringLiteral("smb"));
     m_kindCombo->setToolTip(QStringLiteral(
         "http: implants check in over HTTP(S) on the port below.\n"
         "tcp:  implants check in over a raw TCP socket — bare Halite frames,\n"
         "no HTTP parsing (lower overhead, same binary wire).\n"
         "dns:  implants beacon with chunked DNS TXT queries (UDP); a\n"
-        "zone domain is required and baked into the payload."));
+        "zone domain is required and baked into the payload.\n"
+        "smb:  pivot-only child using a local or remote named pipe; there is\n"
+        "no HTTP fallback and host/port/profile are not applicable."));
     form->addRow(QStringLiteral("Transport"), m_kindCombo);
 
-    m_hostEdit = new QLineEdit(QStringLiteral("0.0.0.0"));
-    m_hostEdit->setToolTip(QStringLiteral(
-        "Callback address implants connect to (baked into the payload).\n"
-        "For dns listeners this is the nameserver address. Letters, digits,\n"
-        "dot, dash and underscore only."));
-    form->addRow(QStringLiteral("Host"), m_hostEdit);
+    m_hostCombo = new QComboBox;
+    m_hostCombo->setEditable(true);
+    // The server-provided list is the dropdown's source of truth; the
+    // static fallback covers a not-yet-loaded or failed fetch. The field
+    // stays editable either way — the list is a convenience, not a
+    // whitelist.
+    m_hostCombo->addItems(bindAddresses.isEmpty() ? fallbackBindAddresses()
+                                                  : bindAddresses);
+    m_hostCombo->setCurrentText(QStringLiteral("0.0.0.0"));
+    m_hostCombo->setToolTip(QStringLiteral(
+        "Callback address implants connect to (baked into the payload AND\n"
+        "bound by the server's socket — one field, both roles). For dns\n"
+        "listeners this is the nameserver address. The dropdown lists the\n"
+        "bind addresses the server reports (fetched on connect); a\n"
+        "hostname or other valid address can still be typed.\n"
+        "NOTE: 0.0.0.0 is a BIND wildcard — a payload built with it dials\n"
+        "0.0.0.0, which is not a reachable host. Set the server's actual\n"
+        "address for remote targets."));
+    form->addRow(QStringLiteral("Host"), m_hostCombo);
 
     m_portSpin = new QSpinBox;
     m_portSpin->setRange(1, 65535);
@@ -58,12 +75,15 @@ ListenerDialog::ListenerDialog(QWidget *parent)
         "only). Letters, digits, dot and dash, up to 127 characters."));
     m_domainEdit->setEnabled(false);
     form->addRow(QStringLiteral("Domain"), m_domainEdit);
+
+    m_pipeEdit = new QLineEdit;
+    m_pipeEdit->setPlaceholderText(QStringLiteral("name or \\\\.\\pipe\\name"));
+    m_pipeEdit->setToolTip(QStringLiteral(
+        "Local pipe name for the parent pivot, or the remote child path\n"
+        "\\\\host\\pipe\\name. SMB listeners are pivot-only."));
+    form->addRow(QStringLiteral("Pipe path"), m_pipeEdit);
     connect(m_kindCombo, QOverload<int>::of(&QComboBox::currentIndexChanged), this,
-            [this](int) {
-                const QString kind = m_kindCombo->currentData().toString();
-                m_domainEdit->setEnabled(kind == QLatin1String("dns"));
-                m_profileEditor->setTransport(kind);
-            });
+            [this](int) { updateKindControls(); });
 
     // PayloadGeneratorDialog validates its free-text timing fields against
     // these same bounds; keep the two dialogs in sync.
@@ -104,6 +124,7 @@ ListenerDialog::ListenerDialog(QWidget *parent)
         "Immutable once the listener is created — a new shape means a new\n"
         "listener."));
     form->addRow(QStringLiteral("Profile"), m_profileEditor);
+    updateKindControls();
 
     // Field-level validation errors render inline between the form and
     // the buttons (policy in uicommon.h), never in a modal box.
@@ -121,6 +142,41 @@ ListenerDialog::ListenerDialog(QWidget *parent)
     connect(box, &QDialogButtonBox::accepted, this, &ListenerDialog::onOkClicked);
 }
 
+void ListenerDialog::updateKindControls()
+{
+    const QString kind = m_kindCombo->currentData().toString();
+    const bool smb = kind == QLatin1String("smb");
+    m_domainEdit->setEnabled(!smb && kind == QLatin1String("dns"));
+    if (m_profileEditor) {
+        m_profileEditor->setTransport(kind);
+    }
+
+    QWidget *socketFields[] = {
+        m_hostCombo, m_portSpin, m_domainEdit, m_profileEditor,
+    };
+    for (QWidget *field : socketFields) {
+        if (!field) {
+            continue;
+        }
+        field->setVisible(!smb);
+        if (m_form) {
+            QWidget *label = m_form->labelForField(field);
+            if (label) {
+                label->setVisible(!smb);
+            }
+        }
+    }
+    if (m_pipeEdit) {
+        m_pipeEdit->setVisible(smb);
+        if (m_form) {
+            QWidget *label = m_form->labelForField(m_pipeEdit);
+            if (label) {
+                label->setVisible(smb);
+            }
+        }
+    }
+}
+
 void ListenerDialog::setListener(const QJsonObject &listener)
 {
     m_editMode = true;
@@ -133,12 +189,14 @@ void ListenerDialog::setListener(const QJsonObject &listener)
     // combo was already on that index (or an unknown kind fell back).
     m_profileEditor->setTransport(m_kindCombo->currentData().toString());
     m_domainEdit->setText(listener.value(QStringLiteral("domain")).toString());
-    m_hostEdit->setText(listener.value(QStringLiteral("host")).toString());
+    m_pipeEdit->setText(listener.value(QStringLiteral("pipe_path")).toString());
+    m_hostCombo->setCurrentText(listener.value(QStringLiteral("host")).toString());
     m_portSpin->setValue(listener.value(QStringLiteral("port")).toInt(4444));
     m_sleepSpin->setValue(listener.value(QStringLiteral("sleep")).toInt(30));
     m_jitterSpin->setValue(listener.value(QStringLiteral("jitter")).toInt(20));
     m_enabledCheck->setChecked(listener.value(QStringLiteral("enabled")).toBool());
     m_notesEdit->setPlainText(listener.value(QStringLiteral("notes")).toString());
+    updateKindControls();
 
     // Everything but the kill switch is immutable: show the stored shape
     // for reference, read-only (null/absent == default wire). setTransport()
@@ -150,8 +208,8 @@ void ListenerDialog::setListener(const QJsonObject &listener)
                                                         : QJsonObject{});
     m_profileEditor->setReadOnly(true);
     QWidget *const readonly[] = {
-        m_nameEdit, m_kindCombo, m_hostEdit,   m_portSpin, m_domainEdit,
-        m_sleepSpin, m_jitterSpin, m_notesEdit,
+        m_nameEdit, m_kindCombo, m_hostCombo, m_portSpin, m_domainEdit,
+        m_pipeEdit, m_sleepSpin, m_jitterSpin, m_notesEdit,
     };
     for (QWidget *w : readonly) {
         w->setEnabled(false);
@@ -169,12 +227,23 @@ void ListenerDialog::onOkClicked()
         showError(QStringLiteral("Name is required."));
         return;
     }
-    const QString host = m_hostEdit->text().trimmed();
-    if (!QRegularExpression(QStringLiteral("^[A-Za-z0-9._-]+$"))
+    const QString kind = m_kindCombo->currentData().toString();
+    if (kind == QLatin1String("smb")) {
+        const QString pipe = m_pipeEdit->text().trimmed();
+        if (pipe.isEmpty() || pipe.size() > 256 ||
+            pipe.contains(QChar('\n')) || pipe.contains(QChar('\r'))) {
+            showError(QStringLiteral("SMB listeners require a pipe path of at "
+                                     "most 256 characters and no line breaks."));
+            return;
+        }
+    }
+    const QString host = m_hostCombo->currentText().trimmed();
+    if (kind != QLatin1String("smb") &&
+        !QRegularExpression(QStringLiteral("^[A-Za-z0-9._:\\[\\]-]+$"))
              .match(host)
              .hasMatch()) {
         showError(QStringLiteral("Host may only contain letters, digits, dot, "
-                                 "dash, underscore."));
+                                 "colon, bracket, dash, or underscore."));
         return;
     }
     if (m_kindCombo->currentData().toString() == QStringLiteral("dns")) {
@@ -189,6 +258,22 @@ void ListenerDialog::onOkClicked()
             return;
         }
     }
+    // A wildcard host is a bind address, not a callback address: the
+    // payload bakes it in and dials 0.0.0.0 / :: on the target (audit
+    // §6.2 — the server has no separate advertised-host field, so the
+    // warning is the client-side guard). Confirm explicitly.
+    if (kind != QLatin1String("smb") &&
+        (host == QLatin1String("0.0.0.0") || host == QLatin1String("::"))) {
+        if (!confirmDestructive(
+                this, QStringLiteral("Wildcard callback host"),
+                QStringLiteral("Host \"%1\" is a bind wildcard: payloads "
+                               "built for this listener will call back to "
+                               "\"%1\", which is not a reachable address on "
+                               "a target. Create it anyway?")
+                    .arg(host))) {
+            return;
+        }
+    }
     // The editor keeps the form and the JSON tab in sync; the only
     // dialog-level check left is unapplied JSON-tab edits, which would
     // otherwise drop on OK. Apply them now — text that is not a JSON
@@ -196,7 +281,8 @@ void ListenerDialog::onOkClicked()
     // and normalizes the shipped object (ranges, mapping shorthand,
     // crypt-key minting), so nothing else is checked client-side.
     QString jsonError;
-    if (m_profileEditor->jsonTabDirty() && !m_profileEditor->applyJsonTab(&jsonError)) {
+    if (kind != QLatin1String("smb") && m_profileEditor->jsonTabDirty() &&
+        !m_profileEditor->applyJsonTab(&jsonError)) {
         showError(jsonError);
         return;
     }
@@ -227,8 +313,12 @@ QJsonObject ListenerDialog::fields() const
     fields.insert(QStringLiteral("name"), m_nameEdit->text().trimmed());
     const QString kind = m_kindCombo->currentData().toString();
     fields.insert(QStringLiteral("kind"), kind);
-    fields.insert(QStringLiteral("host"), m_hostEdit->text().trimmed());
-    fields.insert(QStringLiteral("port"), m_portSpin->value());
+    if (kind == QLatin1String("smb")) {
+        fields.insert(QStringLiteral("pipe_path"), m_pipeEdit->text().trimmed());
+    } else {
+        fields.insert(QStringLiteral("host"), m_hostCombo->currentText().trimmed());
+        fields.insert(QStringLiteral("port"), m_portSpin->value());
+    }
     if (kind == QStringLiteral("dns")) {
         // Only dns listeners carry a zone; http rows keep whatever is
         // stored (PATCH ignores absent fields).
@@ -238,7 +328,8 @@ QJsonObject ListenerDialog::fields() const
     fields.insert(QStringLiteral("jitter"), m_jitterSpin->value());
     fields.insert(QStringLiteral("enabled"), m_enabledCheck->isChecked());
     fields.insert(QStringLiteral("notes"), m_notesEdit->toPlainText());
-    const QJsonObject profile = m_profileEditor->profileObject();
+    const QJsonObject profile = kind == QLatin1String("smb")
+        ? QJsonObject{} : m_profileEditor->profileObject();
     if (!profile.isEmpty()) {
         // Empty == the default wire: omit the field entirely so the
         // created listener carries no profile at all. The editor already

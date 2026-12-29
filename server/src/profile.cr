@@ -1051,6 +1051,12 @@ module Halite
     # a 400). The crypt key is minted here when the crypt block is enabled and
     # no key was supplied, so the returned Profile (and its to_json) carries it.
     def self.parse(value : JSON::Any, kind : String) : Profile
+      # Named-pipe pivots currently carry plaintext frames only. Accepting a
+      # profile here would silently select HTTP shaping/crypt on a transport
+      # for which no matching pipe-side codec exists.
+      if kind == "smb"
+        raise ArgumentError.new("smb listeners do not support profiles or crypt")
+      end
       blob = value
       if (text = blob.as_s?)
         begin
@@ -1069,13 +1075,17 @@ module Halite
     end
 
     # Lenient read for the DB column / YAML config: a stored profile is
-    # canonical (normalize ran at create time), so this just re-parses; any
-    # corruption yields nil (the listener then behaves as if unprofiled).
+    # canonical (normalize ran at create time), so this just re-parses;
+    # any corruption yields nil (the listener then behaves as if
+    # unprofiled). The rescue covers BOTH failure shapes of a corrupt
+    # row: bad JSON (ParseException) and valid JSON of the wrong shape
+    # (TypeCastError from the typed from_json) — the latter would
+    # otherwise raise on every hot-path listener read.
     def self.from_stored(text : String?) : Profile?
       return nil unless text
       return nil if text.empty?
       from_json(text)
-    rescue JSON::ParseException
+    rescue JSON::ParseException | TypeCastError
       nil
     end
 
@@ -1171,6 +1181,12 @@ module Halite
         raise ArgumentError.new("mapping value for #{component} must be an object, string or list")
       end
       raise ArgumentError.new("mapping component #{component} needs a slot") unless slot && !slot.empty?
+      # Canonicalize header slot names: HTTP header names are
+      # case-insensitive, and "header:X" / "header:x" would otherwise be
+      # two distinct slot identities that decode the SAME request header
+      # (duplicate component bytes on reassembly). Validation already
+      # treats them as one physical slot; the stored identity must agree.
+      slot = slot.downcase if slot.starts_with?("header:")
       h = {} of String => JSON::Any
       h["slot"] = JSON::Any.new(slot)
       h["encoding"] = JSON::Any.new(encoding || "raw")
@@ -1339,8 +1355,13 @@ module Halite
       c = blob.as_h? || raise ArgumentError.new("crypt must be an object")
       mode = c["mode"]?.try &.as_s? || "aes"
       raise ArgumentError.new("crypt.mode must be one of #{ProfileCrypt::MODES.join(", ")}") unless ProfileCrypt::MODES.includes?(mode)
-      if (key = c["key"]?) && !(key.as_s?.try &.empty?)
-        raise ArgumentError.new("crypt key must be 64 hex characters") unless key.as_s.not_nil!.matches?(/\A[0-9a-fA-F]{64}\z/)
+      if (key = c["key"]?) && !key.raw.nil?
+        # as_s? (not as_s.not_nil!) after the guard: a non-string key
+        # ({"key": 5}) is a 400 here, not a TypeCastError 500.
+        key_text = key.as_s? || raise ArgumentError.new("crypt key must be a string")
+        unless key_text.empty?
+          raise ArgumentError.new("crypt key must be 64 hex characters") unless key_text.matches?(/\A[0-9a-fA-F]{64}\z/)
+        end
       end
     end
 
@@ -1388,6 +1409,15 @@ module Halite
         if (phys.starts_with?("header:") && static_headers.includes?(phys["header:".bytesize..])) ||
            (phys.starts_with?("parameter:") && static_params.includes?(phys["parameter:".bytesize..]))
           raise ArgumentError.new("mapping slot #{loc} collides with a static header/parameter")
+        end
+        # A string slot crypt names a crypt mode (true = the profile's
+        # global mode): require a known mode. Codegen indexes
+        # ProfileCrypt::MODES with it (`.not_nil!`) and the decode path
+        # raises on an unknown mode, so a typo like "rc5" would
+        # otherwise break EVERY payload build for the listener and every
+        # shaped check-in — a persistent outage instead of a 400 here.
+        if (mode = crypt.as_s?) && !ProfileCrypt::MODES.includes?(mode)
+          raise ArgumentError.new("mapping.#{component} crypt mode must be one of #{ProfileCrypt::MODES.join(", ")}")
         end
         normalized_crypt = canonical_crypt(crypt)
         if normalized_crypt != "false" && !crypt_section_enabled(crypt_blob)

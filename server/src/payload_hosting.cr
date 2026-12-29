@@ -1,10 +1,20 @@
+require "crypto/subtle"
 require "http/server"
 require "log"
+require "openssl"
 require "./models"
 require "./builder"
 require "./settings"
 
 module Halite
+  # Constant-time comparison of two secret strings over fixed-length
+  # SHA-256 digests: a remote timing analysis cannot walk the token byte
+  # by byte (the raw compare short-circuits on the first difference).
+  def self.constant_time_secret_equals?(a : String, b : String) : Bool
+    digest_a = OpenSSL::Digest.new("SHA256").tap { |d| d.update(a.to_slice) }.hexfinal
+    digest_b = OpenSSL::Digest.new("SHA256").tap { |d| d.update(b.to_slice) }.hexfinal
+    Crypto::Subtle.constant_time_compare(digest_a, digest_b)
+  end
   # Answers one GET on the payload-hosting socket (docs/protocol.md
   # "Payload hosting"):
   #
@@ -36,11 +46,12 @@ module Halite
       end
 
       # Optional token gate: empty token = open; otherwise the request
-      # must present the configured value as ?token=.
+      # must present the configured value as ?token= (constant-time
+      # compare — see constant_time_secret_equals?).
       token = hosting.token
       unless token.empty?
         given = request.query_params["token"]?
-        if given.nil? || given != token
+        unless given && Halite.constant_time_secret_equals?(given, token)
           respond_error(context, 401, "unauthorized")
           return
         end
@@ -56,6 +67,26 @@ module Halite
       payload = Halite.store.payload(id)
       unless payload
         respond_error(context, 404, "payload not found")
+        return
+      end
+
+      # Optional loader_id: render the loader template around the blob
+      # instead of streaming the raw artifact (docs/protocol.md "Loaders"):
+      #   GET ...?payload_id=1&loader_id=2
+      if (raw_loader = request.query_params["loader_id"]?)
+        loader_id = raw_loader.to_i64?
+        unless loader_id
+          respond_error(context, 400, "loader_id must be an integer")
+          return
+        end
+        loader = Halite.store.loader(loader_id)
+        unless loader
+          respond_error(context, 404, "loader not found")
+          return
+        end
+        if (err = Halite.write_rendered_loader(context, payload, loader))
+          respond_error(context, err[0], err[1])
+        end
         return
       end
 
@@ -84,11 +115,16 @@ module Halite
   # through the hosting API / WS event — they never abort anything.
   class PayloadHostingServer
     @mutex : Mutex
+    # Serializes the start/stop/close-rebind lifecycles so concurrent
+    # toggles cannot interleave (a transient bind error or wrong running
+    # state otherwise). Always taken AROUND @mutex, never the reverse.
+    @lifecycle : Mutex
     @bound : HTTP::Server?
     @bind_error : String?
 
     def initialize
       @mutex = Mutex.new
+      @lifecycle = Mutex.new
       @bound = nil
       @bind_error = nil
     end
@@ -109,36 +145,42 @@ module Halite
     # fails (port taken, etc.); the caller surfaces it, never an
     # exception.
     def start(host : String, port : Int32) : Bool
-      close_bound
-      server = HTTP::Server.new(PayloadHostingHandler.new)
-      begin
-        # TCPServer binding happens here, so a port conflict raises
-        # synchronously (mirrors ListenerManager#bind_http).
-        server.bind_tcp(host, port)
-      rescue ex
-        message = ex.message
-        message = "bind failed" if message.nil? || message.empty?
-        @mutex.synchronize { @bind_error = message }
-        return false
-      end
-      spawn do
+      # One atomic lifecycle: the close-replace-bind-register sequence
+      # cannot interleave with a concurrent stop/rebind.
+      @lifecycle.synchronize do
+        close_bound
+        server = HTTP::Server.new(PayloadHostingHandler.new)
         begin
-          server.listen
-        rescue RuntimeError | IO::Error
-          # Closed (stopped/rebound) while the accept loop started.
+          # TCPServer binding happens here, so a port conflict raises
+          # synchronously (mirrors ListenerManager#bind_http).
+          server.bind_tcp(host, port)
+        rescue ex
+          message = ex.message
+          message = "bind failed" if message.nil? || message.empty?
+          @mutex.synchronize { @bind_error = message }
+          return false
         end
+        spawn do
+          begin
+            server.listen
+          rescue RuntimeError | IO::Error
+            # Closed (stopped/rebound) while the accept loop started.
+          end
+        end
+        @mutex.synchronize do
+          @bound = server
+          @bind_error = nil
+        end
+        true
       end
-      @mutex.synchronize do
-        @bound = server
-        @bind_error = nil
-      end
-      true
     end
 
     # Closes the socket (idempotent) and clears the bind error.
     def stop : Nil
-      close_bound
-      @mutex.synchronize { @bind_error = nil }
+      @lifecycle.synchronize do
+        close_bound
+        @mutex.synchronize { @bind_error = nil }
+      end
     end
 
     # Starts the socket for *hosting* and logs the outcome — one line

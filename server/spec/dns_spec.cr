@@ -768,11 +768,12 @@ describe "DNS transport" do
     ws.close
 
     # The server chunked the response itself, so the packet total is
-    # exactly the chunk count it serves: ceil(chars/189), plus the empty
-    # terminator chunk when the char count is an exact multiple.
+    # exactly the chunk count it serves: ceil(chars/189). The trailing
+    # EMPTY terminator chunk (exact multiples only) is the fetch loop's
+    # end marker, not a data packet — it stays out of the denominator,
+    # matching the implant's own packet count.
     chars = dns_b32_encode(response).size
     expected_total = (chars + Halite::DNS_CHUNK_MAX - 1) // Halite::DNS_CHUNK_MAX
-    expected_total += 1 if chars % Halite::DNS_CHUNK_MAX == 0
     expected_total.should be > 100
 
     events.should_not be_empty

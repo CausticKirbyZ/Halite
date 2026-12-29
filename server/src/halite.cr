@@ -21,7 +21,8 @@ module Halite
     Log.info { "Halite #{VERSION} listening on #{config.bind}:#{config.port}" }
     Log.info { "database: #{config.db_path}" }
     Log.info { "config file: #{config.config_path}" } if config.config_path
-    Log.info { "operator login: #{config.admin_user} (API token: #{config.api_token})" }
+    # (The operator API token is logged by setup, and only when it was
+    # newly seeded — see Halite.setup.)
     Kemal.run
   end
 end

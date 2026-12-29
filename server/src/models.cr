@@ -9,6 +9,35 @@ module Halite
     ps privs cd screenshot spawn spawnas sleep kill inject killproc
     del keylog pivot bof dotnet token])
 
+  # SMB named-pipe endpoint validation shared by the listener API, config
+  # seed and pivot-task validation. A pipe path is either \\.\pipe\name or
+  # \\host\pipe\name. The final component is a single named-pipe component;
+  # Windows limits the complete path to 256 characters.
+  module SMB
+    def self.valid_pipe_path?(path : String) : Bool
+      return false if path.empty? || path.size > 256
+      return false unless path.each_char.all? { |c| c.ord >= 0x20 && c.ord != 0x7f }
+      # The implant also accepts a bare local pipe component. Keep that
+      # shorthand usable by the operator UI while accepting both UNC forms.
+      return !path.includes?('\\') && !path.includes?('/') if !path.starts_with?("\\\\")
+      return false unless path.starts_with?("\\\\")
+
+      parts = path[2..].split('\\')
+      return false unless parts.size == 3
+      host, pipe, name = parts
+      return false if host.empty? || name.empty?
+      return false unless host.matches?(/^[A-Za-z0-9._:\[\]-]+$/)
+      return false unless pipe.downcase == "pipe"
+      return false if name.includes?('/')
+      true
+    end
+
+    def self.pipe_host(path : String) : String?
+      return nil unless valid_pipe_path?(path) && path.starts_with?("\\\\")
+      path[2..].split('\\')[0]
+    end
+  end
+
   # Injection methods the implant understands for `inject` tasks (see
   # docs/protocol.md and implant/src/tasks.c do_inject).
   INJECT_METHODS = Set.new(%w[createremotethread apc processhollowing
@@ -80,6 +109,11 @@ module Halite
     getter kind : String
     @[JSON::Field(emit_null: true)]
     getter domain : String?
+    # SMB endpoint carrier path. NULL for socket-backed transports; required
+    # for kind "smb" (local \\.\pipe\name or remote \\host\pipe\name).
+    @[JSON::Field(emit_null: true)]
+    @[YAML::Field(emit_null: true)]
+    getter pipe_path : String?
     # Malleable traffic-shaping profile (docs/protocol.md "Malleable profiles").
     # NULL == the default (today's fixed wire). Immutable once the listener
     # exists; payloads snapshot it at build time. Read through ProfileConverter.
@@ -89,11 +123,11 @@ module Halite
 
     def initialize(@id, @name, @host, @port, @sleep, @jitter, @enabled, @notes,
                    @created_at, @agent_count = 0, @payload_count = 0,
-                   @kind = "http", @domain = nil, @profile = nil)
+                   @kind = "http", @domain = nil, @profile = nil, @pipe_path = nil)
     end
 
     def endpoint : String
-      "#{host}:#{port}"
+      kind == "smb" ? (pipe_path || "") : "#{host}:#{port}"
     end
 
     # The block runs inside the object, letting the API layer append
@@ -114,6 +148,7 @@ module Halite
         json.field "payload_count", payload_count
         json.field "kind", kind
         json.field "domain", domain
+        json.field "pipe_path", pipe_path
         json.field "profile", profile
         yield
       end
@@ -170,11 +205,15 @@ module Halite
     @[JSON::Field(emit_null: true)]
     @[YAML::Field(emit_null: true)]
     getter parent_agent_id : String?
+    # SMB payloads are pivot-only. This is fixed at registration from the
+    # payload's transport snapshot and is never changed by later check-ins.
+    getter pivot_only : Bool = false
     getter pending_tasks : Int32
 
     def initialize(@id, @name, @key, @status, @tags, @notes, @hostname, @username, @ip,
                    @os_info, @first_seen, @last_seen, @sleep, @jitter,
-                   @listener_id = nil, @parent_agent_id = nil, @pending_tasks = 0)
+                   @listener_id = nil, @parent_agent_id = nil, @pending_tasks = 0,
+                   @pivot_only = false)
     end
 
     def self.parse_os_info(raw : String?) : JSON::Any?
@@ -202,6 +241,7 @@ module Halite
         json.field "jitter", jitter
         json.field "listener_id", listener_id
         json.field "parent_agent_id", parent_agent_id
+        json.field "pivot_only", pivot_only
         json.field "pending_tasks", pending_tasks
         json.field "key", key if include_key
       end
@@ -246,7 +286,7 @@ module Halite
     getter id : Int64
     getter agent_id : String?
     getter listener_id : String?
-    getter artifact : String # "exe" | "ps1" | "bin" (ps1 = dropper script with the binary base64-embedded; bin = raw PIC blob for manual-map loaders)
+    getter artifact : String # "exe" | "bin" (exe = standalone binary; bin = raw PIC blob for manual-map / template loaders)
     getter arch : String     # "x64" | "x86"
     getter host : String
     getter port : Int32
@@ -273,6 +313,9 @@ module Halite
     # foliage) and the in-memory mask axis (none/xor/rc4).
     getter sleep_tech : String
     getter sleep_mask : String
+    # SMB named-pipe endpoint snapshot. NULL for socket-backed transports;
+    # required for transport "smb" and baked into the build as a C string.
+    getter pipe_path : String?
     # Malleable-profile snapshot of the listener at build time (the builder
     # bakes it into gen/pic_profile.h). NULL == the default wire. Read through
     # ProfileConverter.
@@ -283,7 +326,7 @@ module Halite
                    @jitter, @name, @status, @size, @log, @created_at,
                    @transport = "http", @dns_domain = nil, @debug = false,
                    @kill_date = nil, @sleep_tech = "win32", @sleep_mask = "none",
-                   @profile = nil)
+                   @profile = nil, @pipe_path = nil)
     end
 
     def to_json(json : JSON::Builder)
@@ -309,6 +352,7 @@ module Halite
         json.field "sleep_tech", sleep_tech
         json.field "sleep_mask", sleep_mask
         json.field "profile", profile
+        json.field "pipe_path", pipe_path
       end
     end
   end
@@ -670,6 +714,51 @@ module Halite
     end
   end
 
+  # A row of `loaders` — a stored, editable loader template (Crinja/Jinja
+  # text) rendered around a bin payload at download/hosting time (see
+  # src/loaders.cr). Templates are small text: list JSON carries metadata
+  # only (like the BOF/.NET rows), the single-get response adds *body*.
+  struct Loader
+    include DB::Serializable
+
+    getter id : Int64
+    getter name : String
+    getter kind : String
+    getter body : String
+    getter created_at : String
+    getter updated_at : String
+
+    def initialize(@id, @name, @kind, @body, @created_at, @updated_at)
+    end
+
+    def size : Int64
+      body.bytesize.to_i64
+    end
+
+    def to_json(json : JSON::Builder)
+      json.object do
+        json.field "id", id
+        json.field "name", name
+        json.field "kind", kind
+        json.field "size", size
+        json.field "created_at", created_at
+        json.field "updated_at", updated_at
+      end
+    end
+
+    def to_json_with_body(json : JSON::Builder)
+      json.object do
+        json.field "id", id
+        json.field "name", name
+        json.field "kind", kind
+        json.field "size", size
+        json.field "body", body
+        json.field "created_at", created_at
+        json.field "updated_at", updated_at
+      end
+    end
+  end
+
   # A row of `downloads` — a file an implant pulled with the `download`
   # task. The row's metadata only: raw *bytes* are read on demand via
   # Store#download_bytes (/api/v1/downloads/:id/download) and never ride
@@ -824,5 +913,47 @@ module Halite
     return "/" if path == "/"
     trimmed = path.rstrip('/')
     trimmed.empty? ? "/" : trimmed
+  end
+
+  # ---------------------------------------------------------- UTF-8 truncation
+
+  # Truncates *text* to *max_bytes* on a TRUE UTF-8 character boundary.
+  # A naive byte cut can split a multibyte character; String.new(Bytes)
+  # does NOT validate (the validating form is the separate encoding-
+  # taking overload), so the invalid remainder would be persisted and
+  # propagated (DB rows, JSON/session replay) instead of raising here.
+  # The cut therefore never splits a character: trailing continuation
+  # bytes are skipped to the sequence's lead byte; when that character
+  # fits the cut entirely it is restored whole, and when it does not,
+  # the exposed lead byte goes with its (now missing) continuations.
+  def self.truncate_utf8(text : String, max_bytes : Int) : String
+    return text if text.bytesize <= max_bytes
+    bytes = text.to_slice[0, max_bytes]
+    # Skip the trailing continuation bytes of the last (possibly split)
+    # character; the byte before them is ASCII, a lead byte, or nothing.
+    cut = bytes.size
+    while cut > 0 && (bytes[cut - 1] & 0xC0_u8) == 0x80_u8
+      cut -= 1
+    end
+    if cut > 0
+      lead = bytes[cut - 1]
+      if lead >= 0xC0_u8
+        seq_len =
+          case
+          when lead >= 0xF0_u8 then 4
+          when lead >= 0xE0_u8 then 3
+          else                      2
+          end
+        if cut + seq_len - 1 <= bytes.size
+          # The whole character fits the cut — the skipped continuation
+          # bytes belong to it: keep the complete prefix.
+          cut = bytes.size
+        else
+          # Split character: drop the exposed lead byte too.
+          cut -= 1
+        end
+      end
+    end
+    String.new(bytes[0, cut])
   end
 end

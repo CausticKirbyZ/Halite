@@ -57,6 +57,11 @@ HALITE_API(ExitThread)
 HALITE_API(CreateProcessA)
 HALITE_API(OpenProcess)
 HALITE_API(TerminateProcess)
+/* run_captured's timeout path: the Job Object that takes the whole child
+ * process tree down (kill-on-close). */
+HALITE_API(CreateJobObjectA)
+HALITE_API(SetInformationJobObject)
+HALITE_API(AssignProcessToJobObject)
 /* sleep_rop (foliage): kills the chain thread when APC queuing fails
  * half-way. Position is load-bearing: implant_api in pic_api.h mirrors
  * this list field-for-field. */
@@ -68,6 +73,8 @@ HALITE_API(SetHandleInformation)
 HALITE_API(CreateToolhelp32Snapshot)
 HALITE_API(Process32First)
 HALITE_API(Process32Next)
+HALITE_API(Process32FirstW)
+HALITE_API(Process32NextW)
 HALITE_API(Thread32First)
 HALITE_API(Thread32Next)
 HALITE_API(Module32First)
@@ -77,6 +84,8 @@ HALITE_API(GetStdHandle)
 HALITE_API(SetStdHandle)
 HALITE_API(GetTempPathA)
 HALITE_API(GetTempFileNameA)
+HALITE_API(GetTempPathW)
+HALITE_API(GetTempFileNameW)
 HALITE_API(GetCurrentDirectoryA)
 HALITE_API(GetCurrentDirectoryW)
 HALITE_API(SetCurrentDirectoryA)
@@ -117,6 +126,15 @@ HALITE_API(FindClose)
 HALITE_API(FileTimeToLocalFileTime)
 HALITE_API(FileTimeToSystemTime)
 HALITE_API(IsWow64Process)
+/* SMB pivot transport/listener. Position is load-bearing: implant_api in
+ * pic_api.h mirrors this list field-for-field. */
+HALITE_API(CreateNamedPipeA)
+HALITE_API(ConnectNamedPipe)
+HALITE_API(DisconnectNamedPipe)
+HALITE_API(CancelIoEx)
+HALITE_API(GetOverlappedResult)
+HALITE_API(WaitNamedPipeA)
+HALITE_API(LocalFree)
 
 /* ---- advapi32.dll ---- */
 HALITE_API_MOD(OpenProcessToken, advapi32)
@@ -132,6 +150,8 @@ HALITE_API_MOD(RtlGenSystemSleep, advapi32)
 /* sleep_mask/sleep_rop: advapi32's undocumented RC4 (SystemFunction032 /
  * Rc4Encrypt) - the whole-image cipher for sleep obfuscation. */
 HALITE_API_MOD(SystemFunction032, advapi32)
+/* Optional Everyone ACL for a local SMB pivot pipe. */
+HALITE_API_MOD(ConvertStringSecurityDescriptorToSecurityDescriptorA, advapi32)
 
 /* ---- ntdll.dll ---- */
 HALITE_API_MOD(NtDelayExecution, ntdll)

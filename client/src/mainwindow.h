@@ -51,6 +51,19 @@ public:
     // Drag a tab out or use its context menu. Closing the window re-docks it.
     QWidget *detachTabAt(int index);
 
+    // Parses and dispatches one command line for *agentId* (empty = the
+    // currently selected implant). Quick actions and viewer signals pass
+    // the implant they were invoked FOR explicitly, so a selection
+    // change while a dialog is open cannot retarget the command (audit
+    // §3.3). Every path through here records the command in the history
+    // (audit §7.4: quick actions used to bypass it).
+    void runCommandLine(const QString &line, const QString &agentId = QString());
+
+    // The command bar's `help` table as plain text (syntax + description
+    // columns) — shared by the help command and the Docs menu's Command
+    // reference topic, so the two cannot drift.
+    static QString commandReferenceText();
+
     // Agents-table right-click quick actions (public so the headless hooks
     // in main.cpp can drive them without synthesising a mouse event).
     void quickActionProcesses();   // "View process tree"
@@ -61,13 +74,17 @@ public:
 
     // Processes-tab right-click → "Inject" submenu: one dialog per
     // technique. prefillPid > 0 seeds the Target PID field from the row
-    // the operator right-clicked (0 = no prefill).
-    void quickActionInject(const QString &method, qint64 prefillPid = 0);
+    // the operator right-clicked (0 = no prefill). *agentId* is the
+    // implant the process tree belongs to (the signal carries it, so the
+    // action cannot land on whatever implant happens to be selected by
+    // the time the dialog closes — audit §3.3).
+    void quickActionInject(const QString &method, qint64 prefillPid = 0,
+                           const QString &agentId = QString());
     // Processes-tab right-click → "Steal Token": duplicate the row's
     // process token into the implant's vault (token steal <pid>).
-    void quickActionStealToken(qint64 pid);
+    void quickActionStealToken(qint64 pid, const QString &agentId = QString());
     // Processes-tab right-click → "Kill": terminate the row's process.
-    void quickActionKillProcess(qint64 pid);
+    void quickActionKillProcess(qint64 pid, const QString &agentId = QString());
 
     // Headless demo driver hook (plan §4.2): select an agent's row in
     // the agents table by id, through the same selection path every
@@ -100,10 +117,17 @@ private slots:
     void runCommand();
     void showAgentsMenu(const QPoint &pos); // right-click on the agents table
     void onFetchDir(const QString &agentId, const QString &path); // Files tab wants a listing
-    void onFilesUpload(const QString &remoteDir); // Files tab "Upload…" action
+    void onFilesUpload(const QString &remoteDir, const QString &agentId = QString()); // Files tab "Upload…" action
     void onTaskRowChanged(int row, int column);
     void refreshListeners();
     void onListenersReceived(const QJsonArray &listeners);
+    // Server-provided bind-address list (GET /api/v1/bind-addresses): the
+    // bind dropdowns' source of truth. Fetched with the other
+    // current-state lists (connect + resync); a failure rides the shared
+    // apiError presentation (transient status + event log, no modal) and
+    // the dialogs keep their static fallback until a list lands.
+    void refreshBindAddresses();
+    void onBindAddressesReceived(const QJsonArray &addresses);
     void onListenerRowChanged(int row, int column);
     void addListener();
     void editListener();
@@ -114,9 +138,24 @@ private slots:
     void generatePayload(const QString &preselectListenerId);
     void downloadPayload();
     void deletePayload();
+    // Loaders tab: stored, editable loader templates (Crinja/Jinja text
+    // rendered around a bin payload at download/hosting time).
+    void refreshLoaders();
+    void onLoadersReceived(const QJsonArray &loaders);
+    void onLoaderVariablesReceived(const QJsonArray &variables);
+    void addLoader();
+    void editLoader();
+    void deleteLoader();
+    void populateLoadersTable(const QJsonArray &loaders);
+    QJsonObject chooseLoader();
+    // Payloads tab context menu: render the selected bin payload through a
+    // chosen loader template and save the result.
+    void downloadPayloadWithLoader();
     // Downloads tab's Save… gesture: the viewer picked the row; ask for a
-    // local path and stream the stored bytes into it.
-    void saveDownload(qint64 downloadId, const QString &suggestedName);
+    // local path and stream the stored bytes into it (the row's recorded
+    // size/sha256 verify the transfer before the commit — audit §5.3).
+    void saveDownload(qint64 downloadId, const QString &suggestedName,
+                      qint64 expectedSize, const QString &expectedSha256);
     void onPayloadRowChanged(int row, int column);
     // Right-click quick actions on the payloads table: "Show full details"
     // (the complete build record) plus Download/Delete on the row.
@@ -168,18 +207,29 @@ private slots:
     void appendAgentLogAt(const QString &agentId, const QString &stamp,
                           const QString &line, int level);
     void renderConsole();
+    // Incremental append for the console buffer currently on screen (the
+    // append paths' fast lane; renderConsole() stays for buffer swaps,
+    // level changes and clears — audit §6.11).
+    void appendConsoleLineVisible(int level, const QString &line,
+                                  const QString &stamp);
 
 private:
     // One buffered Event log row (see the event-log members further
     // down). Declared up here because the event-log method signatures
     // below reference it.
     struct EventEntry {
-        QString time;     // display timestamp (local, HH:mm:ss)
+        QString time;     // display timestamp (local; date included when
+                          // the event is not from today)
         QString category; // beacons/tasks/listeners/payloads/auth/system
         QString label;    // human-readable event name
         QString agentId;  // owning implant, empty when none
         QString details;  // the specifics
         bool bad = false; // failure-ish: rendered in the theme's red
+        // Server/event identity for reconnect dedup (audit §1.4): the
+        // normalized kind-specific key the history and live feeds build
+        // for the SAME event ("task_complete|<id>|<status>", ...). Empty
+        // = not dedupable (arrived without an identifying field).
+        QString dedupKey;
     };
 
     void buildUi();
@@ -193,14 +243,34 @@ private:
     void hideTab(QWidget *page);
     void showTab(QWidget *page);
     void updateTabToggles();
-    void handleTabMouse(QMouseEvent *mouse);
+    // Strip-aware tab drag handling: *tabs* is the strip whose bar got
+    // the mouse event (both strips support detach + reorder, audit §6.8).
+    void handleTabMouse(QMouseEvent *mouse, QTabWidget *tabs);
     QWidget *spawnDetachedWindow(QWidget *pane, const QString &title,
                                  std::function<void()> reattach);
+    // The bottom strip's detach: same floating-window treatment as the
+    // main strip (the README and the tab tooltips both promise every tab
+    // can be dragged off — audit §6.8). *index* addresses the strip's
+    // current tab order.
+    QWidget *detachTabAt(int index, bool bottom);
+    // Closes the floating window hosting *page* (its re-dock callback
+    // runs, then the empty window dies) — used when a re-dock arrives
+    // through the View menu while the pane is still floating, so no
+    // empty window is left behind (audit §6.8).
+    void closeDetachedWindowFor(QWidget *page);
     void populateAgentsTable(const QJsonArray &agents);
     // Picks an agent's row in the agents table by id — the one selection
     // path every surface funnels through (command bar, console, bottom
     // panels, graph highlight all follow the table's current row).
-    void selectAgentRow(const QString &agentId);
+    // Returns false when no row carries the id (the graph's node handlers
+    // abort their quick actions then, instead of acting on the PREVIOUS
+    // selection — audit §3.3).
+    bool selectAgentRow(const QString &agentId);
+    // Numeric re-sort of the agents table's display-string columns
+    // (PID / Last seen / Sleep / Pending): QTableWidget sorts by display
+    // text, which orders "100" before "20" and "10s" before "9s"
+    // (audit §7.4). The numeric values ride Qt::UserRole+1.
+    void resortAgentsColumn(int column, Qt::SortOrder order);
     // Per-second ticker: refreshes the agents table's "Last seen" column,
     // which counts seconds since each implant's last check-in.
     void updateAgentsSeenAges();
@@ -209,6 +279,10 @@ private:
     void populatePayloadsTable(const QJsonArray &payloads);
     void showTaskResult(const QJsonObject &task, const QJsonValue &result,
                         bool fromConsole);
+    // The result block's display stamp: the task's own completion time
+    // (local, dated when not today) when the server carries one, else
+    // "now" (see showTaskResult / audit §6.6).
+    QString resultStamp(const QJsonObject &task) const;
     // Event log tab: server-side events (beacon check-ins/connections,
     // task lifecycle, listener/payload changes, operator logins, the
     // client's own connection state) — the server's log, kept apart from
@@ -216,19 +290,25 @@ private:
     void recordServerEvent(const QJsonObject &event);
     void appendEventLog(const QString &time, const QString &category,
                         const QString &label, const QString &agentId,
-                        const QString &details, bool bad = false);
+                        const QString &details, bool bad = false,
+                        const QString &dedupKey = QString());
     void setEventRow(int row, const EventEntry &entry);
     void renderEventLog();
     void clearEventLog();
     void updateCommandPrompt();
     // Parses and dispatches one command line (the typed-bar path; the
     // quick actions ride it too so history/echo/rendering stay identical).
-    void runCommandLine(const QString &line);
+    // *agentId* empty = the current selection (see the public overload).
+    void runCommandLineImpl(const QString &line, const QString &agentId);
     // Maps one command line onto a task (type + args) — shared by
     // runCommandLine and the `timeloop` wrapper (its inner command rides
     // the same parser, so every task type works as a loop body). Usage
     // errors are said into *agentId*'s log and *type* stays empty (the
     // sentinel callers check); every branch that produces a task fills it.
+    // TRANSACTIONAL (audit §2.1): the body builds the task in locals and
+    // assigns the out-params only after the whole command validated, so
+    // an error return can never leave a partial type/args behind for the
+    // caller to dispatch.
     void parseCommand(const QString &line, const QString &agentId,
                       QString &type, QJsonObject &args);
     // The `timeloop` wrapper (docs/protocol.md "TimeLoop"): list/stop
@@ -244,9 +324,17 @@ private:
     // string arg when there is one, else the compact JSON minus the bulky
     // blob keys (data_b64) and the loop tag itself.
     static QString taskArgsSummary(const QJsonObject &args);
-    static QStringList tokenizeArgs(const QString &text);
+    static QStringList tokenizeArgs(const QString &text, bool *ok = nullptr);
+    // Quotes one path/name for a generated command line (embedded
+    // quotes/backslashes escaped the way tokenizeArgs reads them back).
+    static QString quoteCommand(const QString &text);
     bool eventFilter(QObject *watched, QEvent *event) override;
     void resizeEvent(QResizeEvent *event) override;
+    // Closing the main window closes every detached pane's floating
+    // window first (re-docking them), so File → Exit actually quits even
+    // with a pane floating (audit §6.8: the parentless top-level window
+    // kept the application alive).
+    void closeEvent(QCloseEvent *event) override;
     QString selectedAgentId() const;
     QString selectedTaskId() const;
     QString selectedListenerId() const;
@@ -256,6 +344,10 @@ private:
     // the table's columns elide: sleep technique/mask, transport, debug,
     // kill date, build log, ...).
     void showPayloadDetails(const QJsonObject &payload);
+    // The Docs menu's dialog (DocsDialog): *topic* addresses its topic
+    // list (DocsDialog::Topic) — "How Halite works..." opens the
+    // overview, "Command reference..." jumps straight to the table.
+    void showDocs(int topic);
     // Hosting cache upkeep: applies one update (announce = say it in the
     // console; the ws echo skips that — the Event log row already
     // covers it) and refreshes the Payloads-tab status label.
@@ -295,6 +387,11 @@ private:
         QString commandWord;  // "bof" / "dotnet" — selection debug prefix
         QString runHint;      // the debug line's run-with clause, %1 = id
         QString recordNoun;   // "object" / "file" — delete-confirmation prose
+        qint64 maxBytes = 0;  // client-side upload cap, checked BEFORE the
+                              // file is read+encoded (audit §5.2): the BOF
+                              // cap mirrors the server's 1 MiB; .NET has no
+                              // server cap, so the bound only keeps a
+                              // gigantic pick from exhausting the client.
         std::function<void(const QString &, const QByteArray &)> upload;
         std::function<void(qint64)> remove;
         std::function<QString(const QJsonObject &)> runCommand;
@@ -305,9 +402,9 @@ private:
     // table-only helpers — BOFs show five columns and Dotnet adds its
     // .net version column — the rest drive the guards, dialogs and
     // console lines through the descriptor.
-    static void populateArtifactTable(QTableWidget *table,
-                                      const QJsonArray &records,
-                                      bool includeDotnetVersion = false);
+    void populateArtifactTable(QTableWidget *table,
+                               const QJsonArray &records,
+                               bool includeDotnetVersion = false);
     static QJsonObject selectedArtifactRecord(QTableWidget *table);
     void uploadArtifact(const ArtifactLibrary &lib);
     void runSelectedArtifact(const ArtifactLibrary &lib);
@@ -334,10 +431,43 @@ private:
     // differ on purpose (see the definitions).
     void cleanupAgentDeletion(const QString &agentId);
     void cleanupListenerDeletion(const QString &listenerId);
+    // Synchronous artifact-row cleanup shared by the payload/BOF/.NET
+    // deletion handlers (audit §3.4): drops the cached record and clears
+    // the table's selection when it pointed at the deleted row, so the
+    // row actions cannot keep operating on a deleted record until the
+    // scheduled refresh lands.
+    void cleanupArtifactRow(QTableWidget *table, QJsonArray &cache,
+                            qint64 recordId);
+    // Compares a BOF/.NET upload confirmation's server-computed sha256
+    // against the local bytes' digest recorded at upload time (audit
+    // §5.3): a mismatch is a corrupt transfer and must not ride a
+    // success line. *what* names the resource for the message.
+    void verifyUploadHash(const QString &what, const QString &name,
+                          const QString &serverSha256);
     // Drops every cached per-agent scrap for an implant that is gone
     // (console buffer, working directory, pending dispatch matches, and
     // the Files/Processes/Screenshots/Downloads tabs' per-agent state).
     void forgetAgent(const QString &agentId);
+    // Reconnect reconciliation (audit §1.4): the hub has no replay
+    // cursor, so every current-state resource is re-fetched when the
+    // hub comes back after a drop; the audit history is re-seeded with
+    // dedup (see EventEntry::dedupKey).
+    void resyncAfterReconnect();
+    // Fresh-session state for a login against a DIFFERENT server origin
+    // (audit §1.4: caches and the rehydration set must not mix two
+    // servers' state): every list cache, per-agent scrap, the console
+    // buffers, the event log and the dispatch queue are cleared.
+    void resetSessionState();
+    // Recolours/rewrites the status-bar connection label from the live
+    // hub state plus the last REST health (the old label only ever
+    // showed the WebSocket's, so it stayed green while REST was
+    // unauthorized — audit §6.9).
+    void updateConnLabel();
+    // One client-side Event log row (saves, upload validation
+    // failures): the persistent record the console-only lines were
+    // missing (audit §6.9). *bad* renders it in the theme's red.
+    void recordClientEvent(const QString &label, const QString &details,
+                           bool bad = false);
 
     // Status line (left-anchored, plain widgets): cached collection counts,
     // the connection string, payload-hosting state, plus the transient-message
@@ -349,9 +479,30 @@ private:
     QLabel *m_statusMessage = nullptr;    // transient messages, left-anchored
     QString m_statusMessageText;          // untruncated text for resize elision
     QTimer m_statusClearTimer;            // hides the message label after its timeout
-    QString m_host; // login URL's host, empty until the first login
-    int m_port = 0;
-    QString m_apiToken; // key the login handed out
+    // The FULL normalized server origin (scheme + host + port + path
+    // prefix — serverurl::parseServerUrl's output): the REST client and
+    // the WebSocket are both built from it, so https stays https end to
+    // end (audit §1.1). Empty until the first login.
+    QUrl m_baseUrl;
+    QString m_username;   // login account, for the connection label
+    QString m_apiToken;   // key the login handed out
+    bool m_restError = false; // last REST call failed auth/transport: the
+                              // connection label says so even while the
+                              // event hub is green (audit §6.9)
+    bool m_hubWasConnected = false; // a hub-up happened since the last
+                                    // drop (the red blip at the start of
+                                    // a connect attempt must not arm the
+                                    // reconnect resync)
+    bool m_hubConnectedFlag = false; // the hub's live state, mirrored for
+                                     // the connection label's colour
+    bool m_resyncPending = false; // the hub dropped after a successful
+                                  // connect: the next reconnect must
+                                  // reconcile every current-state list
+                                  // (audit §1.4)
+    bool m_seedingEvents = false; // history fetch in flight: live events
+                                  // queue behind it instead of racing the
+                                  // seed (audit §1.4)
+    QList<EventEntry> m_seededLiveEvents;
 
     // Agents tab (first tab; detachable like every other tab)
     QWidget *m_agentsPane = nullptr;
@@ -370,6 +521,11 @@ private:
     QPushButton *m_clearEventLogButton = nullptr;
     static constexpr int kEventLogEntries = 2000;
     QList<EventEntry> m_eventLog;
+    // Server/event identities of the buffered rows (audit §1.4): a
+    // reconnect's history re-seed skips rows the buffer already holds,
+    // so repeated File -> Connect clicks cannot duplicate the log.
+    // Evicted rows drop their key with them.
+    QSet<QString> m_eventKeys;
 
     // Jobs tab + console
     QTableWidget *m_tasksTable = nullptr;
@@ -393,14 +549,34 @@ private:
     QHash<QString, QString> m_agentCwd;
     QStringList m_commandHistory; // newest first
     int m_historyPos = -1; // -1 = editing a fresh (not-from-history) line
+    // Listener creation with "enabled" unchecked (audit §6.13): the
+    // client remembers the intent and issues the disabling PATCH as soon
+    // as the created record arrives — a safety net for an older server
+    // whose create path lands the row enabled (the current one honours
+    // the field and leaves a disabled listener UNBOUND). Empty = no
+    // intent pending.
+    bool m_pendingListenerDisabled = false;
+    // sha256 of the bytes handed to a BOF/.NET upload, keyed by the
+    // stored name: the upload confirmation's server-computed digest is
+    // compared against it (audit §5.3 — a corrupt transfer used to ride
+    // a success line).
+    QHash<QString, QString> m_uploadHashes;
 
-    // Commands typed into the bar, in flight: matched back to the server's
-    // task events by (agent, type, args) so their output renders in the
-    // console without the task-table chrome.
+    // Commands typed into the bar, in flight: matched back to the
+    // server's task events so their output renders in the console
+    // without the task-table chrome. CORRELATION (audit §2.2): the
+    // entry records the task id the creation reply handed out, and
+    // completion matching prefers that exact id over the loose
+    // (agent, type, args) comparison — two operators running the same
+    // command on one implant (or a direct command and a TimeLoop body)
+    // can no longer consume each other's entries. taskId stays 0 until
+    // the creation reply/announcement identifies it; a failed creation
+    // rolls the entry back (taskCreateFailed).
     struct ConsoleDispatch {
         QString agentId;
         QString type;
         QJsonObject args;
+        qint64 taskId = 0;
     };
     QList<ConsoleDispatch> m_consoleDispatches;
 
@@ -416,6 +592,10 @@ private:
     QTabWidget *m_rightTabs = nullptr;
     QList<QWidget *> m_tabOrder; // Includes slots for floating pages.
     QWidget *m_pressedTab = nullptr;
+    // Per-strip row-change tracking: a currentCellChanged that only
+    // moved the COLUMN within the same row must not re-trigger the
+    // row's detail fetch / console line (audit §7.4).
+    QHash<QTableWidget *, int> m_lastRows;
 
     // View-menu toggles, one per tab (both strips). Everything needed to
     // re-dock a closed tab at its original slot lives here: the page, its
@@ -451,6 +631,15 @@ private:
     QPushButton *m_generatePayloadButton = nullptr;
     QPushButton *m_downloadPayloadButton = nullptr;
     QPushButton *m_deletePayloadButton = nullptr;
+    // loaders tab (stored, editable loader templates — Crinja/Jinja text
+    // rendered around a bin payload at download/hosting time)
+    QTableWidget *m_loadersTable = nullptr;
+    QPushButton *m_refreshLoadersButton = nullptr;
+    QPushButton *m_addLoaderButton = nullptr;
+    QPushButton *m_editLoaderButton = nullptr;
+    QPushButton *m_deleteLoaderButton = nullptr;
+    QJsonArray m_loaders;         // cached template rows (metadata only)
+    QJsonArray m_loaderVariables; // template variable docs for the editor
     // Payload hosting (docs/protocol.md "Payload hosting"): the settings
     // button + at-a-glance status label on the payloads tab, and the
     // cached settings object (enabled/port/path/token plus the live
@@ -475,6 +664,11 @@ private:
     // eventFilter's Close handling (WA_DeleteOnClose destroys the window
     // after the callback re-parented the pane back).
     QHash<QWidget *, std::function<void()>> m_detachedPanes;
+    // Reverse index (floating window per pane): the View menu's re-dock
+    // closes the pane's floating window first, so re-docking a floating
+    // page never leaves an empty window whose later close would run the
+    // reattach callback a second time (audit §6.8).
+    QHash<QWidget *, QWidget *> m_detachedOwners;
 
     ApiClient m_api;
     WsClient m_ws;
@@ -491,6 +685,10 @@ private:
     QSet<QString> m_rehydrated;
     QJsonArray m_agents;    // cached rows: Listener column name resolution
     QJsonArray m_listeners; // cached rows: generate dialog + agent detail names
+    // Server-provided bind-address list (GET /api/v1/bind-addresses): the
+    // ListenerDialog/HostingDialog bind dropdowns' source of truth. Empty
+    // until it lands (the dialogs fall back to the static pair).
+    QStringList m_bindAddresses;
     QString m_selectedListenerId;
     QJsonArray m_payloads; // cached rows: inject dialog's payload picker
     QJsonArray m_bofs;     // cached rows: `bof <name>` command resolution

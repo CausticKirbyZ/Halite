@@ -12,8 +12,15 @@ bool saveBytesToFile(const QString &path, const QByteArray &bytes, QString *erro
         *error = QStringLiteral("could not write %1: %2").arg(path, file.errorString());
         return false;
     }
-    if (file.write(bytes) != bytes.size()) {
-        *error = QStringLiteral("could not write %1: short write").arg(path);
+    const qint64 written = file.write(bytes);
+    if (written != bytes.size()) {
+        // Name the underlying write error too (audit §5.3: a bare
+        // "short write" hid why — full disk, quota, …).
+        *error = QStringLiteral("could not write %1: short write (%2 of %3 bytes: %4)")
+                     .arg(path)
+                     .arg(written)
+                     .arg(bytes.size())
+                     .arg(file.errorString());
         return false;
     }
     if (!file.commit()) {

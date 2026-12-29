@@ -61,8 +61,9 @@ listeners:            # created when the name is new, re-applied otherwise
     sleep: 30         # seconds (default 30)
     jitter: 20        # percent (default 20)
     enabled: true
-    kind: http        # http (default), tcp or dns
+    kind: http        # http (default), tcp, dns or smb
     domain: null      # dns listeners require a domain
+    pipe_path: null   # smb listeners require a local/remote pipe path
 webhooks:             # event POST endpoints (Discord-style), upserted by
   - name: discord     # name; url/events/template/enabled re-applied exactly
     url: https://discord.com/api/webhooks/000000/xxxx
@@ -74,8 +75,10 @@ webhooks:             # event POST endpoints (Discord-style), upserted by
 ## Listeners
 
 Alongside the main port (which always serves the API and check-ins as a
-bypass), each listener binds its own raw socket for implant check-ins.
-Listener-first payload generation: `POST /api/v1/listeners/:id/payloads`
+bypass), socket-backed listeners bind their own raw socket for implant
+check-ins. SMB listeners are pivot-only endpoint carriers and bind no socket;
+their `pipe_path` configures the parent/child named-pipe leg. Listener-first
+payload generation: `POST /api/v1/listeners/:id/payloads`
 creates the attributed agent and queues its build in one call. Disabled
 listeners reject new payloads (409) and check-ins (403); bind failures are
 reported on the event hub instead of aborting startup. Full rules in

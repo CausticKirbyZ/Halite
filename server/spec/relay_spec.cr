@@ -183,6 +183,70 @@ describe "Halite pivot relay" do
     client.delete("/api/v1/listeners/#{listener_id}", headers)
   end
 
+  it "attributes a relayed registration to the parent's listener, not the payload's" do
+    client = api_client
+    headers = auth_headers
+
+    # The documented pivot flow: the child payload is generated from an
+    # ENDPOINT-CARRIER listener (the phantom at the parent's pivot
+    # address), while the parent beacons on its OWN listener socket —
+    # the registration must land attributed to the PARENT's listener
+    # instead of being rejected on the payload's build-time attribution.
+    response = client.post("/api/v1/listeners", headers,
+      %({"name":"spec-pivot-parent-lis","host":"127.0.0.1","port":#{Halite::TEST_LISTENER_PORT},"sleep":60,"jitter":5}))
+    response.status_code.should eq 201
+    parent_listener_id = JSON.parse(response.body)["listener"]["id"].as_s
+
+    response = client.post("/api/v1/listeners", headers,
+      %({"name":"spec-pivot-carrier","host":"127.0.0.1","port":#{Halite::TEST_LISTENER_PORT2},"sleep":30,"jitter":10,"kind":"tcp"}))
+    response.status_code.should eq 201
+    carrier_id = JSON.parse(response.body)["listener"]["id"].as_s
+
+    # A payload on the carrier listener: the child registers with its id.
+    response = client.post("/api/v1/listeners/#{carrier_id}/payloads", headers, %({}))
+    response.status_code.should eq 202
+    payload_id = JSON.parse(response.body)["payload"]["id"].as_i64
+    wait_for_payload(client, headers, payload_id)
+
+    parent = Halite.provision_agent("pivot-lis-parent", parent_listener_id)
+    child_frame = implant_checkin_body(payload_id: payload_id,
+      os_info: JSON::Any.new({"hostname" => JSON::Any.new("RELAY-LIS-CHILD")}))
+    body = implant_checkin_body(agent_id: parent.id, key: parent.key,
+      relays: [{5_i64, child_frame}])
+    # The parent's check-in rides its OWN listener's socket.
+    response = HTTP::Client.post(
+      "http://127.0.0.1:#{Halite::TEST_LISTENER_PORT}/api/v1/implant/checkin",
+      implant_headers(parent.key), body)
+    response.status_code.should eq 200
+    info = parse_implant_reply(response.body)
+    info.error.should be_nil
+    nested = parse_implant_reply(info.relays[0].frame)
+    nested.error.should be_nil # the carrier attribution no longer rejects
+    child_id = nested.agent_id.not_nil!
+    child_key = nested.key.not_nil!
+
+    # The fresh agent belongs to the parent's listener, NOT the carrier.
+    response = client.get("/api/v1/agents/#{child_id}", headers)
+    agent = JSON.parse(response.body)["agent"]
+    agent["parent_agent_id"].raw.should_not be_nil
+    agent["parent_agent_id"].as_s.should eq parent.id
+    agent["listener_id"].as_s.should eq parent_listener_id
+
+    # ... so the child's NEXT relayed check-in passes the established-
+    # agent gate (its attribution matches the parent's socket).
+    body2 = implant_checkin_body(agent_id: parent.id, key: parent.key,
+      relays: [{6_i64, implant_checkin_body(agent_id: child_id, key: child_key)}])
+    response = HTTP::Client.post(
+      "http://127.0.0.1:#{Halite::TEST_LISTENER_PORT}/api/v1/implant/checkin",
+      implant_headers(parent.key), body2)
+    response.status_code.should eq 200
+    info2 = parse_implant_reply(response.body)
+    parse_implant_reply(info2.relays[0].frame).error.should be_nil
+
+    client.delete("/api/v1/listeners/#{parent_listener_id}", headers)
+    client.delete("/api/v1/listeners/#{carrier_id}", headers)
+  end
+
   it "relays chunked uploads transparently and validates pivot task args" do
     client = api_client
     headers = auth_headers

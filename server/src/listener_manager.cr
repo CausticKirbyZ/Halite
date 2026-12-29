@@ -1,4 +1,5 @@
 require "http/server"
+require "log"
 require "socket"
 require "./models"
 
@@ -14,6 +15,13 @@ module Halite
   # lives on the main (Kemal) port, which stays legacy-only.
   class ListenerHandler
     include HTTP::Handler
+
+    # Ceiling on a listener request body: generous headroom over the
+    # 4 MiB upload/download payload caps, bounding the memory a bogus
+    # Content-Length can drive BEFORE any body byte is retained (the
+    # RawTcpHandler::MAX_BODY precedent; the main port's JSON bodies are
+    # capped by Kemal's max_request_body_size).
+    MAX_BODY = 16 * 1024 * 1024
 
     def initialize(@listener_id : String)
     end
@@ -35,7 +43,23 @@ module Halite
 
       body_io = request.body
       body = IO::Memory.new
-      IO.copy(body_io, body) if body_io
+      if body_io
+        # Bounded copy: check the accumulated size as it arrives so a
+        # huge declared/actual body cannot exhaust memory before the
+        # route is even validated. NB: IO#read(slice) returns 0 at EOF
+        # (NOT nil — and 0 is truthy), so the loop must compare it.
+        buffer = Bytes.new(64 * 1024)
+        while (n = body_io.read(buffer)) && n > 0
+          body.write buffer[0, n]
+          if body.bytesize > MAX_BODY
+            response.content_type = "application/json"
+            response.status_code = 413
+            response.print(%({"error":"request body too large"}))
+            response.close
+            return
+          end
+        end
+      end
       body_slice = body.to_slice
 
       profile = listener.profile
@@ -117,14 +141,27 @@ module Halite
     # upload/download payload caps, bounding allocation before any body
     # byte has arrived (a bogus length must not drive unbounded memory).
     MAX_BODY = 16 * 1024 * 1024
+    # Per-connection read/write deadline: a slowloris-style client must
+    # not pin a fiber/descriptor forever (a real exchange is
+    # milliseconds; anything longer is a stalled peer).
+    IO_TIMEOUT = 30.seconds
+    # Concurrent connection cap: bounds the fibers/descriptors a flood of
+    # idle connections can consume; over the cap, connections are dropped
+    # (the implant retries the whole check-in).
+    MAX_CONNECTIONS = 256
 
     def initialize(@listener_id : String)
     end
 
     # Serves one connection: read the check-in, answer, let the caller close.
-    # A half-written exchange raises IO::EOFError/IO::Error — the implant
-    # retries the whole check-in, so dropping the connection is fine.
+    # A half-written exchange raises IO::EOFError/IO::Error/IO::TimeoutError
+    # — the implant retries the whole check-in, so dropping the connection
+    # is fine.
     def handle(socket : TCPSocket) : Nil
+      # Deadlines on both directions (see IO_TIMEOUT).
+      socket.read_timeout = IO_TIMEOUT
+      socket.write_timeout = IO_TIMEOUT
+
       listener = Halite.store.listener(@listener_id)
       # Disabled (or deleted): close after accept, no reply.
       return if listener.nil? || !listener.enabled
@@ -234,6 +271,11 @@ module Halite
   class ListenerManager
     def initialize
       @mutex = Mutex.new
+      # Serializes the close/rebind lifecycles (sync/stop/stop_all) so
+      # concurrent toggles cannot interleave a close and a bind of the
+      # same listener (transient bind errors / wrong running state
+      # otherwise). Always taken AROUND @mutex, never the reverse.
+      @lifecycle = Mutex.new
       @listeners = {} of String => BoundListener
       @bind_errors = {} of String => String
     end
@@ -250,21 +292,27 @@ module Halite
     # Reconciles one listener after a CRUD operation: closes any existing
     # socket, then rebinds when the listener is enabled.
     def sync(listener : Listener) : Nil
-      close_socket(listener.id)
-      bind(listener) if listener.enabled
+      @lifecycle.synchronize do
+        close_socket(listener.id)
+        bind(listener) if listener.enabled
+      end
     end
 
     # Closes a listener's socket and forgets its bind error (disable/delete).
     def stop(id : String) : Nil
-      close_socket(id)
-      @mutex.synchronize { @bind_errors.delete(id) }
+      @lifecycle.synchronize do
+        close_socket(id)
+        @mutex.synchronize { @bind_errors.delete(id) }
+      end
     end
 
     def stop_all : Nil
-      @mutex.synchronize do
-        @listeners.each_value(&.close)
-        @listeners.clear
-        @bind_errors.clear
+      @lifecycle.synchronize do
+        @mutex.synchronize do
+          @listeners.each_value(&.close)
+          @listeners.clear
+          @bind_errors.clear
+        end
       end
     end
 
@@ -280,8 +328,17 @@ module Halite
       case listener.kind
       when "dns" then bind_dns(listener)
       when "tcp" then bind_tcp(listener)
+      when "smb" then bind_smb(listener)
       else            bind_http(listener)
       end
+    end
+
+    # SMB is an endpoint carrier, not a server socket. In particular, do not
+    # let the generic else branch turn it into an HTTP listener: the child
+    # reaches the parent over the named pipe and the server sees only the
+    # parent's relayed frames.
+    private def bind_smb(listener : Listener) : Nil
+      @mutex.synchronize { @bind_errors.delete(listener.id) }
     end
 
     private def bind_http(listener : Listener) : Nil
@@ -305,15 +362,50 @@ module Halite
     end
 
     private def bind_tcp(listener : Listener) : Nil
-      server = TCPServer.new(listener.host, listener.port)
+      server =
+        begin
+          # TCPServer binding happens here, so a port conflict raises
+          # synchronously and can be recorded against the listener
+          # (mirrors bind_http/bind_dns: a bind failure never aborts
+          # startup or a CRUD request).
+          TCPServer.new(listener.host, listener.port)
+        rescue ex
+          record_bind_error(listener, ex)
+          return
+        end
       register(listener.id, BoundListener.new(tcp: server))
       spawn do
         handler = RawTcpHandler.new(listener.id)
+        # Connection cap bookkeeping (RawTcpHandler::MAX_CONNECTIONS):
+        # over the cap, connections are dropped — the implant retries.
+        conns_mutex = Mutex.new
+        conns = 0
         begin
           loop do
             socket = server.accept?
             break if socket.nil?
-            spawn serve_tcp_connection(socket, handler)
+            accepted = conns_mutex.synchronize do
+              if conns >= RawTcpHandler::MAX_CONNECTIONS
+                false
+              else
+                conns += 1
+                true
+              end
+            end
+            unless accepted
+              begin
+                socket.close
+              rescue
+              end
+              next
+            end
+            spawn do
+              begin
+                serve_tcp_connection(socket, handler)
+              ensure
+                conns_mutex.synchronize { conns -= 1 }
+              end
+            end
           end
         rescue IO::Error
           # Socket closed (disabled/deleted/rebound) while accepting.
@@ -322,11 +414,13 @@ module Halite
     end
 
     # One raw-TCP exchange on its own fiber: serve, then close. Exceptions
-    # are swallowed — a dropped connection just costs the implant its retry.
+    # are swallowed — a dropped connection just costs the implant its
+    # retry.
     private def serve_tcp_connection(socket : TCPSocket, handler : RawTcpHandler) : Nil
       handler.handle(socket)
     rescue IO::Error | IO::EOFError
-      # Half-open exchange or a bogus declared length: drop it.
+      # Half-open exchange, a bogus declared length or a stalled peer
+      # (IO timeout): drop it.
     ensure
       begin
         socket.close
@@ -335,8 +429,8 @@ module Halite
     end
 
     private def bind_dns(listener : Listener) : Nil
-      udp = UDPSocket.new
       begin
+        udp = UDPSocket.new
         udp.bind(listener.host, listener.port)
       rescue ex
         record_bind_error(listener, ex)
@@ -344,15 +438,29 @@ module Halite
       end
       register(listener.id, BoundListener.new(udp: udp))
       spawn do
-        # 1500 bytes covers a full-size query (sid + seq + 3*63 data chars +
-        # zone) with room for the echoed question in the reply.
-        buffer = Bytes.new(1500)
+        # Datagram ceiling for the LARGEST legal query: profile validation
+        # allows 8 prefix labels x 64 bytes, a 32+1 sid label, a seq label
+        # (up to 63 digits), 16 data labels x 64 bytes and a <=127-char
+        # zone (<= ~254 bytes as labels), plus the 12-byte header and
+        # QTYPE/QCLASS — ~1.9 KiB worst case. The old 1500-byte buffer
+        # truncated maximum-shaped profiles' queries (the implant then
+        # retried forever).
+        buffer = Bytes.new(4096)
         begin
           loop do
             size, remote = udp.receive(buffer)
             next if size <= 0
-            reply = Halite.handle_datagram(buffer[0, size], remote.address, listener.id)
-            udp.send(reply, remote) if reply
+            # Per-datagram boundary: no single malformed packet may retire
+            # the persistent loop — a fiber dying here would leave the
+            # socket bound but silent (listening? still reports true)
+            # until rebind/delete/restart.
+            begin
+              reply = Halite.handle_datagram(buffer[0, size], remote.address,
+                listener.id, remote.port)
+              udp.send(reply, remote) if reply
+            rescue ex
+              Log.debug { "dns datagram error: #{ex.message}" }
+            end
           end
         rescue IO::Error
           # Socket closed (disabled/deleted/rebound) mid-loop.

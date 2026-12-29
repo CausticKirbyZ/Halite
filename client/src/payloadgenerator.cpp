@@ -4,6 +4,7 @@
 
 #include <QCheckBox>
 #include <QComboBox>
+#include <QDate>
 #include <QDialogButtonBox>
 #include <QFormLayout>
 #include <QLabel>
@@ -25,10 +26,21 @@ PayloadGeneratorDialog::PayloadGeneratorDialog(const QJsonArray &listeners,
     m_listenerCombo = new QComboBox;
     for (const QJsonValue &value : listeners) {
         const QJsonObject listener = value.toObject();
-        QString label = QStringLiteral("%1 — %2:%3")
-                            .arg(listener.value(QStringLiteral("name")).toString())
-                            .arg(listener.value(QStringLiteral("host")).toString())
-                            .arg(listener.value(QStringLiteral("port")).toInt());
+        QString label;
+        if (listener.value(QStringLiteral("kind")).toString() ==
+            QLatin1String("smb")) {
+            QString pipe = listener.value(QStringLiteral("pipe_path")).toString();
+            if (pipe.isEmpty()) {
+                pipe = listener.value(QStringLiteral("host")).toString();
+            }
+            label = QStringLiteral("%1 — %2")
+                        .arg(listener.value(QStringLiteral("name")).toString(), pipe);
+        } else {
+            label = QStringLiteral("%1 — %2:%3")
+                        .arg(listener.value(QStringLiteral("name")).toString())
+                        .arg(listener.value(QStringLiteral("host")).toString())
+                        .arg(listener.value(QStringLiteral("port")).toInt());
+        }
         if (!listener.value(QStringLiteral("enabled")).toBool()) {
             label += QStringLiteral(" [disabled]");
         }
@@ -40,6 +52,8 @@ PayloadGeneratorDialog::PayloadGeneratorDialog(const QJsonArray &listeners,
 
     m_endpointLabel = new QLabel;
     m_endpointLabel->setTextInteractionFlags(Qt::TextSelectableByMouse);
+    m_endpointLabel->setTextFormat(Qt::PlainText); // listener names are
+                                                     // not HTML-safe (§6.10)
     m_endpointLabel->setWordWrap(true);
     form->addRow(QString(), m_endpointLabel);
 
@@ -49,18 +63,17 @@ PayloadGeneratorDialog::PayloadGeneratorDialog(const QJsonArray &listeners,
     form->addRow(QStringLiteral("Architecture"), m_archCombo);
 
     m_artifactCombo = new QComboBox;
+    // ps1/hta are loader templates (Loaders tab), not payload artifacts:
+    // payload builds offer the standalone exe and the raw blob only.
     m_artifactCombo->addItem(QStringLiteral("exe — implant binary"),
                              QStringLiteral("exe"));
-    m_artifactCombo->addItem(QStringLiteral("ps1 — PowerShell dropper (exe embedded)"),
-                             QStringLiteral("ps1"));
     m_artifactCombo->addItem(QStringLiteral("bin — raw PIC blob (x64 only)"),
                              QStringLiteral("bin"));
     m_artifactCombo->setToolTip(QStringLiteral(
-        "exe and ps1 build the same implant binary; the ps1 option wraps it\n"
-        "in a self-contained PowerShell dropper script (base64-embedded)\n"
-        "that decodes and runs the implant on the target. bin is the raw\n"
+        "exe builds the standalone implant binary; bin is the raw\n"
         "position-independent blob for manual-map / reflective loaders\n"
-        "(x64 only - the server rejects other combinations)."));
+        "(x64 only - the server rejects other combinations). Loader\n"
+        "templates for ps1/hta live in the Loaders tab."));
     form->addRow(QStringLiteral("Artifact"), m_artifactCombo);
 
     m_sleepEdit = new QLineEdit;
@@ -117,7 +130,7 @@ PayloadGeneratorDialog::PayloadGeneratorDialog(const QJsonArray &listeners,
 
     m_nameEdit = new QLineEdit;
     m_nameEdit->setPlaceholderText(
-        QStringLiteral("empty = geode.exe / geode.ps1 (download file name)"));
+        QStringLiteral("empty = geode.exe / geode.bin (download file name)"));
     form->addRow(QStringLiteral("File name"), m_nameEdit);
 
     m_killDateEdit = new QLineEdit;
@@ -187,17 +200,44 @@ void PayloadGeneratorDialog::onListenerChanged(int index)
     QString status;
     if (!listener.value(QStringLiteral("enabled")).toBool()) {
         status = QStringLiteral("disabled — re-enable it to generate");
-    } else if (listener.contains(QStringLiteral("listening"))) {
+    } else if (listener.value(QStringLiteral("kind")).toString() !=
+                   QLatin1String("smb") &&
+               listener.contains(QStringLiteral("listening"))) {
         status =
             listener.value(QStringLiteral("listening")).toBool()
                 ? QStringLiteral("socket up")
                 : QStringLiteral("socket down");
     }
-    m_endpointLabel->setText(
-        QStringLiteral("callback: %1:%2%3")
-            .arg(listener.value(QStringLiteral("host")).toString())
-            .arg(listener.value(QStringLiteral("port")).toInt())
-            .arg(status.isEmpty() ? QString() : QStringLiteral(" (%1)").arg(status)));
+    if (listener.value(QStringLiteral("kind")).toString() ==
+        QLatin1String("smb")) {
+        QString pipe = listener.value(QStringLiteral("pipe_path")).toString();
+        if (pipe.isEmpty()) {
+            pipe = listener.value(QStringLiteral("host")).toString();
+        }
+        m_endpointLabel->setText(
+            QStringLiteral("pipe: %1%2")
+                .arg(pipe)
+                .arg(status.isEmpty() ? QString() : QStringLiteral(" (%1)").arg(status)));
+    } else {
+        // A wildcard listener host is baked into the payload as the callback
+        // address (audit §6.2): warn right where the operator picks the
+        // listener, before the build queues.
+        const QString callbackHost = listener.value(QStringLiteral("host")).toString();
+        if (callbackHost == QLatin1String("0.0.0.0") ||
+            callbackHost == QLatin1String("::")) {
+            if (!status.isEmpty()) {
+                status += QStringLiteral("; ");
+            }
+            status += QStringLiteral("WARNING: callback host is the bind wildcard "
+                                     "%1 — payloads will dial %1, which is not "
+                                     "reachable on a target").arg(callbackHost);
+        }
+        m_endpointLabel->setText(
+            QStringLiteral("callback: %1:%2%3")
+                .arg(callbackHost)
+                .arg(listener.value(QStringLiteral("port")).toInt())
+                .arg(status.isEmpty() ? QString() : QStringLiteral(" (%1)").arg(status)));
+    }
     // Prefill from the listener; empty fields would inherit the same values
     // server-side, but showing them makes the effective config visible.
     m_sleepEdit->setText(QString::number(listener.value(QStringLiteral("sleep")).toInt(30)));
@@ -226,7 +266,7 @@ void PayloadGeneratorDialog::onArtifactChanged(int index)
     }
     m_nameEdit->setPlaceholderText(bin
         ? QStringLiteral("empty = geode.bin (download file name)")
-        : QStringLiteral("empty = geode.exe / geode.ps1 (download file name)"));
+        : QStringLiteral("empty = geode.exe (download file name)"));
 }
 
 void PayloadGeneratorDialog::onGenerateClicked()
@@ -269,8 +309,10 @@ void PayloadGeneratorDialog::onGenerateClicked()
         }
     }
 
-    // Mirror the server's kill-date validation (format + year range; the
-    // server additionally rejects impossible calendar dates like Feb 30).
+    // Mirror the server's kill-date validation (format + year range +
+    // the calendar itself — QDate rejects Feb 30 and friends here, so
+    // an impossible date is caught inline instead of by a later server
+    // error, audit §6.4).
     const QString killDate = m_killDateEdit->text().trimmed();
     if (!killDate.isEmpty()) {
         static const QRegularExpression isoDate(
@@ -279,7 +321,13 @@ void PayloadGeneratorDialog::onGenerateClicked()
             showError(QStringLiteral("Kill date must be an ISO date (YYYY-MM-DD)."));
             return;
         }
-        const int year = killDate.left(4).toInt();
+        const QDate parsed = QDate::fromString(killDate, Qt::ISODate);
+        if (!parsed.isValid()) {
+            showError(QStringLiteral("Kill date is not a real calendar date "
+                                     "(%1).").arg(killDate));
+            return;
+        }
+        const int year = parsed.year();
         if (year < 2000 || year > 2100) {
             showError(QStringLiteral("Kill date year must be between 2000 and 2100."));
             return;

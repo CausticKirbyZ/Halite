@@ -5,7 +5,7 @@ set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_AUTOMOC ON)
 
-find_package(Qt6 REQUIRED COMPONENTS Widgets Network WebSockets)
+find_package(Qt6 REQUIRED COMPONENTS Widgets Network WebSockets Pdf PdfWidgets)
 
 # Everything except the entry point, shared by the production client and
 # the optional headless driver below (both link the same UI).
@@ -14,6 +14,8 @@ set(HALITE_CLIENT_SOURCES
     src/apiclient.h
     src/filesbrowser.cpp
     src/filesbrowser.h
+    src/serverurl.cpp
+    src/serverurl.h
     src/graphview.cpp
     src/graphview.h
     src/hostingdialog.cpp
@@ -22,12 +24,20 @@ set(HALITE_CLIENT_SOURCES
     src/wsclient.h
     src/listenerdialog.cpp
     src/listenerdialog.h
+    src/hostlanghighlighter.cpp
+    src/hostlanghighlighter.h
+    src/jinjahighlighter.cpp
+    src/jinjahighlighter.h
+    src/loadereditor.cpp
+    src/loadereditor.h
     src/logindialog.cpp
     src/logindialog.h
     src/mainwindow.cpp
     src/mainwindow.h
     src/downloadsviewer.cpp
     src/downloadsviewer.h
+    src/docsviewer.cpp
+    src/docsviewer.h
     src/payloadgenerator.cpp
     src/payloadgenerator.h
     src/profileeditor.cpp
@@ -79,8 +89,14 @@ if(HALITE_CLIENT_HEADLESS)
     )
 
     # Same icon resources as the production client (the agents table's
-    # beacon icons ride the screenshot runs).
-    qt_add_resources(halite_client_headless icons
+    # beacon icons ride the screenshot runs). The resource NAME differs
+    # from the production target's on purpose: qt_add_resources derives
+    # the generated .qrc / qrc_*.cpp file names from it, and two
+    # executables in one binary directory sharing the name "icons"
+    # registered the same custom-command output twice (duplicate-output
+    # errors / races with -DHALITE_CLIENT_HEADLESS=ON). The runtime
+    # resource paths (:/assets/...) are identical either way.
+    qt_add_resources(halite_client_headless icons_headless
         PREFIX "/"
         FILES assets/halite_client.svg
               assets/beacon_computer.svg
@@ -91,6 +107,8 @@ if(HALITE_CLIENT_HEADLESS)
         Qt6::Widgets
         Qt6::Network
         Qt6::WebSockets
+        Qt6::Pdf
+        Qt6::PdfWidgets
     )
 endif()
 
@@ -105,4 +123,6 @@ target_link_libraries(halite_client PRIVATE
     Qt6::Widgets
     Qt6::Network
     Qt6::WebSockets
+    Qt6::Pdf
+    Qt6::PdfWidgets
 )

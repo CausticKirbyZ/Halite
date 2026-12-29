@@ -32,3 +32,5 @@ dependencies:
     version: ~> 1.0
   crystalpe:
     github: CausticKirbyZ/CrystalPE
+  crinja:
+    github: straight-shoota/crinja

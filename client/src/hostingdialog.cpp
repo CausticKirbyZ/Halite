@@ -12,7 +12,7 @@
 #include <QSpinBox>
 #include <QVBoxLayout>
 
-HostingDialog::HostingDialog(QWidget *parent)
+HostingDialog::HostingDialog(QWidget *parent, const QStringList &bindAddresses)
     : QDialog(parent)
 {
     setModal(true);
@@ -29,13 +29,18 @@ HostingDialog::HostingDialog(QWidget *parent)
 
     m_bindCombo = new QComboBox;
     m_bindCombo->setEditable(true);
-    m_bindCombo->addItems({QStringLiteral("127.0.0.1"), QStringLiteral("0.0.0.0")});
+    // The server-provided list is the dropdown's source of truth; the
+    // static fallback covers a not-yet-loaded or failed fetch. The field
+    // stays editable either way — the list is a convenience, not a
+    // whitelist.
+    m_bindCombo->addItems(bindAddresses.isEmpty() ? fallbackBindAddresses()
+                                                  : bindAddresses);
     m_bindCombo->setCurrentText(QStringLiteral("127.0.0.1"));
     m_bindCombo->setToolTip(QStringLiteral(
         "Address the hosting socket binds to (independent of the main\n"
-        "server's bind). 127.0.0.1 = this machine only; 0.0.0.0 = all\n"
-        "interfaces, to serve over the network. Any other address the\n"
-        "server can bind can be typed in. Changing it rebinds the socket."));
+        "server's bind). The dropdown lists the bind addresses\n"
+        "the server reports (fetched on connect); a hostname or other\n"
+        "bind address can still be typed. Changing it rebinds the socket."));
     form->addRow(QStringLiteral("Bind"), m_bindCombo);
 
     m_portSpin = new QSpinBox;
@@ -96,6 +101,10 @@ HostingDialog::HostingDialog(QWidget *parent)
     // The factory leaves accepted() wiring to the dialog: OK validates
     // the fields and accepts only once they check out.
     connect(box, &QDialogButtonBox::accepted, this, &HostingDialog::onOkClicked);
+
+    // The example URL is longer than the other fields. Start wide enough
+    // that the read-only preview is usable without a manual resize.
+    resize(720, sizeHint().height());
 }
 
 void HostingDialog::setHosting(const QJsonObject &hosting, const QString &previewHost)
@@ -113,17 +122,25 @@ void HostingDialog::setHosting(const QJsonObject &hosting, const QString &previe
 
 void HostingDialog::updateUrlPreview()
 {
-    QString path = m_pathEdit->text().trimmed();
-    if (path.isEmpty()) {
-        path = QStringLiteral("/payloads");
+    // The preview shows EXACTLY what fields() will save (audit §6.13):
+    // the same trailing-slash normalization, and the token's raw bytes
+    // (the old preview trimmed it, so a credential with boundary
+    // whitespace previewed differently from what got stored).
+    QString path = m_pathEdit->text();
+    while (path.size() > 1 && path.endsWith(QLatin1Char('/'))) {
+        path.chop(1);
+    }
+    QString host = reachableHost();
+    if (host.contains(QLatin1Char(':')) && !host.startsWith(QLatin1Char('['))) {
+        host = QStringLiteral("[%1]").arg(host);
     }
     QString url = QStringLiteral("http://%1:%2%3?payload_id=<id>")
-                      .arg(reachableHost())
+                      .arg(host)
                       .arg(m_portSpin->value())
                       .arg(path);
-    const QString token = m_tokenEdit->text().trimmed();
+    const QString token = m_tokenEdit->text();
     if (!token.isEmpty()) {
-        url += QStringLiteral("&token=") + token;
+        url += QLatin1Char('&') + QStringLiteral("token=") + token;
     }
     m_urlPreview->setText(url);
 }
@@ -131,10 +148,10 @@ void HostingDialog::updateUrlPreview()
 QString HostingDialog::reachableHost() const
 {
     const QString bind = m_bindCombo->currentText().trimmed();
-    if (bind.isEmpty() || bind == QLatin1String("0.0.0.0") || bind == QLatin1String("::")) {
-        return m_previewHost;
-    }
-    return bind;
+    // Show the address the operator actually configured, including
+    // wildcard binds. The connected host is only a fallback for an empty
+    // field; substituting it for 0.0.0.0 made the preview appear stale.
+    return bind.isEmpty() ? m_previewHost : bind;
 }
 
 void HostingDialog::onOkClicked()
@@ -143,7 +160,7 @@ void HostingDialog::onOkClicked()
         showError(QStringLiteral("Bind address must not be empty."));
         return;
     }
-    const QString path = m_pathEdit->text().trimmed();
+    const QString path = m_pathEdit->text();
     if (path.isEmpty() || !path.startsWith(QLatin1Char('/')) || path.size() > 128 ||
         !QRegularExpression(QStringLiteral("^[A-Za-z0-9._/-]+$"))
               .match(path)
@@ -151,6 +168,20 @@ void HostingDialog::onOkClicked()
         showError(QStringLiteral("URL path must start with / and may only "
                                  "contain letters, digits, dot, slash, dash, "
                                  "underscore (max 128 characters)."));
+        return;
+    }
+    // A wildcard bind with no token exposes the surface to everyone who
+    // can reach the port (audit §6.13): the server accepts the
+    // combination, so make the operator confirm it explicitly.
+    const QString bind = m_bindCombo->currentText().trimmed();
+    if ((bind == QLatin1String("0.0.0.0") || bind == QLatin1String("::")) &&
+        m_tokenEdit->text().isEmpty() &&
+        !confirmDestructive(
+            this, QStringLiteral("Open payload hosting"),
+            QStringLiteral("Bind on %1 with an EMPTY token: anyone who can "
+                           "reach the port can download the built payloads. "
+                           "Continue?")
+                .arg(bind))) {
         return;
     }
     accept();
@@ -172,12 +203,18 @@ QJsonObject HostingDialog::fields() const
     fields.insert(QStringLiteral("port"), m_portSpin->value());
     // Mirror the server's normalization: trailing slashes are dropped
     // (the leading "/" stays), so the cached settings match what the
-    // handler matches against.
-    QString path = m_pathEdit->text().trimmed();
+    // handler matches against. The preview applies the SAME
+    // normalization (audit §6.13: the old preview showed the raw
+    // entered path, so "/drop/" previewed a URL that 404'd after save).
+    QString path = m_pathEdit->text();
     while (path.size() > 1 && path.endsWith(QLatin1Char('/'))) {
         path.chop(1);
     }
     fields.insert(QStringLiteral("path"), path);
-    fields.insert(QStringLiteral("token"), m_tokenEdit->text().trimmed());
+    // The token's BYTES ride unchanged (audit §6.13): the server does
+    // not trim it and treats only the empty string as open access, so
+    // trimming here turned a whitespace-bounded credential into a
+    // different one — or, whitespace-only, into open access.
+    fields.insert(QStringLiteral("token"), m_tokenEdit->text());
     return fields;
 }

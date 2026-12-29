@@ -323,7 +323,7 @@ describe Halite::ServerConfigFile do
 
     it "rejects bad hosts and kinds" do
       expect_raises(ArgumentError, /host may only contain/) { Halite::ServerConfigFile.new(listeners: [entry(name: "n", port: 1, host: "bad host")]).validate! }
-      expect_raises(ArgumentError, /kind must be http, tcp or dns/) { Halite::ServerConfigFile.new(listeners: [entry(name: "n", port: 1, kind: "quic")]).validate! }
+      expect_raises(ArgumentError, /kind must be http, tcp, dns or smb/) { Halite::ServerConfigFile.new(listeners: [entry(name: "n", port: 1, kind: "quic")]).validate! }
     end
 
     it "requires a valid domain for dns listeners" do

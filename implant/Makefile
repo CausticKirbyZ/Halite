@@ -32,7 +32,7 @@ SRC = src/main.c src/util.c src/wire.c src/pic_api.c src/pic_alloc.c src/pic_fmt
       src/pic_mem.c src/sleep.c src/sleep_mask.c src/sleep_cipher.c src/sleep_rop.c \
       src/transport.c \
       src/profile.c src/wirecrypt.c \
-      src/http.c src/tcp.c src/dns.c \
+      src/http.c src/tcp.c src/dns.c src/smb.c src/transport_smb.c \
       src/tasks.c src/keylog.c src/pivot.c src/bof.c src/dotnet.c src/token.c
 OBJ = $(SRC:src/%.c=$(BUILD)/%.o)
 
@@ -98,14 +98,22 @@ boftest: $(BUILD)/boftest.exe
 $(OUT): $(OBJ)
 	$(CC) $(CFLAGS) -nostdlib -Wl,-e,exe_entry -o $@ $^ $(LDLIBS)
 
-# Every object includes pic_api.h, which pulls in the generated pic_hash.h -
-# it is a real prerequisite of all compile rules (a new salt regenerates it;
-# the builder wipes the build dir per payload, so a fresh salt always does).
+# Compiler-generated header dependencies (-MMD -MP): every object gets a
+# .d sibling listing its real headers. The hand-maintained prerequisite
+# lists this replaces had drifted (main.o was missing pic_fmt.h /
+# pivot.h / profile.h, tasks.o pivot.h, the wire/transport objects
+# pic_alloc.h, the sleep objects util.h, ...), so a header edit could
+# leave stale objects linked into the binary. pic_hash.h stays an
+# explicit prerequisite of both compile rules (a new salt regenerates
+# it; the builder wipes the build dir per payload, so a fresh salt
+# always does).
+DEPFLAGS = -MMD -MP -MF $(@:.o=.d)
+
 $(BUILD)/%.o: src/%.c $(PIC_HASH_HDR) | $(BUILD)
-	$(CC) $(CPPFLAGS) $(CFLAGS) -c -o $@ $<
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(DEPFLAGS) -c -o $@ $<
 
 $(PIC_BUILD)/%.o: src/%.c $(PIC_HASH_HDR) | $(PIC_BUILD)
-	$(CC) $(CPPFLAGS) $(PIC_CFLAGS) -c -o $@ $<
+	$(CC) $(CPPFLAGS) $(PIC_CFLAGS) $(DEPFLAGS) -c -o $@ $<
 
 # Build-time hash/string constants: host build of mkhash over the shared
 # name list, run with the build salt.
@@ -156,32 +164,6 @@ clean:
 	# even when BUILD points at its default (or somewhere else).
 	rm -rf $(BUILD) $(PIC_BUILD) build-x86
 
-# Header dependencies (crude but effective; regenerate with: make deps).
-# The generated $(GEN)/pic_hash.h and src/api_names.def are prerequisites of
-# the compile pattern rules above, so objects rebuild when either changes.
-# Each rule lists BOTH object trees: the pattern rules only track the
-# shared pic_hash.h, so without the $(PIC_BUILD) twin a header edit (e.g.
-# src/dotnet.h) would leave the PIC blob stale.
-$(BUILD)/main.o $(PIC_BUILD)/main.o: src/main.c src/implant.h src/util.h src/tasks.h src/keylog.h src/wire.h src/transport.h src/http.h src/pic_api.h src/pic_alloc.h src/sleep.h
-$(BUILD)/util.o $(PIC_BUILD)/util.o: src/util.c src/implant.h src/util.h src/pic_api.h src/pic_alloc.h src/pic_fmt.h
-$(BUILD)/pic_api.o $(PIC_BUILD)/pic_api.o: src/pic_api.c src/pic_api.h
-$(BUILD)/pic_alloc.o $(PIC_BUILD)/pic_alloc.o: src/pic_alloc.c src/pic_alloc.h src/pic_api.h
-$(BUILD)/wire.o $(PIC_BUILD)/wire.o: src/wire.c src/wire.h
-$(BUILD)/pic_fmt.o $(PIC_BUILD)/pic_fmt.o: src/pic_fmt.c src/pic_fmt.h
-$(BUILD)/pic_mem.o $(PIC_BUILD)/pic_mem.o: src/pic_mem.c src/pic_mem.h src/pic_alloc.h src/pic_fmt.h
-$(BUILD)/sleep.o $(PIC_BUILD)/sleep.o: src/sleep.c src/sleep.h src/pic_api.h src/sleep_mask.h src/sleep_modes.h src/sleep_rop.h
-$(BUILD)/sleep_mask.o $(PIC_BUILD)/sleep_mask.o: src/sleep_mask.c src/sleep_mask.h src/sleep_modes.h src/sleep_cipher.h src/keylog.h src/pivot.h src/pic_api.h
-$(BUILD)/sleep_cipher.o $(PIC_BUILD)/sleep_cipher.o: src/sleep_cipher.c src/sleep_cipher.h src/sleep_modes.h
-$(BUILD)/sleep_rop.o $(PIC_BUILD)/sleep_rop.o: src/sleep_rop.c src/sleep_rop.h src/pic_api.h src/sleep_mask.h src/sleep_modes.h src/sleep_cipher.h
-$(BUILD)/transport.o $(PIC_BUILD)/transport.o: src/transport.c src/implant.h src/transport.h src/wire.h src/http.h src/tcp.h src/dns.h src/pic_api.h
-$(BUILD)/profile.o $(PIC_BUILD)/profile.o: src/profile.c src/profile.h src/wire.h src/pic_alloc.h
-$(BUILD)/wirecrypt.o $(PIC_BUILD)/wirecrypt.o: src/wirecrypt.c src/wirecrypt.h src/sleep_cipher.h src/sleep_modes.h
-$(BUILD)/http.o $(PIC_BUILD)/http.o: src/http.c src/implant.h src/util.h src/transport.h src/wire.h src/http.h src/pic_api.h src/profile.h src/wirecrypt.h
-$(BUILD)/tcp.o $(PIC_BUILD)/tcp.o: src/tcp.c src/implant.h src/util.h src/transport.h src/wire.h src/tcp.h src/pic_api.h src/profile.h src/wirecrypt.h
-$(BUILD)/dns.o $(PIC_BUILD)/dns.o: src/dns.c src/implant.h src/util.h src/transport.h src/wire.h src/dns.h src/pic_api.h
-$(BUILD)/tasks.o $(PIC_BUILD)/tasks.o: src/tasks.c src/implant.h src/util.h src/tasks.h src/bof.h src/dotnet.h src/keylog.h src/token.h src/wire.h src/pic_api.h src/pic_alloc.h src/pic_fmt.h
-$(BUILD)/keylog.o $(PIC_BUILD)/keylog.o: src/keylog.c src/keylog.h src/implant.h src/wire.h src/pic_api.h src/pic_alloc.h src/pic_fmt.h
-$(BUILD)/pivot.o $(PIC_BUILD)/pivot.o: src/pivot.c src/pivot.h src/implant.h src/util.h src/wire.h src/pic_api.h src/pic_alloc.h
-$(BUILD)/bof.o $(PIC_BUILD)/bof.o: src/bof.c src/bof.h src/implant.h src/wire.h src/pic_api.h src/pic_alloc.h src/pic_fmt.h
-$(BUILD)/dotnet.o $(PIC_BUILD)/dotnet.o: src/dotnet.c src/dotnet.h src/implant.h src/util.h src/tasks.h src/wire.h src/pic_api.h src/pic_alloc.h src/pic_fmt.h
-$(BUILD)/token.o $(PIC_BUILD)/token.o: src/token.c src/token.h src/implant.h src/tasks.h src/wire.h src/pic_api.h
+# Pull in the compiler-generated dependency files (see DEPFLAGS above);
+# they cover BOTH object trees and every header the sources include.
+-include $(wildcard $(BUILD)/*.d) $(wildcard $(PIC_BUILD)/*.d)

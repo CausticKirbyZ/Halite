@@ -424,6 +424,7 @@ static SOCKET http_connect(const char *host, int port)
         if (s == INVALID_SOCKET) {
             return INVALID_SOCKET;
         }
+        net_sock_no_inherit(s); /* task children must not inherit it */
         api.setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, (const char *)&timeout,
                        sizeof(timeout));
         api.setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, (const char *)&timeout,
@@ -469,6 +470,7 @@ static SOCKET http_connect(const char *host, int port)
         if (s == INVALID_SOCKET) {
             continue;
         }
+        net_sock_no_inherit(s); /* task children must not inherit it */
         api.setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, (const char *)&timeout,
                        sizeof(timeout));
         api.setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, (const char *)&timeout,
@@ -862,10 +864,14 @@ static int http_post(const implant_config *cfg, const void *body,
         debug_log("http: connected");
         /* Build the request. The default profile reproduces the legacy
          * fixed contract byte-for-byte (no UA, no extra headers, no
-         * query, the frame verbatim in the body). */
+         * query, the frame verbatim in the body). NB: the space before
+         * HTTP/1.1 is load-bearing — without it the URI and the version
+         * run together ("...checkinHTTP/1.1"), the request line has one
+         * token short and every server answers a bare 400 whose text
+         * body fails the HLT magic check ("malformed check-in response"). */
         strbuf req;
         sb_init(&req);
-        sb_appendf(&req, "%s %s%sHTTP/1.1\r\n", HALITE_PROFILE_VERB, uri,
+        sb_appendf(&req, "%s %s%s HTTP/1.1\r\n", HALITE_PROFILE_VERB, uri,
                    query.len ? query.data : "");
         if (HALITE_PROFILE_HOST_HEADER[0]) {
             sb_appendf(&req, "Host: %s\r\n", HALITE_PROFILE_HOST_HEADER);
@@ -878,7 +884,12 @@ static int http_post(const implant_config *cfg, const void *body,
             sb_appendf(&req, "User-Agent: %s\r\n",
                        HALITE_PROFILE_USER_AGENT);
         }
-        sb_appendf(&req, "X-Agent-Key: %s\r\n", agent_key);
+        /* Only when non-empty: the server treats a PRESENT empty header
+         * as the key (and rejects it), shadowing the in-frame CI_KEY -
+         * a CLI run with an empty key would loop on 401 forever. */
+        if (agent_key && agent_key[0]) {
+            sb_appendf(&req, "X-Agent-Key: %s\r\n", agent_key);
+        }
         sb_appendf(&req, "Content-Type: application/octet-stream\r\n");
         sb_appendf(&req, "Content-Length: %zu\r\n", req_body.len);
         sb_appendf(&req, "Connection: close\r\n");
@@ -925,10 +936,28 @@ static int http_post(const implant_config *cfg, const void *body,
                 }
                 if (sep) {
                     size_t head_len = (size_t)(sep - raw.data - 4);
-                    /* "HTTP/1.1 <status> ..." */
+                    /* "HTTP/1.1 <status> [<reason>]" - the status is
+                     * validated independently of the reason phrase (a
+                     * legal "HTTP/1.1 200\r\n\r\n" carries none, and the
+                     * old head_len > 12 gate dropped its status to zero,
+                     * so the check-in never acknowledged). Digits are
+                     * parsed by hand: atoi on an unbounded digit run is
+                     * signed-overflow UB. */
                     out.status = 0;
-                    if (head_len > 12 && strncmp(raw.data, "HTTP/", 5) == 0) {
-                        out.status = atoi(raw.data + 9);
+                    if (head_len >= 12 && strncmp(raw.data, "HTTP/", 5) == 0) {
+                        int status = 0;
+                        int digits = 0;
+                        for (size_t i = 9; i < head_len && digits < 3; i++) {
+                            char c = raw.data[i];
+                            if (c < '0' || c > '9') {
+                                break;
+                            }
+                            status = status * 10 + (c - '0');
+                            digits++;
+                        }
+                        if (digits >= 3) {
+                            out.status = status;
+                        }
                     }
                     size_t wire_body_len = raw.len - (size_t)(sep - raw.data);
                     const char *wire_body = sep;

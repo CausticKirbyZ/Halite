@@ -381,6 +381,12 @@ char *read_whole_file(const char *path, size_t *len)
         api.CloseHandle(h);
         return NULL;
     }
+    /* x86: size_t is 32 bits - a size above SIZE_MAX used to wrap to a
+     * small allocation and silently truncate the read. */
+    if ((uint64_t)(size_t)size.QuadPart != (uint64_t)size.QuadPart) {
+        api.CloseHandle(h);
+        return NULL;
+    }
     size_t total = (size_t)size.QuadPart;
     char *buf = xmalloc(total + 1);
     if (!buf) {
@@ -409,9 +415,22 @@ int write_whole_file(const char *path, const void *data, size_t len, int overwri
         api.GetFileAttributesA(path) != INVALID_FILE_ATTRIBUTES) {
         return -2; /* exists, caller maps to exit_code 1 */
     }
+    /* CREATE_ALWAYS fails on a read-only existing file: clear the
+     * attribute first and put it back if the open does not land. */
+    DWORD attrs = api.GetFileAttributesA(path);
+    int cleared_ro = 0;
+    if (attrs != INVALID_FILE_ATTRIBUTES &&
+        (attrs & FILE_ATTRIBUTE_READONLY)) {
+        if (api.SetFileAttributesA(path, attrs & ~FILE_ATTRIBUTE_READONLY)) {
+            cleared_ro = 1;
+        }
+    }
     HANDLE h = api.CreateFileA(path, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS,
                                FILE_ATTRIBUTE_NORMAL, NULL);
     if (h == INVALID_HANDLE_VALUE) {
+        if (cleared_ro) {
+            api.SetFileAttributesA(path, attrs); /* roll back */
+        }
         return -1;
     }
     size_t wrote = 0;
@@ -425,5 +444,11 @@ int write_whole_file(const char *path, const void *data, size_t len, int overwri
         wrote += n;
     }
     api.CloseHandle(h);
-    return wrote == len ? 0 : -1;
+    if (wrote != len) {
+        /* Partial write: drop the truncated remnant (best effort) so it
+         * is not mistaken for the uploaded file. */
+        api.DeleteFileA(path);
+        return -1;
+    }
+    return 0;
 }

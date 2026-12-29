@@ -3,6 +3,7 @@
 #include <QDialog>
 #include <QJsonObject>
 #include <QString>
+#include <QStringList>
 
 class QCheckBox;
 class QComboBox;
@@ -17,12 +18,19 @@ class QSpinBox;
  * (previewHost is the host this client is connected to, used for the
  * read-only URL preview); fields() returns the PATCH body for
  * /api/v1/settings/hosting.
+ *
+ * *bindAddresses* is the server-provided bind-address list (GET
+ * /api/v1/bind-addresses, cached in MainWindow) — the Bind dropdown's
+ * source of truth. Empty (not loaded / fetch failed) falls back to the
+ * minimal static pair; either way the field stays editable, so a custom
+ * address or hostname can still be typed.
  */
 class HostingDialog : public QDialog
 {
     Q_OBJECT
 public:
-    explicit HostingDialog(QWidget *parent = nullptr);
+    explicit HostingDialog(QWidget *parent = nullptr,
+                           const QStringList &bindAddresses = QStringList());
 
     void setHosting(const QJsonObject &hosting, const QString &previewHost);
     QJsonObject fields() const;
@@ -39,9 +47,8 @@ private:
     // requires for field-level problems.
     void showError(const QString &message);
 
-    // The host the preview URL uses: a concrete bind address is
-    // reachable as-is; a wildcard (0.0.0.0 / ::) or empty falls back
-    // to the host this client connected to.
+    // The host shown in the preview: the literal bind address, including
+    // wildcard binds. An empty bind falls back to the connected host.
     QString reachableHost() const;
 
     QCheckBox *m_enabledCheck = nullptr;

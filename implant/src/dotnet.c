@@ -250,15 +250,27 @@ static int dotnet_is_managed(const void *blob, size_t len)
         return 0;
     }
     const unsigned char *oh = f + pe + 24; /* optional header */
+    /* The magic itself must be INSIDE the buffer: a blob ending exactly
+     * at the optional header used to read two bytes past it (and a
+     * truncated optional header could false-positive as managed by
+     * reading the section table as the directory). */
+    if ((size_t)(oh - f) + 2 > len) {
+        return 0;
+    }
     uint16_t magic = dn_rd16(oh);
-    size_t dd; /* COM descriptor directory entry (index 14) */
+    size_t dd_off; /* COM descriptor directory entry (index 14) in oh */
     if (magic == 0x020b) {        /* PE32+ */
-        dd = (size_t)(oh - f) + 112 + 14 * 8;
+        dd_off = 112 + 14 * 8;
     } else if (magic == 0x010b) { /* PE32 */
-        dd = (size_t)(oh - f) + 96 + 14 * 8;
+        dd_off = 96 + 14 * 8;
     } else {
         return 0;
     }
+    uint16_t optsize = dn_rd16(f + pe + 20);
+    if ((size_t)optsize < dd_off + 8) {
+        return 0; /* the header does not declare that far */
+    }
+    size_t dd = (size_t)(oh - f) + dd_off;
     if (dd + 8 > len) {
         return 0;
     }
@@ -442,18 +454,30 @@ static HANDLE g_pipe_out_read, g_pipe_out_write;
 static HANDLE g_pipe_err_read, g_pipe_err_write;
 static HANDLE g_stop_event; /* manual-reset, pulsed per task */
 static int g_io_ready;
+/* The process standard handles as they were BEFORE the first inline
+ * task: restored after every task's reader join, so the redirection is
+ * the task's contract and not a process-wide side effect (util.c's
+ * console/debug output used to vanish into an undrained pipe after the
+ * first inline task). */
+static HANDLE g_std_out_orig, g_std_err_orig;
+static int g_std_saved;
 
 typedef struct {
     HANDLE  h_read;
-    strbuf *sb;
+    strbuf *sb;          /* heap strbuf owned by this arg */
     int     truncated;
+    int     orphan;      /* 1: thread reclaims on exit */
+    volatile LONG lock;  /* guards sb/truncated against the snapshot */
 } dn_reader_arg;
 
 /* Drains one capture pipe: reads whenever data is available, and exits
  * only once the task's stop event has fired AND the pipe is empty (the
  * stragglers written just before Invoke returned are drained first).
  * Unlike tasks.c's EOF-based reader the write ends never close - the
- * pipes are process-lifetime. */
+ * pipes are process-lifetime. The thread's lifetime owns the argument
+ * AND the output buffer (a timed-out join used to leave it reading the
+ * caller's dead stack): on join timeout the capture is orphaned and the
+ * thread reclaims it on exit. */
 static DWORD WINAPI dn_reader_thread(LPVOID param)
 {
     dn_reader_arg *arg = (dn_reader_arg *)param;
@@ -485,6 +509,10 @@ static DWORD WINAPI dn_reader_thread(LPVOID param)
             got == 0) {
             break;
         }
+        /* Lock: a timed-out join snapshots the capture concurrently. */
+        while (InterlockedCompareExchange(&arg->lock, 1, 0) != 0) {
+            api.Sleep(0);
+        }
         if (arg->sb->len < IMPLANT_MAX_OUTPUT) {
             size_t room = IMPLANT_MAX_OUTPUT - arg->sb->len;
             size_t take = got < room ? got : room;
@@ -495,8 +523,47 @@ static DWORD WINAPI dn_reader_thread(LPVOID param)
         } else {
             arg->truncated = 1;
         }
+        InterlockedExchange(&arg->lock, 0);
+    }
+    if (arg->orphan) {
+        sb_free(arg->sb);
+        xfree(arg->sb);
+        xfree(arg);
     }
     return 0;
+}
+
+/* Joins one reader thread and folds its capture into *dest (snapshot
+ * under the capture lock on timeout). Returns 1 when the caller owns
+ * arg->sb/arg (thread exited), 0 when the orphaned thread does. */
+static int dn_reader_join(HANDLE t, dn_reader_arg *arg, strbuf *dest)
+{
+    if (t) {
+        if (api.WaitForSingleObject(t, 5000) == WAIT_OBJECT_0) {
+            api.CloseHandle(t);
+        } else {
+            while (InterlockedCompareExchange(&arg->lock, 1, 0) != 0) {
+                api.Sleep(0);
+            }
+            if (arg->sb->len) {
+                sb_append(dest, arg->sb->data, arg->sb->len);
+            }
+            if (arg->truncated) {
+                sb_appendf(dest, "\n...[truncated]");
+            }
+            InterlockedExchange(&arg->lock, 0);
+            arg->orphan = 1;
+            api.CloseHandle(t);
+            return 0;
+        }
+    }
+    if (arg->sb->len) {
+        sb_append(dest, arg->sb->data, arg->sb->len);
+    }
+    if (arg->truncated) {
+        sb_appendf(dest, "\n...[truncated]");
+    }
+    return 1;
 }
 
 /* Creates the process-lifetime capture pipes + stop event and binds the
@@ -533,11 +600,34 @@ static int dotnet_io_init(char *err, size_t errlen)
         DN_FAIL("CreateEvent failed (error %lu)",
                 (unsigned long)api.GetLastError());
     }
-    /* Bind NOW, before any Invoke: Console caches this on first use. */
-    api.SetStdHandle(STD_OUTPUT_HANDLE, g_pipe_out_write);
-    api.SetStdHandle(STD_ERROR_HANDLE, g_pipe_err_write);
+    /* Remember the process standard handles ONCE (before the first
+     * redirection): every inline task restores them after its reader
+     * join, so the capture is the task's contract, not a process-wide
+     * side effect. */
+    if (!g_std_saved && api.GetStdHandle) {
+        g_std_out_orig = api.GetStdHandle(STD_OUTPUT_HANDLE);
+        g_std_err_orig = api.GetStdHandle(STD_ERROR_HANDLE);
+        g_std_saved = 1;
+    }
     g_io_ready = 1;
     return 0;
+}
+
+/* Binds the capture pipes as the process std handles for the duration
+ * of one inline task (Console caches the handle on first use, so the
+ * bind must precede the Invoke). */
+static void dn_bind_std(int bind)
+{
+    if (!api.SetStdHandle) {
+        return;
+    }
+    if (bind) {
+        api.SetStdHandle(STD_OUTPUT_HANDLE, g_pipe_out_write);
+        api.SetStdHandle(STD_ERROR_HANDLE, g_pipe_err_write);
+    } else if (g_std_saved) {
+        api.SetStdHandle(STD_OUTPUT_HANDLE, g_std_out_orig);
+        api.SetStdHandle(STD_ERROR_HANDLE, g_std_err_orig);
+    }
 }
 
 /* ------------------------------------------------------------------ */
@@ -902,23 +992,46 @@ static int dotnet_run_inline(const void *file, size_t file_len, int argc,
 
     /* Reader threads first: they drain the process-lifetime capture
      * pipes while the target runs (and do a final drain after it
-     * returns - see dotnet_io_init). */
-    dn_reader_arg out_arg = {g_pipe_out_read, stdout_sb, 0};
-    dn_reader_arg err_arg = {g_pipe_err_read, stderr_sb, 0};
+     * returns - see dotnet_io_init). The captures are HEAP-owned by
+     * the threads (dn_reader_arg): a timed-out join used to leave the
+     * reader writing the caller's dead stack buffers. */
+    strbuf *out_cap = xmalloc(sizeof(*out_cap));
+    strbuf *err_cap = xmalloc(sizeof(*err_cap));
+    dn_reader_arg *out_arg = xmalloc(sizeof(*out_arg));
+    dn_reader_arg *err_arg = xmalloc(sizeof(*err_arg));
+    if (!out_cap || !err_cap || !out_arg || !err_arg) {
+        xfree(out_cap);
+        xfree(err_cap);
+        xfree(out_arg);
+        xfree(err_arg);
+        DN_FAIL("out of memory");
+    }
+    sb_init(out_cap);
+    sb_init(err_cap);
+    *out_arg = (dn_reader_arg){g_pipe_out_read, out_cap, 0, 0, 0};
+    *err_arg = (dn_reader_arg){g_pipe_err_read, err_cap, 0, 0, 0};
     api.ResetEvent(g_stop_event);
+    /* The std-handle redirection is THIS task's contract: bind before
+     * the Invoke, restore after the reader join. */
+    dn_bind_std(1);
     HANDLE t_out =
-        api.CreateThread(NULL, 0, dn_reader_thread, &out_arg, 0, NULL);
+        api.CreateThread(NULL, 0, dn_reader_thread, out_arg, 0, NULL);
     HANDLE t_err =
-        api.CreateThread(NULL, 0, dn_reader_thread, &err_arg, 0, NULL);
+        api.CreateThread(NULL, 0, dn_reader_thread, err_arg, 0, NULL);
     if (!t_out || !t_err) {
         api.SetEvent(g_stop_event);
-        if (t_out) {
-            api.WaitForSingleObject(t_out, 5000);
-            api.CloseHandle(t_out);
+        int ow = dn_reader_join(t_out, out_arg, stdout_sb);
+        int ew = dn_reader_join(t_err, err_arg, stderr_sb);
+        dn_bind_std(0);
+        if (ow) {
+            sb_free(out_arg->sb);
+            xfree(out_arg->sb);
+            xfree(out_arg);
         }
-        if (t_err) {
-            api.WaitForSingleObject(t_err, 5000);
-            api.CloseHandle(t_err);
+        if (ew) {
+            sb_free(err_arg->sb);
+            xfree(err_arg->sb);
+            xfree(err_arg);
         }
         DN_FAIL("CreateThread failed (error %lu)",
                 (unsigned long)api.GetLastError());
@@ -931,27 +1044,23 @@ static int dotnet_run_inline(const void *file, size_t file_len, int argc,
 
     /* Pulse the stop event and join the readers: everything the target
      * wrote is drained (the pipes themselves stay open - process
-     * lifetime). */
+     * lifetime), and the standard handles go back to what they were
+     * before the task. */
     api.SetEvent(g_stop_event);
-    if (t_out) {
-        api.WaitForSingleObject(t_out, 5000);
+    int out_owned = dn_reader_join(t_out, out_arg, stdout_sb);
+    int err_owned = dn_reader_join(t_err, err_arg, stderr_sb);
+    dn_bind_std(0);
+    if (out_owned) {
+        sb_free(out_arg->sb);
+        xfree(out_arg->sb);
+        xfree(out_arg);
     }
-    if (t_err) {
-        api.WaitForSingleObject(t_err, 5000);
-    }
-    if (t_out) {
-        api.CloseHandle(t_out);
-    }
-    if (t_err) {
-        api.CloseHandle(t_err);
+    if (err_owned) {
+        sb_free(err_arg->sb);
+        xfree(err_arg->sb);
+        xfree(err_arg);
     }
 
-    if (out_arg.truncated) {
-        sb_appendf(stdout_sb, "\n...[truncated]");
-    }
-    if (err_arg.truncated) {
-        sb_appendf(stderr_sb, "\n...[truncated]");
-    }
     /* Redirected Console output uses the console OEM codepage (same as
      * every spawned-task stream). */
     oem_decode_strbuf(stdout_sb);

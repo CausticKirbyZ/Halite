@@ -539,13 +539,31 @@ static void *bof_import_lookup(const char *name)
  * Resolves one symbol-table record's name. Long names (> 8 chars) are
  * stored as a 4-byte offset into the string table in the name field's
  * SECOND word (the first is zero); short names sit inline, NUL-padded.
- * *out receives a pointer into the object buffer (or the string table).
+ * Returns a pointer into the object buffer (or the string table).
+ *
+ * strtab_len is the table's declared length: the table itself is
+ * length-checked at parse time, but the OFFSET was not - a long-name
+ * symbol pointing past it made the strcmp / error formatting read out
+ * of bounds. A malformed name (offset or its NUL outside the table)
+ * reads as "": it then fails the 'go' match / the import lookup with a
+ * descriptive error instead of scribbling.
  */
 static const char *bof_sym_name(const unsigned char *sym,
-                                const unsigned char *strtab)
+                                const unsigned char *strtab,
+                                size_t strtab_len)
 {
     if (sym[0] == 0 && sym[1] == 0 && sym[2] == 0 && sym[3] == 0) {
         uint32_t off = bof_rd32(sym + 4);
+        if ((size_t)off >= strtab_len) {
+            return "";
+        }
+        size_t i = off;
+        while (i < strtab_len && strtab[i] != 0) {
+            i++;
+        }
+        if (i >= strtab_len) {
+            return ""; /* no terminator inside the table */
+        }
         return (const char *)(strtab + off);
     }
     return (const char *)sym;
@@ -793,22 +811,35 @@ int bof_run(const void *blob, size_t len, int argc, char **argv,
      * re-resolves every section-relative address (symbol values,
      * relocation fixups, the `go` entry) against that map. */
     uint32_t layout[512]; /* nsec <= 512, checked above */
-    size_t cursor = 0;
+    /* 64-bit accumulation: on i386 size_t is 32 bits, and a crafted
+     * pair of sections (VirtualSize 0x80001000 + raw 0x100) wrapped the
+     * cursor to a small image while layout[] kept the huge offsets -
+     * the copy then wrote far past the allocation. Every section's
+     * offset and span is checked against the image cap INSIDE the
+     * loop, before anything is allocated or copied. */
+    uint64_t cursor = 0;
     for (uint16_t i = 0; i < nsec; i++) {
         const unsigned char *s = secoff + (size_t)i * 40;
         uint32_t vsize = bof_rd32(s + SEC_VSIZE);
         uint32_t rawsize = bof_rd32(s + SEC_RAWSIZE);
         uint32_t rawoff = bof_rd32(s + SEC_RAWOFF);
-        uint32_t span = vsize > rawsize ? vsize : rawsize;
-        layout[i] = (uint32_t)cursor;
-        cursor = (cursor + span + 15u) & ~(size_t)15u;
+        uint64_t span = vsize > rawsize ? vsize : rawsize;
         if (rawsize && (uint64_t)rawoff + rawsize > len) {
             BOF_FAIL("truncated section data (section %u)", i);
         }
+        if (cursor + span > BOF_MAX_IMAGE) {
+            BOF_FAIL("COFF image size out of range (section %u)", i);
+        }
+        layout[i] = (uint32_t)cursor;
+        cursor = (cursor + span + 15u) & ~(uint64_t)15u;
+        if (cursor > BOF_MAX_IMAGE) {
+            BOF_FAIL("COFF image size %lu out of range",
+                     (unsigned long)cursor);
+        }
     }
-    size_t image_len = cursor;
-    if (image_len == 0 || image_len > BOF_MAX_IMAGE) {
-        BOF_FAIL("COFF image size %lu out of range", (unsigned long)image_len);
+    size_t image_len = (size_t)cursor;
+    if (image_len == 0) {
+        BOF_FAIL("COFF image is empty");
     }
 
     /* symbol + string tables */
@@ -904,9 +935,16 @@ int bof_run(const void *blob, size_t len, int argc, char **argv,
                 }
                 img_target = (uint64_t)layout[secnum - 1] +
                              bof_rd32(sym + SYM_VALUE);
+                /* Bounded (small slack for end-marker symbols a few
+                 * bytes past the last section): the fixup WRITE is
+                 * bounds-checked at the site, this rejects crafted
+                 * wild targets early instead of computing them. */
+                if (img_target > (uint64_t)image_len + 64) {
+                    BOF_FAIL("relocation symbol outside the image");
+                }
             } else if (secnum == BOF_SEC_NONE && storage == BOF_SYM_C_EXT) {
                 /* Undefined external: resolve through the import rules. */
-                const char *name = bof_sym_name(sym, strtab);
+                const char *name = bof_sym_name(sym, strtab, strlen_field);
                 void *fn = bof_import_lookup(name);
                 if (!fn) {
                     BOF_FAIL("unresolved import '%s'", name);
@@ -981,7 +1019,7 @@ int bof_run(const void *blob, size_t len, int argc, char **argv,
         const unsigned char *sym = symtab + (size_t)i * 18;
         if (sym[SYM_STORAGE] == BOF_SYM_C_EXT &&
             bof_rd16(sym + SYM_SECNUM) > 0 &&
-            strcmp(bof_sym_name(sym, strtab), "go") == 0) {
+            strcmp(bof_sym_name(sym, strtab, strlen_field), "go") == 0) {
             go_sym = sym;
             break;
         }
@@ -991,8 +1029,20 @@ int bof_run(const void *blob, size_t len, int argc, char **argv,
         BOF_FAIL("no 'go' entry point in the object");
     }
     uint16_t go_sec = bof_rd16(go_sym + SYM_SECNUM);
-    bof_entry entry = (bof_entry)(uintptr_t)(base + layout[go_sec - 1] +
-                                             bof_rd32(go_sym + SYM_VALUE));
+    uint32_t go_val = bof_rd32(go_sym + SYM_VALUE);
+    /* The search above only required a POSITIVE section number:
+     * validate the index against layout[] (512 entries, nsec <= 512)
+     * and the value against the image BEFORE the indirect call - a
+     * crafted object used to feed a stack out-of-bounds read into a
+     * wild call. */
+    if (go_sec < 1 || go_sec > nsec) {
+        BOF_FAIL("'go' section %u out of range (nsec %u)", go_sec, nsec);
+    }
+    if ((uint64_t)layout[go_sec - 1] + go_val > image_len) {
+        BOF_FAIL("'go' entry outside the image");
+    }
+    bof_entry entry =
+        (bof_entry)(uintptr_t)(base + layout[go_sec - 1] + go_val);
 
     /* ---- pack argv into the datap blob and call --------------------------- */
     g_bof.out = out;
@@ -1016,7 +1066,9 @@ int bof_run(const void *blob, size_t len, int argc, char **argv,
     xfree(argblob);
 
     if (g_bof.truncated && out->len < IMPLANT_MAX_OUTPUT) {
-        sb_append(out, "\n...[truncated]", 14);
+        /* sizeof-1: the old literal 14 dropped the marker's closing
+         * bracket (the string is 15 bytes without the NUL). */
+        sb_append(out, "\n...[truncated]", sizeof("\n...[truncated]") - 1);
     }
 
     /* Hand the exfiltrated file (if any) to the caller - tasks.c reports
