@@ -1,5 +1,0 @@
-set(__QT_DEPLOY_TARGETS "halite_client;halite_client_headless")
-set(__QT_DEPLOY_TARGET_halite_client_FILE "/home/valerye/Documents/git_repos/Halite/client/build-debug/halite_client")
-set(__QT_DEPLOY_TARGET_halite_client_TYPE EXECUTABLE)
-set(__QT_DEPLOY_TARGET_halite_client_headless_FILE "/home/valerye/Documents/git_repos/Halite/client/build-debug/halite_client_headless")
-set(__QT_DEPLOY_TARGET_halite_client_headless_TYPE EXECUTABLE)
