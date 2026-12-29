@@ -83,14 +83,63 @@ QDialog {
 }
 
 /* ---------- structural panels ----------
- * Every region of the window chrome — the console, the command bar —
- * gets the same 1px border + rounded corners the tables and inputs use,
- * so the layout reads as one theme instead of flat colour patches. (The
- * tab pages are framed by the QTabWidget::pane border.) */
-QWidget#consolePane, QWidget#commandBar {
+ * The command bar gets the same 1px border + rounded corners the tables
+ * and inputs use, so the layout reads as one theme instead of flat colour
+ * patches. Docked panes are framed by their own dock/tab chrome below. */
+QWidget#commandBar {
     background-color: @panel@;
     border: 1px solid @border@;
     border-radius: 4px;
+}
+
+/* ---------- Qt Advanced Docking System ----------
+ * The dock manager appends its own default stylesheet after the application
+ * stylesheet, so these rules are repeated here and appended to the manager's
+ * sheet. Later rules win, which keeps ADS's built-in icons while giving the
+ * docks, tabs and splitters the Halite palette. */
+ads--CDockContainerWidget,
+ads--CDockAreaWidget {
+    background-color: @background@;
+}
+
+ads--CDockSplitter::handle {
+    background-color: @separator@;
+}
+
+ads--CDockAreaTitleBar {
+    background-color: @panel@;
+    border-bottom: 1px solid @separator@;
+}
+
+ads--CDockWidget {
+    background-color: @panel@;
+    color: @text@;
+    border: none;
+}
+
+ads--CDockWidgetTab {
+    background-color: @control@;
+    border-right: 1px solid @separator@;
+    border-bottom: 1px solid @separator@;
+    padding: 2px 4px;
+}
+
+ads--CDockWidgetTab[activeTab="true"] {
+    background-color: @panel@;
+    border-bottom: 1px solid @panel@;
+}
+
+ads--CDockWidgetTab QLabel {
+    background: transparent;
+    color: @dimText@;
+}
+
+ads--CDockWidgetTab[activeTab="true"] QLabel {
+    color: @text@;
+}
+
+ads--CFloatingWidgetTitleBar {
+    background-color: @panel@;
 }
 
 QWidget:disabled {
@@ -177,8 +226,8 @@ QTextBrowser#docsContent {
     color: @text@;
 }
 
-/* The console lives inside the consolePane panel, which provides the
- * border; the darker background alone sets it apart as a terminal. */
+/* The console lives inside its dock window; the darker background alone
+ * sets it apart as a terminal. */
 QPlainTextEdit#console {
     background-color: @console@;
     border: none;
@@ -257,30 +306,6 @@ QTabBar::tab:selected {
 
 QTabBar::tab:hover:!selected {
     color: @lightCyan@;
-}
-
-/* The × on a closable tab — a themed QToolButton (the stock close button
- * paints a fixed grey glyph QSS can't recolour): the tab label's own
- * resting colour at rest, the app's pink close-hover under the cursor,
- * and the title bar's pressed red on click. */
-QToolButton#tabCloseButton {
-    background: transparent;
-    border: none;
-    border-radius: 3px;
-    color: @dimText@;
-    font-size: 13px;
-    font-weight: bold;
-    padding: 0;
-}
-
-QToolButton#tabCloseButton:hover {
-    background-color: @border@;
-    color: @pinkSoft@;
-}
-
-QToolButton#tabCloseButton:pressed {
-    background-color: @pinkDeep@;
-    color: @white@;
 }
 
 /* ---------- menu bar ---------- */
@@ -373,13 +398,6 @@ QHeaderView::section {
 QTableCornerButton::section {
     background-color: @control@;
     border: none;
-}
-
-/* Bottom pane: the consolePane panel rule already frames it, so the tab
-   widget itself draws no pane border — one border, not two. */
-QTabWidget#bottomTabs::pane {
-    border: none;
-    background: transparent;
 }
 
 /* ---------- session graph ---------- */
@@ -643,9 +661,6 @@ QLabel#windowTitle {
     background: transparent;
 }
 
-QPushButton#detachDockButton {
-    padding: 2px 10px;
-}
 )QSS");
     for (const RoleToken &role : kRoleTokens) {
         qss.replace(QLatin1String(role.token), role.color->name());

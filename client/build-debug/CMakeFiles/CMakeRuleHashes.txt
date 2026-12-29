@@ -1,0 +1,7 @@
+# Hashes of file build rules.
+a16750ce3683db0f015aa69acfa30333 .qt/rcc/qrc_icons.cpp
+9aab0e0285eacfc05b410f818cff3ede .qt/rcc/qrc_icons_headless.cpp
+0a0e5520a96705eaf7bae3cb3061e7ad CMakeFiles/halite_client_autogen
+0a0e5520a96705eaf7bae3cb3061e7ad CMakeFiles/halite_client_headless_autogen
+5f1997ed54edf99ad2bfdbd13395004e halite_client_autogen/timestamp
+bf0cdb1529d31684cbdcef2ef04825c6 halite_client_headless_autogen/timestamp

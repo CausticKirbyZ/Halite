@@ -8,7 +8,7 @@
 // the SAME public UI behavior: MainWindow's public APIs (applyLogin,
 // selectAgentById, the quick actions, detachTabAt) plus findChild()
 // lookups by the widgets' stable object names (agentsTable, console,
-// commandEdit, filesTree, processTreeView, rightTabs, bottomTabs, ... —
+// commandEdit, filesTree, processTreeView, tab strips, ... —
 // the same names the QSS keys off). Each HALITE_* variable keeps its
 // original meaning, one hook per variable:
 //
@@ -40,8 +40,9 @@
 //                                 never queue one
 //                                 (HALITE_FILESNAV_AGENT = agent id).
 //   HALITE_SEENAGE=1              agents table "Last seen" counter tick.
-//   HALITE_DETACH_SHOT=<prefix>   tab detach / re-dock floating panes.
-//   HALITE_TABTEST=<prefix>       closeable tabs + View-menu toggles.
+//   HALITE_DETACH_SHOT=<prefix>   ADS pane floating / re-dock round trip.
+//   HALITE_DOCK_SHOT=<prefix>     undockable ADS panes into floating windows.
+//   HALITE_TABTEST=<prefix>       ADS pane visibility, View toggles, titles.
 //   HALITE_EVENTLOG_SHOT=<pre>    Event log tab (with HALITE_DEMO).
 //   HALITE_GRAPH=<png>            Graph tab selection sync (with
 //                                 HALITE_DEMO; empty data without it).
@@ -66,6 +67,12 @@
 #include "processtree.h"
 #include "theme.h"
 
+#include <DockAreaWidget.h>
+#include <DockContainerWidget.h>
+#include <DockManager.h>
+#include <DockWidget.h>
+#include <FloatingDockContainer.h>
+
 #include <QAbstractButton>
 #include <QAbstractItemModel>
 #include <QAction>
@@ -83,6 +90,7 @@
 #include <QKeyEvent>
 #include <QLabel>
 #include <QLineEdit>
+#include <QMap>
 #include <QMenu>
 #include <QMenuBar>
 #include <QMessageBox>
@@ -387,6 +395,123 @@ static bool saveImageGrab(QWidget *widget, const QString &path)
             path.toUtf8().constData());
     ++g_hookFailures;
     return false;
+}
+
+// Qt Advanced Docking System helpers for the headless hooks. Every page is
+// a CDockWidget managed by the main window's CDockManager; the checks focus,
+// list and inspect those dock widgets and their tabified dock areas.
+static ads::CDockManager *dockManager(MainWindow &window)
+{
+    return window.findChild<ads::CDockManager *>();
+}
+
+static ads::CDockWidget *findDock(MainWindow &window, const QString &title)
+{
+    ads::CDockManager *manager = dockManager(window);
+    if (!manager) {
+        return nullptr;
+    }
+    const auto docks = manager->dockWidgetsMap();
+    for (auto it = docks.cbegin(); it != docks.cend(); ++it) {
+        if (it.value()->windowTitle() == title) {
+            return it.value();
+        }
+    }
+    return nullptr;
+}
+
+static bool focusDock(MainWindow &window, const QString &title)
+{
+    ads::CDockWidget *dock = findDock(window, title);
+    if (!dock) {
+        return false;
+    }
+    dock->toggleView(true);
+    dock->setAsCurrentTab();
+    dock->raise();
+    return true;
+}
+
+static QStringList dockTitles(MainWindow &window)
+{
+    QStringList titles;
+    ads::CDockManager *manager = dockManager(window);
+    if (!manager) {
+        return titles;
+    }
+    const auto docks = manager->dockWidgetsMap();
+    for (auto it = docks.cbegin(); it != docks.cend(); ++it) {
+        titles << it.value()->windowTitle();
+    }
+    return titles;
+}
+
+static void dumpDocks(MainWindow &window)
+{
+    ads::CDockManager *manager = dockManager(window);
+    const auto docks = manager ? manager->dockWidgetsMap()
+                               : QMap<QString, ads::CDockWidget *>();
+    for (auto it = docks.cbegin(); it != docks.cend(); ++it) {
+        ads::CDockWidget *dock = it.value();
+        fprintf(stderr,
+                "dock '%s': object='%s' closed=%d floating=%d tabbed=%d "
+                "current=%d area='%s'\n",
+                dock->windowTitle().toUtf8().constData(),
+                dock->objectName().toUtf8().constData(),
+                static_cast<int>(dock->isClosed()),
+                static_cast<int>(dock->isInFloatingContainer()),
+                static_cast<int>(dock->isTabbed()),
+                static_cast<int>(dock->isCurrentTab()),
+                dock->dockAreaWidget()
+                    ? dock->dockAreaWidget()->objectName().toUtf8().constData()
+                    : "");
+    }
+}
+
+static void dumpDockArea(ads::CDockAreaWidget *area, const QString &where)
+{
+    if (!area) {
+        return;
+    }
+    fprintf(stderr, "dock area %s '%s': count=%d open=%d current=%d\n",
+            where.toUtf8().constData(), area->objectName().toUtf8().constData(),
+            area->dockWidgetsCount(), area->openDockWidgetsCount(),
+            area->currentIndex());
+    const QList<ads::CDockWidget *> docks = area->dockWidgets();
+    for (int i = 0; i < docks.size(); ++i) {
+        fprintf(stderr, "  tab[%d]='%s' closed=%d\n", i,
+                docks.at(i)->windowTitle().toUtf8().constData(),
+                static_cast<int>(docks.at(i)->isClosed()));
+    }
+}
+
+static void dumpTabBars(MainWindow &window)
+{
+    ads::CDockManager *manager = dockManager(window);
+    if (!manager) {
+        return;
+    }
+    for (int i = 0; i < manager->dockAreaCount(); ++i) {
+        dumpDockArea(manager->dockArea(i), QStringLiteral("main"));
+    }
+    const auto floating = manager->floatingWidgets();
+    for (ads::CFloatingDockContainer *container : floating) {
+        if (!container || !container->dockContainer()) {
+            continue;
+        }
+        ads::CDockContainerWidget *dockContainer = container->dockContainer();
+        for (int i = 0; i < dockContainer->dockAreaCount(); ++i) {
+            dumpDockArea(dockContainer->dockArea(i), QStringLiteral("floating"));
+        }
+    }
+}
+
+static void resizeDockGroups(MainWindow &window, int top, int bottom)
+{
+    if (auto *split = window.findChild<QSplitter *>(
+            QStringLiteral("layoutSplitter"))) {
+        split->setSizes({top, bottom});
+    }
 }
 
 // Demo connection: HALITE_DEMO=host:port:token drives the same path the
@@ -742,34 +867,18 @@ static bool startHooks(QApplication &app, MainWindow &window)
                                 fprintf(stderr,
                                         "connStatus label not found\n");
                             }
-                            // The border between the tab board and the
-                            // console is a draggable QSplitter. Move it
-                            // through the same setSizes path a mouse drag
-                            // ends in, then re-measure: the console strip
-                            // must have grown.
-                            if (auto *split = window.findChild<QSplitter *>(
-                                    QStringLiteral("layoutSplitter"))) {
-                                const QList<int> before = split->sizes();
-                                fprintf(stderr,
-                                        "splitter (tabs|console) before: "
-                                        "%d|%d\n",
-                                        before.value(0), before.value(1));
-                                split->setSizes(
-                                    {qMax(150, before.value(0) / 3),
-                                     before.value(1) * 2});
-                                QApplication::processEvents();
-                                const QList<int> after = split->sizes();
-                                fprintf(stderr,
-                                        "splitter (tabs|console) after: "
-                                        "%d|%d\n",
-                                        after.value(0), after.value(1));
-                                fprintf(stderr,
-                                        "layout y-offsets after move — "
-                                        "agentsTable: %d console: %d "
-                                        "commandBar: %d\n",
-                                        ypos("agentsTable"), ypos("console"),
-                                        ypos("commandBar"));
-                            }
+                            // Dock areas are resizable through QMainWindow's
+                            // dock splitter. Resize the initial top/bottom
+                            // groups and re-measure the page offsets.
+                            dumpDocks(window);
+                            resizeDockGroups(window, 300, 400);
+                            QApplication::processEvents();
+                            fprintf(stderr,
+                                    "dock groups after resize — "
+                                    "agentsTable: %d console: %d "
+                                    "commandBar: %d\n",
+                                    ypos("agentsTable"), ypos("console"),
+                                    ypos("commandBar"));
                             // Two-phase verbosity check: dump at the default
                             // Info level, then flip the log-level dropdown
                             // to Debug the same way a click would and dump
@@ -777,49 +886,35 @@ static bool startHooks(QApplication &app, MainWindow &window)
                             // was filtered out must now be visible.
                             dumpConsole("Info");
                             // Screenshots-tab verification
-                            // (HALITE_SCREENSHOT_TAB=1): switch the bottom
-                            // tab bar to the Screenshots gallery, give
-                            // the fetch time to land, then dump the tab
-                            // list + thumbnail inventory and quit.
+                            // (HALITE_SCREENSHOT_TAB=1): focus the
+                            // Screenshots dock window, give the fetch time
+                            // to land, then dump the dock list + thumbnail
+                            // inventory and quit.
                             const QString shotsTab =
                                 qEnvironmentVariable("HALITE_SCREENSHOT_TAB");
                             if (!shotsTab.isEmpty()) {
                                 const int waitMs = qEnvironmentVariable(
                                     "HALITE_QUICKACTION_WAIT_MS", "2500")
                                                        .toInt();
-                                if (auto *tabs = window.findChild<
-                                        QTabWidget *>(QStringLiteral(
-                                    "bottomTabs"))) {
-                                    if (auto *viewer = window.findChild<
-                                            QWidget *>(QStringLiteral(
-                                        "screenshotsViewer"))) {
-                                        tabs->setCurrentWidget(viewer);
-                                        fprintf(stderr,
-                                                "shots hook: switched to "
-                                                "Screenshots tab (index %d)\n",
-                                                tabs->indexOf(viewer));
-                                    } else {
-                                        fprintf(stderr,
-                                                "shots hook: viewer not "
-                                                "found\n");
-                                    }
+                                if (focusDock(window,
+                                              QStringLiteral("Screenshots"))) {
+                                    fprintf(stderr,
+                                            "shots hook: focused the "
+                                            "Screenshots dock window\n");
                                 } else {
                                     fprintf(stderr,
-                                            "shots hook: bottomTabs not found\n");
+                                            "shots hook: Screenshots dock "
+                                            "not found\n");
                                 }
                                 QTimer::singleShot(
                                     waitMs, [&window, &app, path] {
                                         app.processEvents();
-                                        // The demo's splitter test shrank
-                                        // the bottom pane; give it a normal
+                                        // The demo's dock-resize test shrank
+                                        // the bottom group; give it a normal
                                         // height so the gallery (and its
                                         // captions) fit the viewport.
-                                        if (auto *split = window.findChild<
-                                                QSplitter *>(QStringLiteral(
-                                            "layoutSplitter"))) {
-                                            split->setSizes({320, 400});
-                                            app.processEvents();
-                                        }
+                                        resizeDockGroups(window, 600, 320);
+                                        app.processEvents();
                                         saveImageGrab(&window, 
                                             path + ".shots.png");
                                         // Definitive paint check: render
@@ -858,43 +953,7 @@ static bool startHooks(QApplication &app, MainWindow &window)
                                                     scroll->viewport()
                                                         ->height());
                                         }
-                                        if (auto *tabs = window.findChild<
-                                                QTabWidget *>(QStringLiteral(
-                                            "rightTabs"))) {
-                                            fprintf(stderr,
-                                                    "rightTabs: %d tabs:",
-                                                    tabs->count());
-                                            for (int i = 0;
-                                                 i < tabs->count(); ++i) {
-                                                fprintf(stderr, " [%s]",
-                                                        tabs->tabText(i)
-                                                            .toUtf8()
-                                                            .constData());
-                                            }
-                                            fprintf(stderr, "\n");
-                                        }
-                                        if (auto *tabs = window.findChild<
-                                                QTabWidget *>(QStringLiteral(
-                                            "bottomTabs"))) {
-                                            fprintf(stderr,
-                                                    "bottomTabs: %d tabs:",
-                                                    tabs->count());
-                                            for (int i = 0;
-                                                 i < tabs->count(); ++i) {
-                                                fprintf(stderr, " [%s]",
-                                                        tabs->tabText(i)
-                                                            .toUtf8()
-                                                            .constData());
-                                            }
-                                            fprintf(stderr,
-                                                    "\ncurrent: '%s'\n",
-                                                    tabs->currentWidget()
-                                                        ? tabs->currentWidget()
-                                                              ->objectName()
-                                                              .toUtf8()
-                                                              .constData()
-                                                        : "?");
-                                        }
+                                        dumpDocks(window);
                                         if (auto *viewer = window.findChild<
                                                 QWidget *>(QStringLiteral(
                                             "screenshotsViewer"))) {
@@ -1129,20 +1188,7 @@ static bool startHooks(QApplication &app, MainWindow &window)
                                         }
                                         return total;
                                     };
-                                    if (auto *tabs = window.findChild<
-                                            QTabWidget *>(QStringLiteral(
-                                        "bottomTabs"))) {
-                                        fprintf(stderr,
-                                                "bottomTabs: %d tabs, "
-                                                "current '%s'\n",
-                                                tabs->count(),
-                                                tabs->currentWidget()
-                                                    ? tabs->currentWidget()
-                                                          ->objectName()
-                                                          .toUtf8()
-                                                          .constData()
-                                                    : "?");
-                                    }
+                                    dumpDocks(window);
                                     if (auto *tree = window.findChild<
                                             QTreeView *>(QStringLiteral(
                                         "filesTree"))) {
@@ -1695,16 +1741,12 @@ static bool startHooks(QApplication &app, MainWindow &window)
                                                 QLineEdit *>(
                                                 QStringLiteral("commandEdit"));
                                             auto *bar = console->verticalScrollBar();
-                                            // Shrink the console pane through
-                                            // the splitter so the log is many
-                                            // viewports tall and the scroll
-                                            // positions below are meaningful.
-                                            if (auto *split = window.findChild<
-                                                    QSplitter *>(
-                                                    QStringLiteral("layoutSplitter"))) {
-                                                split->setSizes({900, 110});
-                                                QApplication::processEvents();
-                                            }
+                                            // Shrink the console dock group
+                                            // so the log is many viewports
+                                            // tall and the scroll positions
+                                            // below are meaningful.
+                                            resizeDockGroups(window, 900, 110);
+                                            QApplication::processEvents();
                                             auto state = [&]() {
                                                 return QString("blocks=%1 max=%2 "
                                                                "value=%3")
@@ -1938,10 +1980,7 @@ static bool startHooks(QApplication &app, MainWindow &window)
                 app.quit();
                 return;
             }
-            if (auto *tabs = window.findChild<QTabWidget *>(
-                    QStringLiteral("bottomTabs"))) {
-                tabs->setCurrentWidget(treeWidget);
-            }
+            focusDock(window, QStringLiteral("Processes"));
             const int parsed = treeWidget->ingestPs(
                 agentId,
                 // Tab-separated like a current implant's ps output, with
@@ -2335,250 +2374,173 @@ static bool startHooks(QApplication &app, MainWindow &window)
         });
     } else if (const QString detachShot = qEnvironmentVariable("HALITE_DETACH_SHOT");
                !detachShot.isEmpty()) {
-        // Detach/re-dock verification for the detachable tabs:
+        // Floating-window verification for the ADS workflow:
         //   HALITE_DETACH_SHOT=/tmp/detach QT_QPA_PLATFORM=offscreen \
         //     ./halite_client_headless
-        // Detaches the Jobs tab and the Agents tab (index 0 since the
-        // agents list moved into the tab bar), screenshots the main
-        // window and every floating pane window, then closes the floating
-        // windows (which re-docks the tabs) and screenshots again. Text
-        // evidence: the tab list before/after.
-        auto listTabs = [&window] {
-            QStringList names;
-            if (auto *tabs = window.findChild<QTabWidget *>()) {
-                for (int i = 0; i < tabs->count(); ++i) {
-                    names << tabs->tabText(i);
-                }
-            }
-            return names;
-        };
-        QTimer::singleShot(200, [&window, listTabs] {
-            window.detachTabAt(2); // Jobs (Event log sits at index 1)
-            window.detachTabAt(0); // Agents
-            fprintf(stderr, "tabs after detach: %s\n",
-                    listTabs().join(", ").toUtf8().constData());
-        });
-        QTimer::singleShot(800, [&window, &app, path = detachShot] {
+        // Floats the Jobs and Agents panes, screenshots their floating
+        // containers, closes them (which re-docks the panes), and screenshots
+        // the main window again.
+        QTimer::singleShot(200, [&window, &app, path = detachShot] {
+            QWidget *jobs = window.detachTabAt(2);   // Jobs
+            QWidget *agents = window.detachTabAt(0); // Agents
+            QApplication::processEvents();
+            fprintf(stderr, "tabs after detach:\n");
+            dumpDocks(window);
+
             saveImageGrab(&window, path + ".main-detached.png");
-            for (QWidget *w : QApplication::topLevelWidgets()) {
-                if (w != &window && w->isVisible()) {
-                    saveImageGrab(w, 
-                        path + "." + w->windowTitle() + "-detached.png");
-                    // Widget-tree probe: a re-parented tab page can stay
-                    // explicitly hidden (the tab stack hid it), which makes
-                    // the floating window render an empty pane.
+            for (QWidget *win : {jobs, agents}) {
+                if (win && win->isVisible()) {
+                    saveImageGrab(win, path + "." + win->windowTitle()
+                                                + "-detached.png");
                     fprintf(stderr, "floating window '%s' size %dx%d\n",
-                            w->windowTitle().toUtf8().constData(),
-                            w->width(), w->height());
-                    const auto kids = w->findChildren<QWidget *>();
-                    for (QWidget *child : kids) {
-                        if (child->parentWidget() != w) {
-                            continue;
-                        }
-                        fprintf(stderr, "  pane '%s' (%s) vis:%d hidden:%d "
-                                        "geo:%dx%d+%d+%d\n",
-                                child->objectName().toUtf8().constData(),
-                                child->metaObject()->className(),
-                                static_cast<int>(child->isVisible()),
-                                static_cast<int>(child->isHidden()),
-                                child->width(), child->height(),
-                                child->x(), child->y());
-                    }
+                            win->windowTitle().toUtf8().constData(),
+                            win->width(), win->height());
                 }
             }
+
+            for (QWidget *win : {jobs, agents}) {
+                if (win) {
+                    win->close();
+                }
+            }
+            QApplication::processEvents();
+
+            focusDock(window, QStringLiteral("Agents"));
+            QApplication::processEvents();
+            saveImageGrab(&window, path + ".main-redocked.png");
+            fprintf(stderr, "tabs after re-dock:\n");
+            dumpDocks(window);
+            app.quit();
         });
-        QTimer::singleShot(1400, [&window, &app, path = detachShot, listTabs] {
-            for (QWidget *w : QApplication::topLevelWidgets()) {
-                if (w != &window && w->isVisible()) {
-                    // Click the floating window's actual × button (the
-                    // path a user takes), not close() directly.
-                    if (auto *closeButton = w->findChild<QToolButton *>(
-                            QStringLiteral("windowClose"))) {
-                        closeButton->click();
-                    } else {
-                        w->close();
-                    }
+    } else if (const QString dockShot = qEnvironmentVariable("HALITE_DOCK_SHOT");
+               !dockShot.isEmpty()) {
+        // Undockable-pane verification for the ADS workflow:
+        //   HALITE_DOCK_SHOT=/tmp/dock QT_QPA_PLATFORM=offscreen \
+        //     ./halite_client_headless
+        // Floats Jobs and Agents out of their dock areas, screenshots the
+        // floating containers, then closes them to re-dock the panes.
+        QTimer::singleShot(200, [&window, &app, path = dockShot] {
+            QWidget *jobs = window.detachTabAt(2);   // Jobs
+            QWidget *agents = window.detachTabAt(0); // Agents
+            QApplication::processEvents();
+            fprintf(stderr, "tabs after undock:\n");
+            dumpDocks(window);
+            saveImageGrab(&window, path + ".1-undocked.png");
+
+            for (QWidget *win : {jobs, agents}) {
+                if (win && win->isVisible()) {
+                    saveImageGrab(win, path + "." + win->windowTitle()
+                                                + "-floating.png");
                 }
             }
-            QTimer::singleShot(300, [&window, &app, path, listTabs] {
-                saveImageGrab(&window, path + ".main-redocked.png");
-                fprintf(stderr, "tabs after re-dock: %s\n",
-                        listTabs().join(", ").toUtf8().constData());
-                if (auto *table = window.findChild<QTableWidget *>(
-                        QStringLiteral("agentsTable"))) {
-                    fprintf(stderr, "agentsTable visible in main window: %d\n",
-                            static_cast<int>(table->isVisible()));
+
+            for (QWidget *win : {jobs, agents}) {
+                if (win) {
+                    win->close();
                 }
-                // Re-docked tabs must carry their themed × again (the
-                // parked button is re-attached, not a fresh/dangling one).
-                if (auto *tabs = window.findChild<QTabWidget *>(
-                        QStringLiteral("rightTabs"))) {
-                    int themed = 0;
-                    for (int i = 0; i < tabs->count(); ++i) {
-                        auto *button = qobject_cast<QToolButton *>(
-                            tabs->tabBar()->tabButton(i, QTabBar::RightSide));
-                        if (button
-                            && button->objectName()
-                                   == QLatin1String("tabCloseButton")
-                            && button->isVisible()) {
-                            ++themed;
-                        }
-                    }
-                    fprintf(stderr, "re-docked tabs with visible themed ×: "
-                                    "%d/%d\n",
-                            themed, tabs->count());
-                }
-                app.quit();
-            });
+            }
+            QApplication::processEvents();
+            fprintf(stderr, "tabs after re-dock:\n");
+            dumpDocks(window);
+            saveImageGrab(&window, path + ".2-redocked.png");
+            app.quit();
         });
     } else if (const QString tabTest = qEnvironmentVariable("HALITE_TABTEST");
                !tabTest.isEmpty()) {
-        // Closeable-tabs + View-menu verification:
+        // ADS pane visibility + View-menu + agent title verification:
         //   HALITE_TABTEST=/tmp/tabtest QT_QPA_PLATFORM=offscreen \
         //     ./halite_client_headless
-        // Clicks the × on the Jobs (main strip) and Screenshots (bottom
-        // strip) tabs through the tab bars' close buttons, checks both
-        // left the strip and their View toggles unchecked, re-opens each
-        // through its toggle, and checks the tab is back at its original
-        // slot with the toggle checked again. Saves a window shot and the
-        // open View menu for the checkmark/close-button look.
-        auto listTabs = [&window](const char *objName) {
-            QStringList names;
-            if (auto *tabs =
-                    window.findChild<QTabWidget *>(QString::fromLatin1(objName))) {
-                for (int i = 0; i < tabs->count(); ++i) {
-                    names << tabs->tabText(i);
-                }
-            }
-            return names;
-        };
+        // Selects a fake agent row and checks the agent-scoped viewer pane
+        // titles pick up [id]-<view>. Then closes and re-opens the Jobs and
+        // Screenshots panes through their native View-menu toggle actions.
         auto findAction = [&window](const QString &text) -> QAction * {
-            for (QAction *action : window.menuBar()->findChildren<QAction *>()) {
+            for (QAction *action : window.findChildren<QAction *>()) {
                 if (action->text() == text) {
                     return action;
                 }
             }
             return nullptr;
         };
-        auto clickClose = [&window](const char *objName, const QString &tabName) {
-            auto *tabs =
-                window.findChild<QTabWidget *>(QString::fromLatin1(objName));
-            if (!tabs) {
-                return false;
-            }
-            for (int i = 0; i < tabs->count(); ++i) {
-                if (tabs->tabText(i) == tabName) {
-                    if (auto *button = qobject_cast<QAbstractButton *>(
-                            tabs->tabBar()->tabButton(i, QTabBar::RightSide))) {
-                        button->click();
-                        return true;
-                    }
-                    return false;
-                }
-            }
-            return false;
-        };
-        // Every docked tab must carry the themed × button — not a stock
-        // grey one. Closed tabs park their button hidden inside the bar
-        // (reused on re-dock), so unattached buttons are only stray when
-        // visible; the bar's scroll buttons are also QToolButtons, so
-        // only buttons named tabCloseButton are counted.
-        auto checkCloseButtons = [&window](const char *objName) {
-            auto *tabs =
-                window.findChild<QTabWidget *>(QString::fromLatin1(objName));
-            if (!tabs) {
-                return;
-            }
-            QSet<QToolButton *> attached;
-            int themed = 0;
-            for (int i = 0; i < tabs->count(); ++i) {
-                auto *button = qobject_cast<QToolButton *>(
-                    tabs->tabBar()->tabButton(i, QTabBar::RightSide));
-                if (button
-                    && button->objectName() == QLatin1String("tabCloseButton")) {
-                    ++themed;
-                    attached.insert(button);
-                } else {
-                    fprintf(stderr, "%s[%s] close button: MISSING/WRONG\n",
-                            objName, tabs->tabText(i).toUtf8().constData());
-                }
-            }
-            int parked = 0;
-            int stray = 0;
-            for (QToolButton *button
-                 : tabs->tabBar()->findChildren<QToolButton *>()) {
-                if (button->objectName() == QLatin1String("tabCloseButton")
-                    && !attached.contains(button)) {
-                    if (button->isVisible()) {
-                        ++stray;
-                        fprintf(stderr, "  stray: vis=1 geo=%dx%d@(%d,%d)\n",
-                                button->width(), button->height(), button->x(),
-                                button->y());
-                    } else {
-                        ++parked; // closed tab's button, waiting to be reused
-                    }
-                }
-            }
-            fprintf(stderr, "%s: %d/%d themed, %d parked, %d stray\n", objName,
-                    themed, tabs->count(), parked, stray);
-        };
         QTimer::singleShot(300,
-                          [&window, &app, listTabs, clickClose, findAction,
-                           checkCloseButtons, path = tabTest] {
-            const auto dump = [&listTabs] {
-                fprintf(stderr, "rightTabs: %s\n",
-                        listTabs("rightTabs").join(", ").toUtf8().constData());
-                fprintf(stderr, "bottomTabs: %s\n",
-                        listTabs("bottomTabs").join(", ").toUtf8().constData());
+                           [&window, &app, findAction, path = tabTest] {
+            const auto state = [](QAction *action) {
+                return action ? static_cast<int>(action->isChecked()) : -1;
             };
             fprintf(stderr, "menu bar:");
             for (QAction *action : window.menuBar()->actions()) {
                 fprintf(stderr, " [%s]", action->text().toUtf8().constData());
             }
             fprintf(stderr, "\n");
-            dump();
+            fprintf(stderr, "dock titles: %s\n",
+                    dockTitles(window).join(", ").toUtf8().constData());
+            dumpDocks(window);
+            dumpTabBars(window);
 
-            // Close both tabs through their × buttons.
-            const bool jobsClosed = clickClose("rightTabs", QStringLiteral("Jobs"));
-            const bool shotsClosed =
-                clickClose("bottomTabs", QStringLiteral("Screenshots"));
-            fprintf(stderr, "close buttons fired: jobs=%d screenshots=%d\n",
-                    static_cast<int>(jobsClosed), static_cast<int>(shotsClosed));
-            dump();
-
-            // Checkpoint right after the hide cycle: the closed tabs' ×
-            // buttons must be parked (hidden), not stray (visible).
-            QApplication::processEvents();
-            fprintf(stderr, "-- after close --\n");
-            checkCloseButtons("rightTabs");
-            checkCloseButtons("bottomTabs");
-
-            // The View toggles must be unchecked for the closed tabs...
-            QAction *jobsAction = findAction(QStringLiteral("Jobs"));
-            QAction *shotsAction = findAction(QStringLiteral("Screenshots"));
-            const auto state = [](QAction *action) {
-                return action ? static_cast<int>(action->isChecked()) : -1;
-            };
-            fprintf(stderr, "toggles after close: Jobs=%d Screenshots=%d "
-                            "(expect 0 0)\n",
-                    state(jobsAction), state(shotsAction));
-
-            // ...and re-opening through the toggle restores the slot.
-            if (jobsAction) {
-                jobsAction->trigger();
+            ads::CDockManager *manager = dockManager(window);
+            ads::CDockWidget *jobs = findDock(window, QStringLiteral("Jobs"));
+            ads::CDockWidget *shots =
+                findDock(window, QStringLiteral("Screenshots"));
+            ads::CDockWidget *console =
+                findDock(window, QStringLiteral("Console"));
+            ads::CDockWidget *files = findDock(window, QStringLiteral("Files"));
+            ads::CDockWidget *agents =
+                findDock(window, QStringLiteral("Agents"));
+            if (!manager || !jobs || !shots || !console || !files || !agents) {
+                fprintf(stderr, "tab test: required dock manager/pane missing\n");
+                ++g_hookFailures;
+                app.quit();
+                return;
             }
-            if (shotsAction) {
-                shotsAction->trigger();
-            }
-            QApplication::processEvents();
-            dump();
-            fprintf(stderr, "toggles after reopen: Jobs=%d Screenshots=%d "
-                            "(expect 1 1)\n",
-                    state(jobsAction), state(shotsAction));
-            checkCloseButtons("rightTabs");
-            checkCloseButtons("bottomTabs");
+            // Use each dock's own native toggle action. Searching arbitrary
+            // QAction children is unreliable here: ADS parents these actions
+            // to their CDockWidget, and the recursive child search does not
+            // consistently expose every one of them.
+            QAction *jobsAction = jobs->toggleViewAction();
+            QAction *shotsAction = shots->toggleViewAction();
 
-            // Visual evidence: the window, then the open View menu.
+            QTableWidget *table = agents && agents->widget()
+                ? agents->widget()->findChild<QTableWidget *>(
+                      QStringLiteral("agentsTable"))
+                : nullptr;
+            if (table) {
+                table->setRowCount(1);
+                auto *idItem = new QTableWidgetItem(
+                        QStringLiteral("test-agent"));
+                idItem->setData(Qt::UserRole, QStringLiteral("test-agent"));
+                table->setItem(0, 0, idItem);
+                table->setCurrentCell(0, 0);
+                QApplication::processEvents();
+                fprintf(stderr,
+                        "agent titles: console='%s' files='%s' "
+                        "(expect [test-agent]-console / [test-agent]-files)\n",
+                        console->windowTitle().toUtf8().constData(),
+                        files->windowTitle().toUtf8().constData());
+            }
+
+            if (jobsAction) jobsAction->trigger();
+            if (shotsAction) shotsAction->trigger();
+            QApplication::processEvents();
+            fprintf(stderr, "after hide: Jobs=%d Screenshots=%d "
+                            "(closed: %d %d; expect 0 0, 1 1)\n",
+                    state(jobsAction), state(shotsAction),
+                    static_cast<int>(jobs->isClosed()),
+                    static_cast<int>(shots->isClosed()));
+            dumpTabBars(window);
+
+            if (jobsAction) jobsAction->trigger();
+            if (shotsAction) shotsAction->trigger();
+            QApplication::processEvents();
+            focusDock(window, QStringLiteral("Jobs"));
+            focusDock(window, QStringLiteral("Screenshots"));
+            QApplication::processEvents();
+            fprintf(stderr, "after re-open: Jobs=%d Screenshots=%d "
+                            "(closed: %d %d; expect 1 1, 0 0)\n",
+                    state(jobsAction), state(shotsAction),
+                    static_cast<int>(jobs->isClosed()),
+                    static_cast<int>(shots->isClosed()));
+            dumpTabBars(window);
+            dumpDocks(window);
+
             saveImageGrab(&window, path + ".main.png");
             if (auto *viewAction = findAction(QStringLiteral("&View"))) {
                 if (auto *menu = viewAction->menu()) {
@@ -2604,14 +2566,7 @@ static bool startHooks(QApplication &app, MainWindow &window)
             demoConnect(window, demo);
             // Give the history fetch and the hub attach time to land.
             QTimer::singleShot(1500, [&window, &app, path] {
-                auto *tabs = window.findChild<QTabWidget *>(
-                    QStringLiteral("rightTabs"));
-                for (int i = 0; tabs && i < tabs->count(); ++i) {
-                    if (tabs->tabText(i) == QLatin1String("Event log")) {
-                        tabs->setCurrentIndex(i);
-                        break;
-                    }
-                }
+                focusDock(window, QStringLiteral("Event log"));
                 QApplication::processEvents();
                 auto *table = window.findChild<QTableWidget *>(
                     QStringLiteral("eventLogTable"));
@@ -2650,14 +2605,7 @@ static bool startHooks(QApplication &app, MainWindow &window)
             demoConnect(window, demo);
             // Give the REST fetches and the hub attach time to land.
             QTimer::singleShot(1500, [&window, &app, path] {
-                auto *tabs =
-                    window.findChild<QTabWidget *>(QStringLiteral("rightTabs"));
-                for (int i = 0; tabs && i < tabs->count(); ++i) {
-                    if (tabs->tabText(i) == QLatin1String("Graph")) {
-                        tabs->setCurrentIndex(i);
-                        break;
-                    }
-                }
+                focusDock(window, QStringLiteral("Graph"));
                 QApplication::processEvents();
                 auto *graph =
                     window.findChild<GraphView *>(QStringLiteral("graphView"));

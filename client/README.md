@@ -7,7 +7,8 @@ updates (agent check-ins, task dispatch/completion, listener changes).
 ## Build
 
 Requires Qt 6 with Widgets, Network, WebSockets, Pdf, and PdfWidgets
-(tested with 6.12):
+(tested with 6.12), plus Qt Advanced Docking System (Arch package
+`qt-advanced-docking-system`):
 
 ```sh
 cmake -B build -DCMAKE_BUILD_TYPE=Release
@@ -43,16 +44,13 @@ cmake --build build -j
    agent lives in its row: ID, name, status, hostname, user, IP, last
    seen, sleep, pending tasks. Select a row and the command bar pops up
    below the console: type commands (Cobalt Strike style — `help` lists
-   them, up/down recalls history). Any tab can be dragged off the tab bar
-   (or right-clicked → **Detach**) into its own window; closing that
-   window re-docks the tab. Every tab also carries a **×** close button:
-   closing it hides the tab (the pane stays alive), and the menu bar's
-   **View** menu re-opens any closed tab — its checkable entries mirror
-   what is docked (a closed or floating tab is unchecked). The bar also
-   has **File** (Connect, Exit), **Edit** (Clear log) and **Docs** (the
-   built-in documentation — see below). The border between the tab board
-   and the console is draggable — pull it to give the log more (or less)
-   room.
+    them, up/down recalls history). Panes use Qt Advanced Docking System:
+    drag a pane tab to snap it somewhere else, double-click it to float it,
+    or drag it out of the main window. Closing a floating window re-docks its
+    pane. Agent-scoped viewer panes show the selected implant's id — for
+    example `[agentid]-console` or `[agentid]-files`. The **View** menu can
+    hide/re-show any pane. The bar also has **File** (Connect, Exit), **Edit**
+    (Clear log) and **Docs** (the built-in documentation — see below).
 4. **Event log** tab (right beside Agents) — the server's own log, kept
    apart from the per-implant console: beacon check-ins and first
    connections ("beacon connected"), the task lifecycle, listener and
@@ -62,7 +60,7 @@ cmake --build build -j
    **Clear** drops the buffer. On Connect the tab is seeded with the
    server's persisted audit history (logins, task completions); from
    there everything streams live over the WebSocket.
-5. The bottom pane is a tab group — **Console**, **Files**, **Processes**,
+5. The bottom dock area is — **Console**, **Files**, **Processes**,
    **Screenshots**, **Downloads**.
    The Console tab has a log-level dropdown beside it: **Info** (default)
    shows what you do and what came back — typed commands with timestamps,
@@ -253,11 +251,11 @@ inputs are documented in the driver's header comment
 ```
 src/main.cpp           application entry (normal startup only: login dialog, main window, event loop)
 src/headless.cpp       optional demo/headless verification driver (separate halite_client_headless target, -DHALITE_CLIENT_HEADLESS=ON): env-driven hooks exercising the same public UI
-src/mainwindow.*       operator UI: menu bar (File/Edit/View/Docs with per-tab toggles), Agents/Event log/Jobs/Listeners/Payloads/Loaders/BOFs/Dotnet/Graph tabs, bottom tab pane (Console/Files/Processes/Screenshots/Downloads), command bar, agent quick actions, status-bar collection counts + connection/hosting indicators
+src/mainwindow.*       operator UI: menu bar (File/Edit/View/Docs with per-pane toggles), Qt Advanced Docking System panes (Agents/Event log/Jobs/Listeners/Payloads/Loaders/BOFs/Dotnet/Graph and Console/Files/Processes/Screenshots/Downloads), command bar, agent quick actions, status-bar collection counts + connection/hosting indicators
 src/filesbrowser.*     Files tab: lazy enum_dir directory browser (greyed unknown folders) + sortable file list + path box
 src/processtree.*      Processes tab: ps output parsed into a nested process tree
-src/screenshotsviewer.* Bottom-pane Screenshots tab: thumbnail gallery of an agent's screenshot captures + full-size view
-src/downloadsviewer.*  Bottom-pane Downloads tab: per-agent list of pulled files (path, filename, size, SHA-256), TXT/PDF preview pane, filename/content search, save-to-disk
+src/screenshotsviewer.* Bottom Screenshots tab: thumbnail gallery of an agent's screenshot captures + full-size view
+src/downloadsviewer.*  Bottom Downloads tab: per-agent list of pulled files (path, filename, size, SHA-256), TXT/PDF preview pane, filename/content search, save-to-disk
 src/docsviewer.*       Docs menu's documentation dialog: topic list + markdown content pane (QTextBrowser + the native QTextDocument markdown reader; overview, beacons, listeners, payloads, pivot beacons, ...; the command-reference topic renders MainWindow::commandReferenceText, the same table `help` prints)
 src/graphview.*        Graph tab: agents/listeners/pivot-chain topology graph (layered layout, pan/zoom, node interactions)
 src/listenerdialog.*   create/edit dialog for listener callback endpoints

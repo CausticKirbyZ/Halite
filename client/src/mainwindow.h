@@ -26,16 +26,22 @@ class QEvent;
 class QLabel;
 class QMenu;
 class QLineEdit;
-class QMouseEvent;
 class QPlainTextEdit;
 class QPoint;
 class QResizeEvent;
 class QPushButton;
-class QTabWidget;
 class QTableWidget;
 class QTimer;
 class QToolButton;
+class QToolBar;
 class QWidget;
+
+namespace ads {
+class CDockAreaWidget;
+class CDockManager;
+class CDockWidget;
+class CFloatingDockContainer;
+} // namespace ads
 
 class MainWindow : public QMainWindow
 {
@@ -48,7 +54,8 @@ public:
     // label at "user - server:port", then connects (REST + WebSocket).
     void applyLogin(const QUrl &url, const QString &username, const QString &apiKey);
 
-    // Drag a tab out or use its context menu. Closing the window re-docks it.
+    // Float the index-th registered top-group pane in an ADS floating
+    // container. The returned widget is the container (a QWidget subclass).
     QWidget *detachTabAt(int index);
 
     // Parses and dispatches one command line for *agentId* (empty = the
@@ -233,31 +240,25 @@ private:
     };
 
     void buildUi();
-    // Menu bar (File/Edit/View) + the View menu's per-tab toggles: every
-    // tab is closable (× on the tab), and the View menu re-opens the ones
-    // that were closed (or re-docks floating panes).
+    // Menu bar (File/Edit/View) + the View menu's per-tab toggles.
     void buildMenuBar();
+    // One ADS dock widget per page. hideTab/showTab are the quick-action
+    // paths that find a dock by its page widget.
     void registerTabToggle(QWidget *page, const QString &title,
-                           const QString &tip, bool bottom);
-    QToolButton *makeTabCloseButton(QWidget *page);
+                           const QString &tip, ads::CDockWidget *dock,
+                           bool bottom, bool agentScoped = false);
+    ads::CDockWidget *dockForPage(QWidget *page) const;
     void hideTab(QWidget *page);
     void showTab(QWidget *page);
-    void updateTabToggles();
-    // Strip-aware tab drag handling: *tabs* is the strip whose bar got
-    // the mouse event (both strips support detach + reorder, audit §6.8).
-    void handleTabMouse(QMouseEvent *mouse, QTabWidget *tabs);
-    QWidget *spawnDetachedWindow(QWidget *pane, const QString &title,
-                                 std::function<void()> reattach);
-    // The bottom strip's detach: same floating-window treatment as the
-    // main strip (the README and the tab tooltips both promise every tab
-    // can be dragged off — audit §6.8). *index* addresses the strip's
-    // current tab order.
+    // Agent-scoped viewer tabs carry the selected implant's id in their
+    // title ([id]-console, [id]-files, ...). Called whenever the selection
+    // changes so tab labels, View-menu entries and floating titles stay
+    // aligned.
+    void updateAgentWindowTitles();
+    // Floats the index-th pane of a registered top/bottom group.
     QWidget *detachTabAt(int index, bool bottom);
-    // Closes the floating window hosting *page* (its re-dock callback
-    // runs, then the empty window dies) — used when a re-dock arrives
-    // through the View menu while the pane is still floating, so no
-    // empty window is left behind (audit §6.8).
-    void closeDetachedWindowFor(QWidget *page);
+    void redockDock(ads::CDockWidget *dock);
+    void redockFloatingContainer(ads::CFloatingDockContainer *container);
     void populateAgentsTable(const QJsonArray &agents);
     // Picks an agent's row in the agents table by id — the one selection
     // path every surface funnels through (command bar, console, bottom
@@ -330,11 +331,6 @@ private:
     static QString quoteCommand(const QString &text);
     bool eventFilter(QObject *watched, QEvent *event) override;
     void resizeEvent(QResizeEvent *event) override;
-    // Closing the main window closes every detached pane's floating
-    // window first (re-docking them), so File → Exit actually quits even
-    // with a pane floating (audit §6.8: the parentless top-level window
-    // kept the application alive).
-    void closeEvent(QCloseEvent *event) override;
     QString selectedAgentId() const;
     QString selectedTaskId() const;
     QString selectedListenerId() const;
@@ -531,9 +527,8 @@ private:
     QTableWidget *m_tasksTable = nullptr;
     QPlainTextEdit *m_console = nullptr;
 
-    // bottom pane: Console tab + filesystem browser + process tree
-    QTabWidget *m_bottomTabs = nullptr;
-    QWidget *m_consolePage = nullptr; // the Console tab's page (graph opens it)
+    // bottom dock group: Console + filesystem browser + process tree
+    QWidget *m_consolePage = nullptr; // the Console page (graph opens it)
     FilesBrowser *m_filesBrowser = nullptr;
     ProcessTree *m_processTree = nullptr;
 
@@ -589,30 +584,36 @@ private:
     QPushButton *m_listenerPayloadButton = nullptr;
     QPushButton *m_deleteListenerButton = nullptr;
 
-    QTabWidget *m_rightTabs = nullptr;
-    QList<QWidget *> m_tabOrder; // Includes slots for floating pages.
-    QWidget *m_pressedTab = nullptr;
+    // Qt Advanced Docking System: every pane is a CDockWidget. The initial
+    // workspace/viewer areas mirror the previous top/bottom tab groups;
+    // ADS owns snapping, tabbing and floating from there.
+    ads::CDockManager *m_dockManager = nullptr;
+    ads::CDockAreaWidget *m_topArea = nullptr;
+    ads::CDockAreaWidget *m_bottomArea = nullptr;
+    // Guards the floating-window close filter: moving the panes back into
+    // the main container may itself close the now-empty floating window.
+    QSet<ads::CFloatingDockContainer *> m_redockingFloating;
+    QToolBar *m_commandToolBar = nullptr;
     // Per-strip row-change tracking: a currentCellChanged that only
     // moved the COLUMN within the same row must not re-trigger the
     // row's detail fetch / console line (audit §7.4).
     QHash<QTableWidget *, int> m_lastRows;
 
-    // View-menu toggles, one per tab (both strips). Everything needed to
-    // re-dock a closed tab at its original slot lives here: the page, its
-    // title/tooltip, and which strip it belongs to. The action's checked
-    // state mirrors "docked in the strip" — closing a tab or floating it
-    // in its own window unchecks it; re-opening re-docks and re-checks.
+    // View-menu toggles, one per dock widget. The action is the dock's own
+    // toggleViewAction(); the list also lets quick actions find a pane by
+    // its page widget.
     struct TabToggle {
         QWidget *page = nullptr;
         QAction *action = nullptr;
         QString title;
         QString tip;
-        bool bottom = false; // false: main strip, true: bottom strip
-        QToolButton *closeButton = nullptr; // the page's ×, reused for life
+        ads::CDockWidget *dock = nullptr;
+        bool bottom = false;
+        bool agentScoped = false;
+        int order = -1; // registration order for headless group helpers
     };
     QList<TabToggle> m_tabToggles;
     QMenu *m_viewMenu = nullptr;
-    QList<QWidget *> m_bottomTabOrder; // dock order of the bottom strip
 
     // screenshots tab (agent-scoped gallery of captured screenshots)
     ScreenshotsViewer *m_screenshotsViewer = nullptr;
@@ -620,8 +621,8 @@ private:
     // downloads tab (agent-scoped list of files pulled with `download`)
     DownloadsViewer *m_downloadsViewer = nullptr;
 
-    // Graph tab (session visualization graph; right-side strip, detachable
-    // like every other tab)
+    // Graph tab (session visualization graph; top group, detachable like
+    // every other tab)
     QWidget *m_graphPane = nullptr;
     GraphView *m_graphView = nullptr;
 
@@ -659,16 +660,6 @@ private:
     QTableWidget *m_dotnetsTable = nullptr;
     QPushButton *m_refreshDotnetsButton = nullptr;
     QPushButton *m_uploadDotnetButton = nullptr;
-
-    // Detached panes: floating window -> re-dock callback. Driven from
-    // eventFilter's Close handling (WA_DeleteOnClose destroys the window
-    // after the callback re-parented the pane back).
-    QHash<QWidget *, std::function<void()>> m_detachedPanes;
-    // Reverse index (floating window per pane): the View menu's re-dock
-    // closes the pane's floating window first, so re-docking a floating
-    // page never leaves an empty window whose later close would run the
-    // reattach callback a second time (audit §6.8).
-    QHash<QWidget *, QWidget *> m_detachedOwners;
 
     ApiClient m_api;
     WsClient m_ws;

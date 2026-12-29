@@ -1,0 +1,12 @@
+/home/valerye/Documents/git_repos/Halite/client/build-debug/CMakeFiles/halite_client.dir
+/home/valerye/Documents/git_repos/Halite/client/build-debug/CMakeFiles/halite_client_headless.dir
+/home/valerye/Documents/git_repos/Halite/client/build-debug/CMakeFiles/edit_cache.dir
+/home/valerye/Documents/git_repos/Halite/client/build-debug/CMakeFiles/rebuild_cache.dir
+/home/valerye/Documents/git_repos/Halite/client/build-debug/CMakeFiles/list_install_components.dir
+/home/valerye/Documents/git_repos/Halite/client/build-debug/CMakeFiles/install.dir
+/home/valerye/Documents/git_repos/Halite/client/build-debug/CMakeFiles/install/local.dir
+/home/valerye/Documents/git_repos/Halite/client/build-debug/CMakeFiles/install/strip.dir
+/home/valerye/Documents/git_repos/Halite/client/build-debug/CMakeFiles/halite_client_autogen_timestamp_deps.dir
+/home/valerye/Documents/git_repos/Halite/client/build-debug/CMakeFiles/halite_client_autogen.dir
+/home/valerye/Documents/git_repos/Halite/client/build-debug/CMakeFiles/halite_client_headless_autogen_timestamp_deps.dir
+/home/valerye/Documents/git_repos/Halite/client/build-debug/CMakeFiles/halite_client_headless_autogen.dir

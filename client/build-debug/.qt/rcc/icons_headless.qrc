@@ -1,0 +1,8 @@
+<RCC>
+  <qresource prefix="/">
+    <file alias="assets/halite_client.svg">/home/valerye/Documents/git_repos/Halite/client/assets/halite_client.svg</file>
+    <file alias="assets/beacon_computer.svg">/home/valerye/Documents/git_repos/Halite/client/assets/beacon_computer.svg</file>
+    <file alias="assets/beacon_computer_privileged.svg">/home/valerye/Documents/git_repos/Halite/client/assets/beacon_computer_privileged.svg</file>
+  </qresource>
+</RCC>
+

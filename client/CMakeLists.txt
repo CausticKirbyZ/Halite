@@ -6,6 +6,9 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_AUTOMOC ON)
 
 find_package(Qt6 REQUIRED COMPONENTS Widgets Network WebSockets Pdf PdfWidgets)
+# Docking system for the operator panes. The Arch package is
+# qt-advanced-docking-system; its CMake target links Qt6::Widgets/xcb too.
+find_package(qtadvanceddocking-qt6 REQUIRED CONFIG)
 
 # Everything except the entry point, shared by the production client and
 # the optional headless driver below (both link the same UI).
@@ -109,6 +112,7 @@ if(HALITE_CLIENT_HEADLESS)
         Qt6::WebSockets
         Qt6::Pdf
         Qt6::PdfWidgets
+        ads::qtadvanceddocking-qt6
     )
 endif()
 
@@ -125,4 +129,5 @@ target_link_libraries(halite_client PRIVATE
     Qt6::WebSockets
     Qt6::Pdf
     Qt6::PdfWidgets
+    ads::qtadvanceddocking-qt6
 )

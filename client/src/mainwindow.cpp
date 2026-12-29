@@ -1,6 +1,7 @@
 #include "mainwindow.h"
 #include "palette.h"
 #include "serverurl.h"
+#include "theme.h"
 #include "uicommon.h"
 #include "uifmt.h"
 #include "windowframe.h"
@@ -16,10 +17,15 @@
 #include "processtree.h"
 #include "screenshotsviewer.h"
 
+#include <DockAreaWidget.h>
+#include <DockManager.h>
+#include <DockSplitter.h>
+#include <DockWidget.h>
+#include <FloatingDockContainer.h>
+
 #include <QApplication>
 #include <QAction>
 #include <QClipboard>
-#include <QCloseEvent>
 #include <QColor>
 #include <QComboBox>
 #include <QInputDialog>
@@ -56,13 +62,12 @@
 #include <QScrollBar>
 #include <QScreen>
 #include <QSpinBox>
-#include <QSplitter>
 #include <QStatusBar>
-#include <QTabBar>
 #include <QTabWidget>
 #include <QTableWidget>
 #include <QTableWidgetItem>
 #include <QTimer>
+#include <QToolBar>
 #include <QUrlQuery>
 #include <QVariant>
 #include <QToolButton>
@@ -523,13 +528,11 @@ MainWindow::MainWindow(QWidget *parent)
     appendConsole(QStringLiteral("ready — the login dialog connects the client"));
 }
 
-// One tab-page frame (plan §3.5): a bare widget with the zero-margin
-// VBox every page in the main strip uses — the visible panel framing
-// comes from QSS on the page's object name, the layout only stacks the
-// page's contents. *page* receives the new widget; the returned layout
-// fills it. Only the main-strip pages share this frame: the bottom
-// strip's console page is an HBox row and consolePane carries its own
-// margins.
+// One tab-page frame (plan §3.5): a bare widget with the zero-margin VBox
+// most pages use — the visible panel framing comes from the tab chrome, the
+// layout only stacks the page's contents. *page* receives the new widget;
+// the returned layout fills it. The Console page is the exception: it is an
+// HBox row with its own controls.
 static QVBoxLayout *beginTabPage(QWidget *&page)
 {
     page = new QWidget;
@@ -540,19 +543,66 @@ static QVBoxLayout *beginTabPage(QWidget *&page)
 
 void MainWindow::buildUi()
 {
-    // The menu bar (File/Edit/View) lives above the central widget; the
-    // View menu's tab toggles are registered as the tabs are built below.
+    // The menu bar (File/Edit/View) lives above the tab area; the View
+    // menu's tab toggles are registered as the pages are built below.
     buildMenuBar();
 
-    auto *central = new QWidget(this);
-    auto *root = new QVBoxLayout(central);
+    // Qt Advanced Docking System: the manager becomes this QMainWindow's
+    // central widget. Every page is a CDockWidget; the first workspace pane
+    // starts the top area and the first viewer pane the bottom area, then
+    // later panes are tabified into their group. ADS owns dragging, snapping,
+    // floating and re-docking from there.
+    ads::CDockManager::setConfigFlags(
+        ads::CDockManager::DefaultOpaqueConfig
+        | ads::CDockManager::AllTabsHaveCloseButton);
+    m_dockManager = new ads::CDockManager(this);
+    m_dockManager->setObjectName(QStringLiteral("dockManager"));
+    // ADS applies its own default stylesheet to the manager, which would
+    // otherwise win over the application-wide Halite theme. Append the same
+    // theme (including its ADS overrides) after ADS's rules so both the
+    // palette and ADS's built-in title-bar icons survive.
+    m_dockManager->setStyleSheet(m_dockManager->styleSheet()
+                                 + QLatin1Char('\n')
+                                 + cyberThemeQss());
+    connect(m_dockManager, &ads::CDockManager::floatingWidgetCreated, this,
+            [this](ads::CFloatingDockContainer *floating) {
+                // Closing a floating ADS window re-docks its panes rather
+                // than leaving the operator with a closed pane (the old
+                // custom floating-window behaviour).
+                floating->installEventFilter(this);
+            });
 
-    // ---- tab area: the agents list is the first tab (it used to be a
-    // bottom pane; the old "Agent" detail tab it replaced only repeated
-    // what the agent rows already show), followed by Jobs, Listeners and
-    // Payloads.
-    m_rightTabs = new QTabWidget;
-    m_rightTabs->setObjectName(QStringLiteral("rightTabs"));
+    const QString dragTip = QStringLiteral(
+        "Drag this tab to reorder or snap it somewhere else. Drag it out of "
+        "the window to float it; closing the floating window re-docks it.");
+    auto addPageDock = [this, dragTip](QWidget *page, const QString &title,
+                                       bool bottom = false,
+                                       bool agentScoped = false) {
+        auto *dock = m_dockManager->createDockWidget(title);
+        QString objectName = page->objectName();
+        if (objectName.isEmpty()) {
+            objectName = title;
+            objectName.remove(QStringLiteral(" "));
+        }
+        // Object names stay stable even when agent-scoped display titles
+        // change; ADS uses them for its dock-widget registry and state.
+        dock->setObjectName(objectName + QStringLiteral("Dock"));
+        dock->setFeatures(ads::CDockWidget::DockWidgetClosable
+                          | ads::CDockWidget::DockWidgetMovable
+                          | ads::CDockWidget::DockWidgetFloatable);
+        dock->setWidget(page, ads::CDockWidget::ForceNoScrollArea);
+        dock->setTabToolTip(dragTip);
+
+        auto &area = bottom ? m_bottomArea : m_topArea;
+        const auto dockArea = bottom ? ads::BottomDockWidgetArea
+                                     : ads::TopDockWidgetArea;
+        if (!area) {
+            area = m_dockManager->addDockWidget(dockArea, dock);
+        } else {
+            m_dockManager->addDockWidgetTabToArea(dock, area);
+        }
+        registerTabToggle(page, title, dragTip, dock, bottom, agentScoped);
+    };
 
     // ---- Agents tab: the implant list with its Refresh/Delete buttons.
     // Detach works like every other tab (drag off the bar or right-click).
@@ -623,7 +673,7 @@ void MainWindow::buildUi()
     m_agentsTable->setColumnWidth(0, 116);
     agentsLayout->addWidget(m_agentsTable);
 
-    m_rightTabs->addTab(m_agentsPane, QStringLiteral("Agents"));
+    addPageDock(m_agentsPane, QStringLiteral("Agents"));
 
     // ---- Event log tab: the server's own log — beacon check-ins and
     // connections, task lifecycle, listener/payload changes, operator
@@ -676,7 +726,7 @@ void MainWindow::buildUi()
     m_eventLogTable->setColumnWidth(2, 220); // Agent
     eventLogLayout->addWidget(m_eventLogTable);
 
-    m_rightTabs->addTab(m_eventLogPane, QStringLiteral("Event log"));
+    addPageDock(m_eventLogPane, QStringLiteral("Event log"));
 
     // ---- Jobs tab: the task queue. Every command (typed or scripted)
     // becomes a task with a lifecycle — queued -> dispatched ->
@@ -692,7 +742,7 @@ void MainWindow::buildUi()
     m_tasksTable->setObjectName(QStringLiteral("tasksTable"));
     jobsLayout->addWidget(m_tasksTable);
 
-    m_rightTabs->addTab(jobsTab, QStringLiteral("Jobs"));
+    addPageDock(jobsTab, QStringLiteral("Jobs"));
 
     // ---- Listeners tab: callback endpoints and their live sockets
     QWidget *listenersTab = nullptr;
@@ -728,7 +778,7 @@ void MainWindow::buildUi()
                                       QStringLiteral("Created")});
     listenersLayout->addWidget(m_listenersTable);
 
-    m_rightTabs->addTab(listenersTab, QStringLiteral("Listeners"));
+    addPageDock(listenersTab, QStringLiteral("Listeners"));
 
     // ---- Payloads tab: build queue
     QWidget *payloadsTab = nullptr;
@@ -770,7 +820,7 @@ void MainWindow::buildUi()
             &MainWindow::showPayloadsMenu);
     payloadsLayout->addWidget(m_payloadsTable);
 
-    m_rightTabs->addTab(payloadsTab, QStringLiteral("Payloads"));
+    addPageDock(payloadsTab, QStringLiteral("Payloads"));
 
     // ---- Loaders tab: stored, editable loader templates (docs/protocol.md
     // "Loaders"). Templates are Crinja/Jinja text rendered around a bin
@@ -795,7 +845,7 @@ void MainWindow::buildUi()
                                     QStringLiteral("Created"), QStringLiteral("Updated")});
     loadersLayout->addWidget(m_loadersTable);
 
-    m_rightTabs->addTab(loadersTab, QStringLiteral("Loaders"));
+    addPageDock(loadersTab, QStringLiteral("Loaders"));
 
     // ---- BOFs tab: stored COFF objects (docs/protocol.md "BOFs"). Upload
     // here; right-click a row for Info / Delete / Run on implant. The
@@ -821,7 +871,7 @@ void MainWindow::buildUi()
             &MainWindow::showBofsMenu);
     bofsLayout->addWidget(m_bofsTable);
 
-    m_rightTabs->addTab(bofsTab, QStringLiteral("BOFs"));
+    addPageDock(bofsTab, QStringLiteral("BOFs"));
 
     // ---- Dotnet tab: stored .NET executables (docs/protocol.md "Dotnet").
     // Upload here; right-click a row for Info / Delete / Run on implant.
@@ -849,7 +899,7 @@ void MainWindow::buildUi()
             &MainWindow::showDotnetsMenu);
     dotnetsLayout->addWidget(m_dotnetsTable);
 
-    m_rightTabs->addTab(dotnetsTab, QStringLiteral("Dotnet"));
+    addPageDock(dotnetsTab, QStringLiteral("Dotnet"));
 
     // ---- Graph tab: the session visualization graph (Cobalt Strike pivot
     // graph style). One node per implant (cyan = active, red dashed =
@@ -900,53 +950,12 @@ void MainWindow::buildUi()
         "and bottom panels follow the selection"));
     graphLayout->addWidget(m_graphView, 1);
 
-    m_rightTabs->addTab(m_graphPane, QStringLiteral("Graph"));
+    addPageDock(m_graphPane, QStringLiteral("Graph"));
 
-    m_rightTabs->setMovable(true);
-    // Each tab also gets its themed × button (registerTabToggle installs
-    // it — the stock QTabBar close button paints a fixed grey glyph QSS
-    // can't recolour). Clicking one hides the tab; the page stays alive
-    // (hidden inside the widget) so the View menu can re-open it. Same
-    // treatment for both strips.
-    for (int i = 0; i < m_rightTabs->count(); ++i) {
-        m_tabOrder.append(m_rightTabs->widget(i));
-        m_rightTabs->setTabToolTip(
-            i, QStringLiteral("Drag along the bar to reorder. Drag away or right-click to detach."));
-        registerTabToggle(m_rightTabs->widget(i), m_rightTabs->tabText(i),
-                          m_rightTabs->tabToolTip(i), /*bottom=*/false);
-    }
-    connect(m_rightTabs->tabBar(), &QTabBar::tabMoved, this, [this]() {
-        // Qt has updated the stack. Reorder only the docked slots so floating
-        // pages can return in any order without shifting each other.
-        int index = 0;
-        for (QWidget *&page : m_tabOrder) {
-            if (m_rightTabs->indexOf(page) >= 0) {
-                page = m_rightTabs->widget(index++);
-            }
-        }
-    });
-    m_rightTabs->tabBar()->installEventFilter(this);
-
-    // ---- resizable split: the tab board (agents/jobs/...) on top, the
-    // console log strip below, drag the border between them to give
-    // either more room (the old fixed 220px console cap is gone).
-    auto *layoutSplitter = new QSplitter(Qt::Vertical);
-    layoutSplitter->setObjectName(QStringLiteral("layoutSplitter"));
-    layoutSplitter->setChildrenCollapsible(false);
-    layoutSplitter->addWidget(m_rightTabs);
-
-    // ---- bottom pane: the console log, the implant's filesystem browser
-    // and its process tree share the strip as tabs (Cobalt Strike keeps
-    // its viewers down here too). The panel border comes from the
-    // consolePane QSS rule; the tab widget itself frames nothing.
-    auto *consolePane = new QWidget;
-    consolePane->setObjectName(QStringLiteral("consolePane"));
-    auto *consolePaneLayout = new QVBoxLayout(consolePane);
-    consolePaneLayout->setContentsMargins(4, 4, 4, 4);
-    consolePaneLayout->setSpacing(4);
-
-    m_bottomTabs = new QTabWidget;
-    m_bottomTabs->setObjectName(QStringLiteral("bottomTabs"));
+    // ---- viewer panes: the console log, the implant's filesystem browser
+    // and its viewers. The separator only keeps the View menu grouped; every
+    // pane starts in the bottom ADS dock area.
+    m_viewMenu->addSeparator();
 
     auto *consoleTab = new QWidget;
     auto *consoleRow = new QHBoxLayout(consoleTab);
@@ -975,13 +984,13 @@ void MainWindow::buildUi()
             });
     consoleRow->addWidget(m_console, 1);
     consoleRow->addWidget(m_logLevelBox, 0, Qt::AlignTop);
-    m_bottomTabs->addTab(consoleTab, QStringLiteral("Console"));
+    addPageDock(consoleTab, QStringLiteral("Console"), true, true);
     m_consolePage = consoleTab; // the graph's "open console" targets this page
 
     // Filesystem browser: one enum_dir task per folder, on demand.
     m_filesBrowser = new FilesBrowser;
     m_filesBrowser->setObjectName(QStringLiteral("filesBrowser"));
-    m_bottomTabs->addTab(m_filesBrowser, QStringLiteral("Files"));
+    addPageDock(m_filesBrowser, QStringLiteral("Files"), true, true);
     connect(m_filesBrowser, &FilesBrowser::fetchDir, this,
             &MainWindow::onFetchDir);
     // File-list right-click actions route through the command bar's
@@ -1018,7 +1027,7 @@ void MainWindow::buildUi()
     // Process hierarchy from the implant's ps output.
     m_processTree = new ProcessTree;
     m_processTree->setObjectName(QStringLiteral("processTree"));
-    m_bottomTabs->addTab(m_processTree, QStringLiteral("Processes"));
+    addPageDock(m_processTree, QStringLiteral("Processes"), true, true);
     connect(m_processTree, &ProcessTree::refreshRequested, this, [this]() {
         // The tree's own implant, not whatever is selected right now
         // (audit §3.3).
@@ -1038,11 +1047,11 @@ void MainWindow::buildUi()
 
     // Screenshots tab: a gallery of every capture the selected implant
     // has taken (completed screenshot tasks). Agent-scoped like Jobs;
-    // refreshed on selection and live as new captures land. Lives in
-    // the bottom tab bar next to Processes.
+    // refreshed on selection and live as new captures land. Lives in the
+    // bottom dock area next to Processes.
     m_screenshotsViewer = new ScreenshotsViewer;
     m_screenshotsViewer->setObjectName(QStringLiteral("screenshotsViewer"));
-    m_bottomTabs->addTab(m_screenshotsViewer, QStringLiteral("Screenshots"));
+    addPageDock(m_screenshotsViewer, QStringLiteral("Screenshots"), true, true);
     connect(m_screenshotsViewer, &ScreenshotsViewer::refreshRequested, this,
             [this]() {
                 if (!m_selectedAgentId.isEmpty()) {
@@ -1056,7 +1065,7 @@ void MainWindow::buildUi()
     // Saving a row streams the stored bytes to the chosen local path.
     m_downloadsViewer = new DownloadsViewer;
     m_downloadsViewer->setObjectName(QStringLiteral("downloadsViewer"));
-    m_bottomTabs->addTab(m_downloadsViewer, QStringLiteral("Downloads"));
+    addPageDock(m_downloadsViewer, QStringLiteral("Downloads"), true, true);
     connect(m_downloadsViewer, &DownloadsViewer::refreshRequested, this,
             [this]() {
                 if (!m_selectedAgentId.isEmpty()) {
@@ -1085,44 +1094,18 @@ void MainWindow::buildUi()
                 m_api.cancelDownloadFetches(QStringLiteral("download-search:"));
             });
 
-    // Bottom strip tabs get the SAME treatment as the main strip (audit
-    // §6.8 — the tooltips and the README promise every tab can be dragged
-    // off or detached, but only the right bar had the handling): movable
-    // bar, drag-off-to-detach, right-click detach menu, themed × button.
-    // The separator keeps the View menu grouped (main-strip toggles above,
-    // bottom below).
-    m_viewMenu->addSeparator();
-    m_bottomTabs->setMovable(true);
-    for (int i = 0; i < m_bottomTabs->count(); ++i) {
-        m_bottomTabOrder.append(m_bottomTabs->widget(i));
-        m_bottomTabs->setTabToolTip(
-            i, QStringLiteral("Drag along the bar to reorder. Drag away or right-click to detach."));
-        registerTabToggle(m_bottomTabs->widget(i), m_bottomTabs->tabText(i),
-                          m_bottomTabs->tabToolTip(i), /*bottom=*/true);
+    if (m_topArea) {
+        m_topArea->setObjectName(QStringLiteral("topDockArea"));
     }
-    connect(m_bottomTabs->tabBar(), &QTabBar::tabMoved, this, [this]() {
-        // Qt has updated the stack. Reorder only the docked slots so
-        // floating pages can return in any order without shifting each
-        // other (same rule as the main strip).
-        int index = 0;
-        for (QWidget *&page : m_bottomTabOrder) {
-            if (m_bottomTabs->indexOf(page) >= 0) {
-                page = m_bottomTabs->widget(index++);
-            }
-        }
-    });
-    m_bottomTabs->tabBar()->installEventFilter(this);
-
-    consolePaneLayout->addWidget(m_bottomTabs);
-
-    layoutSplitter->addWidget(consolePane);
-    layoutSplitter->setStretchFactor(0, 3); // tabs keep the bulk of the room
-    layoutSplitter->setStretchFactor(1, 1);
-    root->addWidget(layoutSplitter, 1);
+    if (m_bottomArea) {
+        m_bottomArea->setObjectName(QStringLiteral("bottomDockArea"));
+    }
+    updateAgentWindowTitles();
 
     // ---- command bar along the very bottom: appears when an implant is
     // selected, Cobalt Strike beacon-console style (prompt + typeable line;
-    // up/down recalls history, tab completes the command name).
+    // up/down recalls history, tab completes the command name). It rides a
+    // fixed bottom toolbar so the tab area above it stays fully available.
     m_commandBar = new QWidget;
     m_commandBar->setObjectName(QStringLiteral("commandBar"));
     auto *commandLayout = new QHBoxLayout(m_commandBar);
@@ -1137,9 +1120,13 @@ void MainWindow::buildUi()
     commandLayout->addWidget(m_commandPrompt);
     commandLayout->addWidget(m_commandEdit, 1);
     m_commandBar->setVisible(false);
-    root->addWidget(m_commandBar);
-
-    setCentralWidget(central);
+    m_commandToolBar = new QToolBar;
+    m_commandToolBar->setObjectName(QStringLiteral("commandToolBar"));
+    m_commandToolBar->setMovable(false);
+    m_commandToolBar->setFloatable(false);
+    m_commandToolBar->setAllowedAreas(Qt::BottomToolBarArea);
+    m_commandToolBar->addWidget(m_commandBar);
+    addToolBar(Qt::BottomToolBarArea, m_commandToolBar);
 
     // One spacing value for every status-bar item keeps the counts, server
     // identity, optional hosting state, and transient messages aligned.
@@ -1220,9 +1207,8 @@ void MainWindow::buildMenuBar()
         renderConsole();
     });
 
-    // View: one checkable toggle per tab, registered as each tab is built
-    // (registerTabToggle). Checked = docked in its strip; unchecking it (or
-    // the tab's × button) hides it, re-checking re-docks it at its slot.
+    // View: one checkable toggle per tab, registered as each page is built
+    // (registerTabToggle).
     m_viewMenu = bar->addMenu(QStringLiteral("&View"));
 
     // Docs: the static documentation dialog — what Halite is and how it
@@ -1247,265 +1233,86 @@ void MainWindow::buildMenuBar()
 }
 
 void MainWindow::registerTabToggle(QWidget *page, const QString &title,
-                                   const QString &tip, bool bottom)
+                                   const QString &tip,
+                                   ads::CDockWidget *dock, bool bottom,
+                                   bool agentScoped)
 {
     TabToggle entry;
     entry.page = page;
     entry.title = title;
     entry.tip = tip;
+    entry.dock = dock;
     entry.bottom = bottom;
-    // One themed × button per page for its whole life: closing the tab
-    // parks the button (hidden inside the bar), re-docking re-attaches
-    // this very one — no deletions, no duplicates, no stale glyphs.
-    entry.closeButton = makeTabCloseButton(page);
-    QTabWidget *tabs = bottom ? m_bottomTabs : m_rightTabs;
-    if (tabs->indexOf(page) >= 0) {
-        tabs->tabBar()->setTabButton(tabs->indexOf(page), QTabBar::RightSide,
-                                     entry.closeButton);
-    }
-    entry.action = m_viewMenu->addAction(title);
-    entry.action->setCheckable(true);
-    entry.action->setChecked(true);
+    entry.agentScoped = agentScoped;
+    entry.order = m_tabToggles.size();
+    // ADS owns the checkable toggle action: it stays in sync when the pane
+    // is closed, floated, re-docked or re-opened from anywhere.
+    entry.action = dock->toggleViewAction();
     entry.action->setToolTip(QStringLiteral(
-        "Show or hide the \"%1\" tab — re-open a closed tab from here").arg(title));
-    connect(entry.action, &QAction::triggered, this, [this, page, bottom]() {
-        QTabWidget *tabs = bottom ? m_bottomTabs : m_rightTabs;
-        if (tabs->indexOf(page) >= 0) {
-            hideTab(page);
-        } else {
-            showTab(page);
-        }
-    });
+        "Show or hide the \"%1\" pane — re-open a closed pane from here")
+                                 .arg(title));
+    m_viewMenu->addAction(entry.action);
     m_tabToggles.append(entry);
 }
 
-// Qt 6.12's QTabBar::removeTab deleteLater()s the removed tab's custom
-// side widgets, so a tab's × button must be unhooked before the tab goes
-// away: setTabButton(index, pos, nullptr) hides the button and clears the
-// tab's pointer without deleting it. The button stays a hidden child of
-// the bar (parked) until re-docking re-attaches it.
-static QToolButton *parkTabCloseButton(QTabWidget *tabs, int index)
+ads::CDockWidget *MainWindow::dockForPage(QWidget *page) const
 {
-    auto *button = qobject_cast<QToolButton *>(
-        tabs->tabBar()->tabButton(index, QTabBar::RightSide));
-    tabs->tabBar()->setTabButton(index, QTabBar::RightSide, nullptr);
-    return button;
+    for (const TabToggle &entry : m_tabToggles) {
+        if (entry.page == page) {
+            return entry.dock;
+        }
+    }
+    return nullptr;
 }
 
-// The themed × for a tab: same treatment as the title bar's window
-// buttons — a text glyph the QSS colours (the stock close button paints
-// a fixed grey pixmap QSS can't reach). One per page, created by
-// registerTabToggle; clicking hides the tab, the View menu re-opens it.
-QToolButton *MainWindow::makeTabCloseButton(QWidget *page)
-{
-    auto *button = new QToolButton;
-    button->setObjectName(QStringLiteral("tabCloseButton"));
-    button->setText(QStringLiteral("×"));
-    button->setFocusPolicy(Qt::NoFocus);
-    button->setAutoRaise(true);
-    button->setAccessibleName(QStringLiteral("Close tab"));
-    button->setToolTip(QStringLiteral("Close tab\n(the View menu re-opens it)"));
-    connect(button, &QToolButton::clicked, this, [this, page]() {
-        hideTab(page);
-    });
-    return button;
-}
-
-// Closes a tab: drops it from its strip but keeps the page alive (hidden
-// inside the tab widget) so the View toggle can re-open it. Same mechanic
-// detach uses, minus the floating window. The × button is parked (hidden
-// inside the bar) before the tab is removed; re-docking re-attaches it.
 void MainWindow::hideTab(QWidget *page)
 {
-    if (m_rightTabs->indexOf(page) >= 0) {
-        const int index = m_rightTabs->indexOf(page);
-        parkTabCloseButton(m_rightTabs, index);
-        m_rightTabs->removeTab(index);
-    } else if (m_bottomTabs->indexOf(page) >= 0) {
-        const int index = m_bottomTabs->indexOf(page);
-        parkTabCloseButton(m_bottomTabs, index);
-        m_bottomTabs->removeTab(index);
-    } else {
-        return; // already hidden, or floating in its own window
+    if (ads::CDockWidget *dock = dockForPage(page)) {
+        dock->toggleView(false);
     }
-    updateTabToggles();
 }
 
-// Re-docks a hidden tab at its original slot in its strip and selects it.
-// The slot is computed from the dock-order list exactly like detach's
-// re-dock callback, so re-opened tabs land back where they were. Also the
-// entry point for the quick actions: a viewer that was closed comes back.
 void MainWindow::showTab(QWidget *page)
 {
-    // A page still floating in its own window is re-docked by closing
-    // that window first (the Close handling runs the reattach callback,
-    // which re-inserts the page at its original slot) — the View menu
-    // must not re-dock "behind" the floating window and leave an empty
-    // top-level behind whose later close would re-dock a second time
-    // (audit §6.8).
-    closeDetachedWindowFor(page);
-    for (const TabToggle &entry : m_tabToggles) {
-        if (entry.page != page) {
-            continue;
-        }
-        QTabWidget *tabs = entry.bottom ? m_bottomTabs : m_rightTabs;
-        if (tabs->indexOf(page) >= 0) {
-            tabs->setCurrentWidget(page); // already docked: just select it
-            return;
-        }
-        const QList<QWidget *> &order =
-            entry.bottom ? m_bottomTabOrder : m_tabOrder;
-        int target = 0;
-        for (QWidget *prior : order) {
-            if (prior == page) {
-                break;
-            }
-            if (tabs->indexOf(prior) >= 0) {
-                ++target;
-            }
-        }
-        tabs->insertTab(target, page, entry.title);
-        tabs->setTabToolTip(target, entry.tip);
-        tabs->tabBar()->setTabButton(target, QTabBar::RightSide,
-                                     entry.closeButton); // the page's own ×
-        tabs->setCurrentWidget(page);
-        updateTabToggles();
+    ads::CDockWidget *dock = dockForPage(page);
+    if (!dock) {
         return;
     }
-}
-
-// Keeps the View menu's check states in sync with the strips: checked =
-// the tab is docked (closed or floating in a window both uncheck it).
-void MainWindow::updateTabToggles()
-{
-    for (const TabToggle &entry : m_tabToggles) {
-        QTabWidget *tabs = entry.bottom ? m_bottomTabs : m_rightTabs;
-        entry.action->setChecked(tabs->indexOf(entry.page) >= 0);
+    // Quick actions used to pull a floated pane back into the main window
+    // before selecting it. Preserve that through ADS instead of leaving the
+    // operator with a floating window.
+    if (dock->isInFloatingContainer()) {
+        redockDock(dock);
     }
+    dock->toggleView(true);
+    dock->setAsCurrentTab();
+    dock->raise();
 }
 
-// ---------------------------------------------------------- detachable panes
-
-// Hosts *pane* in a floating window with a small header (title + Dock
-// button). The *reattach* callback puts the pane back where it came from;
-// it runs from eventFilter's Close handling, so both closing the window
-// and pressing Dock re-dock the pane first (WA_DeleteOnClose then
-// destroys the empty window — the pane was re-parented away before that).
-QWidget *MainWindow::spawnDetachedWindow(QWidget *pane, const QString &title,
-                                         std::function<void()> reattach)
+// Agent-scoped viewer tabs show the selected implant's id so several
+// operator windows can be told apart at a glance. The base title is kept
+// for the View menu's semantics and for the no-selection state. ADS
+// propagates a CDockWidget title to its tab, toggle action and floating
+// window, so this is the one place titles change.
+void MainWindow::updateAgentWindowTitles()
 {
-    auto *win = new QWidget(nullptr, Qt::Window);
-    win->setWindowTitle(title);
-    win->setAttribute(Qt::WA_DeleteOnClose);
-
-    auto *layout = new QVBoxLayout(win);
-    layout->setContentsMargins(6, 6, 6, 6);
-
-    auto *dockButton = new QPushButton(QStringLiteral("Dock"));
-    dockButton->setObjectName(QStringLiteral("detachDockButton"));
-    dockButton->setToolTip(QStringLiteral(
-        "Back into the main window\n(closing this window re-docks too)"));
-    applyWindowFrame(win, dockButton);
-    layout->addWidget(pane, 1);
-    // A tab page torn out of the QTabWidget stack stays explicitly hidden
-    // (removeTab hid it); clear that flag or the floating window renders
-    // just the header. Harmless for panes that were already visible.
-    pane->show();
-
-    connect(dockButton, &QPushButton::clicked, win, [win]() { win->close(); });
-    m_detachedPanes.insert(win, reattach);
-    // Reverse index (audit §6.8): a re-dock arriving through the View
-    // menu while the pane is still floating has to close THIS window —
-    // otherwise the re-dock leaves an empty floating window behind, and
-    // closing it later runs the reattach callback a second time.
-    m_detachedOwners.insert(pane, win);
-    win->installEventFilter(this);
-
-    win->resize(pane->size().expandedTo(QSize(560, 400)));
-    win->show();
-    return win;
-}
-
-// Closes the floating window hosting *page* (its re-dock callback runs
-// from the Close handling, then the empty window dies). No-op when the
-// page is docked.
-void MainWindow::closeDetachedWindowFor(QWidget *page)
-{
-    auto it = m_detachedOwners.find(page);
-    if (it == m_detachedOwners.end()) {
-        return;
-    }
-    QWidget *win = it.value();
-    m_detachedOwners.erase(it);
-    // The Close event's handler erases the m_detachedPanes entry and
-    // runs the re-dock; closing here re-docks the pane BEFORE the caller
-    // proceeds, so the View menu's re-dock lands on an already-docked
-    // page (the "select it" branch) instead of double-docking.
-    if (win) {
-        win->close();
-    }
-}
-
-void MainWindow::closeEvent(QCloseEvent *event)
-{
-    // File → Exit (and the window's own ×) must actually quit even with
-    // a detached pane floating: the parentless top-level window would
-    // otherwise keep the application alive (audit §6.8). Close every
-    // floating window first — each re-docks its pane, which is harmless
-    // on the way out.
-    const QList<QWidget *> windows = m_detachedPanes.keys();
-    for (QWidget *win : windows) {
-        if (win && win->isVisible()) {
-            win->close();
+    const QString id = m_selectedAgentId;
+    for (TabToggle &entry : m_tabToggles) {
+        QString title = entry.title;
+        if (entry.agentScoped && !id.isEmpty()) {
+            title = QStringLiteral("[%1]-%2").arg(id, title.toLower());
         }
-    }
-    m_detachedPanes.clear();
-    m_detachedOwners.clear();
-    QMainWindow::closeEvent(event);
-}
-
-void MainWindow::handleTabMouse(QMouseEvent *mouse, QTabWidget *tabs)
-{
-    if (mouse->button() != Qt::LeftButton) {
-        return;
-    }
-
-    auto *bar = tabs->tabBar();
-    const QPoint pos = mouse->position().toPoint();
-    if (mouse->type() == QEvent::MouseButtonPress) {
-        // The index can change during a drag, so remember the page itself.
-        m_pressedTab = tabs->widget(bar->tabAt(pos));
-        return;
-    }
-
-    QWidget *page = m_pressedTab;
-    m_pressedTab = nullptr;
-    // Allow a little vertical drift and horizontal drags past the last tab.
-    const int margin = QApplication::startDragDistance();
-    const QRect strip(0, 0, tabs->width(), bar->height());
-    if (!page || strip.adjusted(-margin, -margin, margin, margin).contains(pos)) {
-        return;
-    }
-
-    // Let QTabBar finish the drag before removing the tab.
-    const QPoint drop = mouse->globalPosition().toPoint();
-    const bool bottom = tabs == m_bottomTabs;
-    QTimer::singleShot(0, this, [this, page, drop, bottom, tabs]() {
-        auto *win = detachTabAt(tabs->indexOf(page), bottom);
-        auto *screen = QApplication::screenAt(drop);
-        if (!win || !screen) {
-            return;
+        if (entry.dock->windowTitle() != title) {
+            entry.dock->setWindowTitle(title);
         }
-
-        const QRect area = screen->availableGeometry();
-        const QSize frame = win->frameSize() - win->size();
-        win->resize(win->size().boundedTo(area.size() - frame));
-        const QSize size = win->frameSize().boundedTo(area.size());
-        win->move(qBound(area.left(), drop.x() - size.width() / 2,
-                         area.right() - size.width() + 1),
-                  qBound(area.top(), drop.y(), area.bottom() - size.height() + 1));
-    });
+        entry.dock->setTabToolTip(entry.tip);
+        entry.action->setToolTip(QStringLiteral(
+            "Show or hide the \"%1\" pane — re-open a closed pane from here")
+                                     .arg(title));
+    }
 }
+
+// ---------------------------------------------------------- ADS floating
 
 QWidget *MainWindow::detachTabAt(int index)
 {
@@ -1514,40 +1321,68 @@ QWidget *MainWindow::detachTabAt(int index)
 
 QWidget *MainWindow::detachTabAt(int index, bool bottom)
 {
-    QTabWidget *tabs = bottom ? m_bottomTabs : m_rightTabs;
-    const QList<QWidget *> &order = bottom ? m_bottomTabOrder : m_tabOrder;
-    QWidget *page = tabs->widget(index);
-    if (!page) {
-        return nullptr;
-    }
-    const QString title = tabs->tabText(index);
-    const QString tip = tabs->tabToolTip(index);
-    // removeTab drops the tab but leaves the page alive (hidden inside the
-    // widget's internal stack); re-parenting it out detaches it fully. The
-    // × button is parked (unhooked, hidden) first so removeTab doesn't
-    // delete it, and carried into the re-dock callback.
-    auto *button = parkTabCloseButton(tabs, index);
-    tabs->removeTab(index);
-    page->setParent(nullptr);
-    updateTabToggles(); // floating = unchecked in the View menu
-    return spawnDetachedWindow(page, title, [this, page, title, tip, button,
-                                             tabs, order]() {
-        int target = 0;
-        for (QWidget *prior : order) {
-            if (prior == page) {
-                break;
-            }
-            if (tabs->indexOf(prior) >= 0) {
-                ++target;
-            }
+    int seen = 0;
+    for (TabToggle &entry : m_tabToggles) {
+        if (entry.bottom != bottom) {
+            continue;
         }
-        tabs->insertTab(target, page, title);
-        tabs->setTabToolTip(target, tip);
-        tabs->tabBar()->setTabButton(target, QTabBar::RightSide,
-                                     button); // the page's own ×
-        tabs->setCurrentIndex(target);
-        updateTabToggles(); // re-docked = checked again
-    });
+        if (seen++ != index) {
+            continue;
+        }
+        ads::CDockWidget *dock = entry.dock;
+        if (dock->isClosed()) {
+            dock->toggleView(true);
+        }
+        if (dock->isInFloatingContainer()) {
+            return dock->floatingDockContainer();
+        }
+        return m_dockManager->addDockWidgetFloating(dock);
+    }
+    return nullptr;
+}
+
+void MainWindow::redockDock(ads::CDockWidget *dock)
+{
+    if (!dock || !m_dockManager) {
+        return;
+    }
+
+    ads::CDockAreaWidget *targetArea = nullptr;
+    bool bottom = false;
+    for (const TabToggle &entry : m_tabToggles) {
+        if (entry.dock == dock) {
+            targetArea = entry.bottom ? m_bottomArea : m_topArea;
+            bottom = entry.bottom;
+            break;
+        }
+    }
+    const auto dockArea = bottom ? ads::BottomDockWidgetArea
+                                 : ads::TopDockWidgetArea;
+    if (targetArea && targetArea->dockManager() == m_dockManager
+        && targetArea->dockContainer() == m_dockManager) {
+        // Back into the pane's original main-window group as another tab.
+        // The area may be hidden because every pane in it was closed;
+        // re-adding it shows it.
+        m_dockManager->addDockWidgetTabToArea(dock, targetArea);
+    } else {
+        // The remembered area moved into another floating container (or is
+        // gone): start a fresh main-window area on the same side.
+        m_dockManager->addDockWidget(dockArea, dock);
+    }
+    dock->setAsCurrentTab();
+}
+
+void MainWindow::redockFloatingContainer(ads::CFloatingDockContainer *container)
+{
+    if (!container || !m_dockManager) {
+        return;
+    }
+    const QList<ads::CDockWidget *> docks = container->dockWidgets();
+    for (ads::CDockWidget *dock : docks) {
+        if (dock && !dock->isClosed()) {
+            redockDock(dock);
+        }
+    }
 }
 
 // ---------------------------------------------------------------- connection
@@ -1722,6 +1557,7 @@ void MainWindow::resetSessionState()
     m_selectedAgentId.clear();
     m_selectedAgentName.clear();
     m_selectedAgentJson = QJsonObject{};
+    updateAgentWindowTitles();
     m_consoleDispatches.clear();
     m_commandHistory.clear();
     m_historyPos = -1;
@@ -2290,6 +2126,7 @@ void MainWindow::onAgentRowChanged(int row, int)
         // is re-selected, so an agent_updated never goes stale here)
     }
     m_selectedAgentId = id;
+    updateAgentWindowTitles();
     // Selection-scoped detail state belongs to the PREVIOUS selection
     // until the new implant's detail lands: clear it up front so the
     // prompt's parent attribution and the sleep/jitter prefill never
@@ -4034,7 +3871,7 @@ void MainWindow::onGraphAgentSelected(const QString &agentId)
 }
 
 // Double-click: select + put that implant's console on screen (the Console
-// tab shows the SELECTED implant's log; re-dock it if it was closed).
+// tab shows the SELECTED implant's log; re-open it if it was hidden).
 void MainWindow::onGraphAgentOpen(const QString &agentId)
 {
     if (!selectAgentRow(agentId)) {
@@ -4086,7 +3923,7 @@ void MainWindow::quickActionProcesses()
     if (m_selectedAgentId.isEmpty()) {
         return;
     }
-    // showTab re-docks the viewer if its tab was closed, then selects it.
+    // showTab re-opens the viewer if its tab was closed, then selects it.
     showTab(m_processTree);
     // The typed-command path: echoes "> ps", registers the dispatch so the
     // raw table renders beacon-style, and onWsEvent feeds the tree.
@@ -4098,7 +3935,7 @@ void MainWindow::quickActionFiles()
     if (m_selectedAgentId.isEmpty()) {
         return;
     }
-    // showTab re-docks the browser if its tab was closed, then selects it.
+    // showTab re-opens the browser if its tab was closed, then selects it.
     showTab(m_filesBrowser);
     // The cached tree swaps in; autoOpen lists the implant's session cwd
     // (enum_dir with no path) only when it was never listed, so browsing
@@ -4112,7 +3949,7 @@ void MainWindow::quickActionScreenshot()
     if (m_selectedAgentId.isEmpty()) {
         return;
     }
-    // showTab re-docks the gallery if its tab was closed, then selects it.
+    // showTab re-opens the gallery if its tab was closed, then selects it.
     showTab(m_screenshotsViewer);
     // The typed-command path: echoes "> screenshot", registers the
     // dispatch, and onWsEvent refetches the gallery when the capture
@@ -4552,61 +4389,18 @@ bool MainWindow::matchConsoleDispatch(const QJsonObject &task, bool consume)
 
 bool MainWindow::eventFilter(QObject *watched, QEvent *event)
 {
-    // Both tab strips get the same drag/reorder/detach handling (audit
-    // §6.8): identify which bar the event belongs to and route it with
-    // the strip that owns it.
-    QTabWidget *tabStrip = nullptr;
-    if (watched == m_rightTabs->tabBar()) {
-        tabStrip = m_rightTabs;
-    } else if (watched == m_bottomTabs->tabBar()) {
-        tabStrip = m_bottomTabs;
-    }
-    if (tabStrip && (event->type() == QEvent::MouseButtonPress
-                     || event->type() == QEvent::MouseButtonRelease)) {
-        handleTabMouse(static_cast<QMouseEvent *>(event), tabStrip);
-        return false; // Qt handles native tab selection and reordering.
-    }
-
-    // Tab bar: right-click -> "Detach" menu item for that tab.
-    if (tabStrip && event->type() == QEvent::ContextMenu) {
-        auto *menuEvent = static_cast<QContextMenuEvent *>(event);
-        const int index = tabStrip->tabBar()->tabAt(menuEvent->pos());
-        if (index >= 0) {
-            QMenu menu(this);
-            auto *detachAction = menu.addAction(
-                QStringLiteral("Detach \"%1\"").arg(tabStrip->tabText(index)));
-            detachAction->setToolTip(
-                QStringLiteral("Opens in its own window; closing that window "
-                               "puts the pane back"));
-            const bool bottom = tabStrip == m_bottomTabs;
-            connect(detachAction, &QAction::triggered, this,
-                    [this, index, bottom]() { detachTabAt(index, bottom); });
-            menu.exec(menuEvent->globalPos());
+    // Closing an ADS floating window re-docks its panes into the main
+    // window, then lets the now-empty floating container close normally.
+    if (auto *floating = qobject_cast<ads::CFloatingDockContainer *>(watched);
+        floating && event->type() == QEvent::Close) {
+        if (m_redockingFloating.contains(floating)) {
+            return false;
         }
+        m_redockingFloating.insert(floating);
+        redockFloatingContainer(floating);
+        floating->close();
+        m_redockingFloating.remove(floating);
         return true;
-    }
-
-    // Floating pane windows: re-dock the pane before the window dies.
-    if (event->type() == QEvent::Close) {
-        auto *widget = qobject_cast<QWidget *>(watched);
-        auto it = widget ? m_detachedPanes.find(widget) : m_detachedPanes.end();
-        if (it != m_detachedPanes.end()) {
-            auto reattach = it.value();
-            m_detachedPanes.erase(it);
-            // Drop the reverse index too: the window is about to be
-            // destroyed, and closeDetachedWindowFor() must not hand back
-            // a dangling pointer for it.
-            for (auto own = m_detachedOwners.begin();
-                 own != m_detachedOwners.end();) {
-                if (own.value() == widget) {
-                    own = m_detachedOwners.erase(own);
-                } else {
-                    ++own;
-                }
-            }
-            reattach(); // re-parents the pane back; then WA_DeleteOnClose
-            return false; // destroys the (now empty) window
-        }
     }
 
     // Agents table: the Delete key does what the "Delete agent" button does,
@@ -7866,6 +7660,7 @@ void MainWindow::cleanupAgentDeletion(const QString &agentId)
     forgetAgent(agentId);
     if (wasSelected) {
         m_selectedAgentId.clear();
+        updateAgentWindowTitles();
         m_graphView->setSelectedAgent(QString());
         populateTasksTable({});
         m_commandBar->setVisible(false);
