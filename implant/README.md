@@ -30,18 +30,25 @@ Transport and sleep primitive are baked in with the same `-D` mechanism the
 payload builder uses (defaults in parentheses):
 
 ```
--DHALITE_TRANSPORT='"http"'|'"tcp"'|'"dns"'|'"smb"'   (http)
+-DHALITE_TRANSPORT='"http"'|'"tcp"'|'"dns"'|'"doh"'|'"smb"'   (http)
 -DHALITE_PIPE_PATH='"\\.\pipe\name"'             (SMB child endpoint)
+-DHALITE_HTTPS                          (http: listener carried a certificate)
 -DHALITE_SLEEP_TECH='"win32"'|'"nt"'|'"sys"'|'"ekko"'|'"zilean"'|'"foliage"'   (win32)
 -DHALITE_SLEEP_MASK='"none"'|'"xor"'|'"rc4"'|'"aes"'|'"chacha20"'|'"salsa20"'   (none)
 -DHALITE_DEBUG                        (debug logging to the console)
 ```
 
-- `http` — one plain HTTP/1.1 connection per check-in (ws2_32).
+- `http` — one plain HTTP/1.1 connection per check-in (ws2_32); with
+  `-DHALITE_HTTPS` the same shaped request rides WinHTTP over TLS instead
+  (the listener carried a certificate — validation off, see
+  docs/protocol.md "HTTPS listeners").
 - `tcp` — one raw TCP connection per check-in, Halite frames verbatim with no
   HTTP framing (the agent key rides in-frame); needs a `tcp` listener.
 - `dns` — beacon hidden in chunked TXT queries against the listener's
   `dns_domain`; needs a DNS listener on the server side.
+- `doh` — the same chunked DNS envelope exchange carried by WinHTTP POSTs
+  (RFC 8484) to the listener's `doh_url`; needs a DoH listener on the
+  server side. `-DHALITE_DOH_URL='"https://…"'` + `-DHALITE_DNS_DOMAIN=…`.
 - `smb` — pivot-only child using a Windows named pipe to a parent implant;
   supports local and remote UNC pipe paths and never falls back to HTTP.
 - `win32` — `Sleep()`; `nt` — `NtDelayExecution` (ntdll); `sys` —
@@ -345,4 +352,8 @@ server for encrypted transport. The implant sends one connection per
 check-in and honors `Content-Length` when present. The raw-TCP transport
 skips HTTP entirely: the frame goes over the wire verbatim, one connection
 per check-in. The DNS transport hides the beacon in chunked TXT queries
-(see `docs/protocol.md`).
+(see `docs/protocol.md`). The DoH transport rides the same DNS envelope
+exchange over WinHTTP POSTs to an RFC 8484 endpoint (`doh_url`); each
+round is one DNS query datagram (ID 0) tagged with a per-exchange
+`X-Halite-Exchange` correlation id, over http:// or https:// (WinHTTP
+terminates TLS).

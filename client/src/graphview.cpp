@@ -707,9 +707,12 @@ void GraphView::updateNodeLooks()
             QStringLiteral("<b>%1</b>").arg(htmlEscape(name.isEmpty() ? id : name));
         tip += QStringLiteral("<br/>id: %1").arg(htmlEscape(id));
         tip += QStringLiteral("<br/>kind: %1").arg(htmlEscape(kind));
-        tip += QStringLiteral("<br/>endpoint: %1:%2")
-                   .arg(htmlEscape(listener.value(QStringLiteral("host")).toString()))
-                   .arg(port);
+        const QString dohUrl = listener.value(QStringLiteral("doh_url")).toString();
+        tip += kind == QLatin1String("doh") && !dohUrl.isEmpty()
+                   ? QStringLiteral("<br/>endpoint: %1").arg(htmlEscape(dohUrl))
+                   : QStringLiteral("<br/>endpoint: %1:%2")
+                         .arg(htmlEscape(listener.value(QStringLiteral("host")).toString()))
+                         .arg(port);
         const QString domain = listener.value(QStringLiteral("domain")).toString();
         if (!domain.isEmpty()) {
             tip += QStringLiteral("<br/>zone: %1").arg(htmlEscape(domain));

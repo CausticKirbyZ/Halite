@@ -457,6 +457,9 @@ QComboBox QAbstractItemView {
 
 QSpinBox, QDoubleSpinBox {
     background-color: @control@;
+    /* The field itself stays flat: any style-level background artwork
+       (e.g. a watermark arrow) belongs to the button subcontrols only. */
+    background-image: none;
     border: 1px solid @border@;
     border-radius: 4px;
     padding: 3px 4px;
@@ -479,23 +482,29 @@ QDoubleSpinBox:disabled::up-button, QDoubleSpinBox:disabled::down-button {
     border-color: @disabledBorder@;
 }
 
-QSpinBox:disabled::up-arrow, QDoubleSpinBox:disabled::up-arrow {
-    border-bottom-color: @disabledText@;
-}
-
-QSpinBox:disabled::down-arrow, QDoubleSpinBox:disabled::down-arrow {
-    border-top-color: @disabledText@;
-}
-
 QSpinBox:focus, QDoubleSpinBox:focus {
     border-color: @cyan@;
 }
 
-QSpinBox::up-button, QSpinBox::down-button,
-QDoubleSpinBox::up-button, QDoubleSpinBox::down-button {
+QSpinBox::up-button, QDoubleSpinBox::up-button {
     background-color: @controlHover@;
     border: 1px solid @border@;
     width: 16px;
+    /* Anchor the real button to the right edge. Without an explicit
+       position some styles paint the arrow subcontrol in the field
+       background instead of on the button. */
+    subcontrol-origin: padding;
+    subcontrol-position: right top;
+    image: none;
+}
+
+QSpinBox::down-button, QDoubleSpinBox::down-button {
+    background-color: @controlHover@;
+    border: 1px solid @border@;
+    width: 16px;
+    subcontrol-origin: padding;
+    subcontrol-position: right bottom;
+    image: none;
 }
 
 QSpinBox::up-button:hover, QSpinBox::down-button:hover,
@@ -503,22 +512,29 @@ QDoubleSpinBox::up-button:hover, QDoubleSpinBox::down-button:hover {
     border-color: @pink@;
 }
 
-QSpinBox::up-arrow, QDoubleSpinBox::up-arrow {
-    image: none;
-    width: 0;
-    height: 0;
-    border-left: 4px solid transparent;
-    border-right: 4px solid transparent;
-    border-bottom: 5px solid @lightCyan@;
+/* Real arrow images: a zero-sized QSS border triangle renders as a blank
+   square in QSpinBox/QDoubleSpinBox, so the subcontrols get explicit SVGs
+   instead. The enabled/disabled pseudo-states are on the subcontrol —
+   putting :disabled on the widget leaked the dim asset onto enabled
+   fields as a background arrow. */
+QSpinBox::up-arrow:enabled, QDoubleSpinBox::up-arrow:enabled {
+    image: url(:/assets/spin_arrow_up.svg);
+    width: 10px;
+    height: 10px;
 }
 
-QSpinBox::down-arrow, QDoubleSpinBox::down-arrow {
-    image: none;
-    width: 0;
-    height: 0;
-    border-left: 4px solid transparent;
-    border-right: 4px solid transparent;
-    border-top: 5px solid @lightCyan@;
+QSpinBox::down-arrow:enabled, QDoubleSpinBox::down-arrow:enabled {
+    image: url(:/assets/spin_arrow_down.svg);
+    width: 10px;
+    height: 10px;
+}
+
+QSpinBox::up-arrow:disabled, QDoubleSpinBox::up-arrow:disabled {
+    image: url(:/assets/spin_arrow_up_disabled.svg);
+}
+
+QSpinBox::down-arrow:disabled, QDoubleSpinBox::down-arrow:disabled {
+    image: url(:/assets/spin_arrow_down_disabled.svg);
 }
 
 /* ---------- checkboxes ---------- */

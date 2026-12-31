@@ -87,6 +87,13 @@ module Halite
       File.join(File.dirname(File.expand_path(@db_path)), "payloads")
     end
 
+    # Generated HTTPS listener certificates (docs/protocol.md "HTTPS
+    # listeners") live under <dir of db>/tls. Same compute-on-read pattern
+    # as #build_dir, so it tracks the final db_path.
+    def tls_dir : String
+      File.join(File.dirname(File.expand_path(@db_path)), "tls")
+    end
+
     # The configured value BEFORE the default is applied. .from_cli layers
     # it over the base Config so an unset build_dir stays unset there (and
     # the final Config derives it from the final db_path — see #build_dir).

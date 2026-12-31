@@ -43,6 +43,80 @@ module Halite
   INJECT_METHODS = Set.new(%w[createremotethread apc processhollowing
     threadhijack])
 
+  # ---------------------------------------------------------- doh validation
+
+  # DoH listener fields (docs/protocol.md "DoH transport wire contract"):
+  # the advertised callback URL and its HTTPS certificate/key paths.
+  module DoH
+    # The advertised path a doh_url without one resolves to.
+    DEFAULT_PATH = "/dns-query"
+
+    # Validates an operator-supplied doh_url: an http/https URI with a
+    # host, no query/fragment (the URL is baked verbatim into the implant
+    # and compared verbatim at request time — extra parts would silently
+    # diverge), host charset like the webhook URL validator. Returns an
+    # error message, or nil when the value is acceptable.
+    def self.validate_url(raw : String) : String?
+      url = raw.strip
+      return "doh_url is required" if url.empty?
+      return "doh_url too long (max 2048 characters)" if url.size > 2048
+      uri =
+        begin
+          URI.parse(url)
+        rescue URI::Error
+          return "doh_url is not a valid URI"
+        end
+      unless {"http", "https"}.includes?(uri.scheme)
+        return "doh_url must be an http or https URL"
+      end
+      host = uri.host
+      if host.nil? || host.empty?
+        return "doh_url must include a host"
+      end
+      unless host.matches?(/^[A-Za-z0-9.\[\]:-]+$/)
+        return "doh_url host may only contain letters, digits, dot, bracket, colon and dash"
+      end
+      unless uri.query.nil? && uri.fragment.nil?
+        return "doh_url must not carry a query or fragment"
+      end
+      # The path is matched verbatim against incoming request paths: keep
+      # it to the charset a request path can carry without escaping.
+      if (path = uri.path) && !path.empty? && path != "/"
+        unless path.matches?(/^[A-Za-z0-9._\/-]+$/)
+          return "doh_url path may only contain letters, digits, dot, slash, dash, underscore"
+        end
+      end
+      nil
+    end
+
+    # The URL scheme (nil when unparseable — validated before this runs).
+    def self.https?(raw : String) : Bool
+      URI.parse(raw).scheme == "https"
+    rescue URI::Error
+      false
+    end
+
+    # Resolves the doh_url STORED on a listener row: *raw* when given
+    # (path defaulted to DEFAULT_PATH when the URL carries none), else the
+    # plain-HTTP default off the bind endpoint (http://host:port/dns-query).
+    # The resolved form is what the implant bakes in and what the listener
+    # handler matches request paths against, so a doh row always carries a
+    # complete URL.
+    def self.resolve_url(raw : String?, host : String, port : Int32) : String
+      text = raw.try &.strip
+      if text.nil? || text.empty?
+        return "http://#{host}:#{port}#{DEFAULT_PATH}"
+      end
+      uri = URI.parse(text)
+      if uri.path.empty? || uri.path == "/"
+        uri.path = DEFAULT_PATH
+        uri.to_s
+      else
+        text
+      end
+    end
+  end
+
   # DB::Serializable converters for columns that store JSON as TEXT. The
   # converter is called with the ResultSet positioned at the field's column
   # and must consume exactly that one column (see DB::Field(converter:)).
@@ -103,9 +177,10 @@ module Halite
     getter agent_count : Int32
     getter payload_count : Int32
     # Transport: "http" (HTTP over TCP, the default), "tcp" (raw Halite frames
-    # over TCP, no HTTP) or "dns" (UDP TXT queries). DNS listeners
+    # over TCP, no HTTP), "dns" (UDP TXT queries) or "doh" (the same chunked
+    # DNS exchange carried by RFC 8484 HTTP). DNS-family listeners
     # additionally carry the zone *domain* check-in queries are encoded
-    # under (required for kind "dns", NULL otherwise).
+    # under (required for kind "dns"/"doh", NULL otherwise).
     getter kind : String
     @[JSON::Field(emit_null: true)]
     getter domain : String?
@@ -114,6 +189,22 @@ module Halite
     @[JSON::Field(emit_null: true)]
     @[YAML::Field(emit_null: true)]
     getter pipe_path : String?
+    # DoH listener fields (kind "doh" only; NULL otherwise). *doh_url* is
+    # the advertised callback URL the implant POSTs to (http or https,
+    # default path /dns-query — resolved at creation, so a doh row always
+    # carries it). *tls_cert*/*tls_key* are the HTTPS server certificate/key
+    # paths (kind "doh" for an https:// doh_url, kind "http" for an HTTPS
+    # listener — generated or operator-supplied; server-side only, never
+    # snapshotted onto a payload build beyond its boolean tls flag).
+    @[JSON::Field(emit_null: true)]
+    @[YAML::Field(emit_null: true)]
+    getter doh_url : String?
+    @[JSON::Field(emit_null: true)]
+    @[YAML::Field(emit_null: true)]
+    getter tls_cert : String?
+    @[JSON::Field(emit_null: true)]
+    @[YAML::Field(emit_null: true)]
+    getter tls_key : String?
     # Malleable traffic-shaping profile (docs/protocol.md "Malleable profiles").
     # NULL == the default (today's fixed wire). Immutable once the listener
     # exists; payloads snapshot it at build time. Read through ProfileConverter.
@@ -123,11 +214,20 @@ module Halite
 
     def initialize(@id, @name, @host, @port, @sleep, @jitter, @enabled, @notes,
                    @created_at, @agent_count = 0, @payload_count = 0,
-                   @kind = "http", @domain = nil, @profile = nil, @pipe_path = nil)
+                   @kind = "http", @domain = nil, @profile = nil, @pipe_path = nil,
+                   @doh_url = nil, @tls_cert = nil, @tls_key = nil)
     end
 
     def endpoint : String
       kind == "smb" ? (pipe_path || "") : "#{host}:#{port}"
+    end
+
+    # True when the listener serves HTTPS: an http listener carrying a
+    # certificate/key pair (generated or operator-supplied — see
+    # docs/protocol.md "HTTPS listeners"). DoH carries TLS through its
+    # doh_url scheme instead, so it never reports here.
+    def https? : Bool
+      kind == "http" && !tls_cert.nil? && !tls_key.nil?
     end
 
     # The block runs inside the object, letting the API layer append
@@ -149,6 +249,9 @@ module Halite
         json.field "kind", kind
         json.field "domain", domain
         json.field "pipe_path", pipe_path
+        json.field "doh_url", doh_url
+        json.field "tls_cert", tls_cert
+        json.field "tls_key", tls_key
         json.field "profile", profile
         yield
       end
@@ -297,10 +400,14 @@ module Halite
     getter size : Int64
     getter log : String # compiler output (tail), for failed builds
     getter created_at : String
-    # Transport snapshot of the listener at build time: "http" or "dns",
-    # plus the DNS zone domain for dns builds (baked in as -D defines).
+    # Transport snapshot of the listener at build time: "http", "dns" or
+    # "doh", plus the DNS zone domain for dns/doh builds and the advertised
+    # callback URL for doh builds (baked in as -D defines).
     getter transport : String
     getter dns_domain : String?
+    # DoH builds only: the listener's advertised callback URL snapshot
+    # (-DHALITE_DOH_URL). NULL for every other transport.
+    getter doh_url : String?
     # Debug build: bakes -DHALITE_DEBUG in; the implant then logs a detail
     # line per protocol step to stderr instead of staying silent.
     getter debug : Bool
@@ -316,6 +423,10 @@ module Halite
     # SMB named-pipe endpoint snapshot. NULL for socket-backed transports;
     # required for transport "smb" and baked into the build as a C string.
     getter pipe_path : String?
+    # HTTP builds only: the listener served HTTPS at build time (baked in
+    # as -DHALITE_HTTPS; the implant's http transport upgrades to TLS).
+    # The cert/key paths themselves stay server-side.
+    getter tls : Bool
     # Malleable-profile snapshot of the listener at build time (the builder
     # bakes it into gen/pic_profile.h). NULL == the default wire. Read through
     # ProfileConverter.
@@ -324,9 +435,10 @@ module Halite
 
     def initialize(@id, @agent_id, @listener_id, @artifact, @arch, @host, @port, @sleep,
                    @jitter, @name, @status, @size, @log, @created_at,
-                   @transport = "http", @dns_domain = nil, @debug = false,
-                   @kill_date = nil, @sleep_tech = "win32", @sleep_mask = "none",
-                   @profile = nil, @pipe_path = nil)
+                   @transport = "http", @dns_domain = nil, @doh_url = nil,
+                   @debug = false, @kill_date = nil, @sleep_tech = "win32",
+                   @sleep_mask = "none", @profile = nil, @pipe_path = nil,
+                   @tls = false)
     end
 
     def to_json(json : JSON::Builder)
@@ -347,12 +459,14 @@ module Halite
         json.field "created_at", created_at
         json.field "transport", transport
         json.field "dns_domain", dns_domain
+        json.field "doh_url", doh_url
         json.field "debug", debug
         json.field "kill_date", kill_date
         json.field "sleep_tech", sleep_tech
         json.field "sleep_mask", sleep_mask
         json.field "profile", profile
         json.field "pipe_path", pipe_path
+        json.field "tls", tls
       end
     end
   end

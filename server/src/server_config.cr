@@ -111,6 +111,18 @@ module Halite
       property kind : String = "http"
       property domain : String?
       property pipe_path : String?
+      # DoH listener fields (docs/protocol.md "DoH transport wire
+      # contract"): the advertised callback URL (http/https, default path
+      # /dns-query — resolved at seed time like the REST path). The
+      # certificate/key paths are http/doh fields (docs/protocol.md "HTTPS
+      # listeners"): doh carries them for an https:// doh_url, an http
+      # listener serves HTTPS with them — or generates a self-signed pair
+      # on the spot (tls_generate, http only; the generated PEMs land
+      # under Config#tls_dir and are seeded like any pair).
+      property doh_url : String?
+      property tls_cert : String?
+      property tls_key : String?
+      property tls_generate : Bool = false
       # Malleable profile (docs/protocol.md "Malleable profiles"): a JSON
       # document as a STRING (the API accepts the same form), validated
       # in #validate! and seeded like the REST path. nil = the default
@@ -120,7 +132,8 @@ module Halite
 
       def initialize(@name, @port, @host = "0.0.0.0", @sleep = 30, @jitter = 20,
                      @enabled = true, @notes = "", @kind = "http", @domain = nil,
-                     @profile = nil, @pipe_path = nil)
+                     @profile = nil, @pipe_path = nil, @doh_url = nil,
+                     @tls_cert = nil, @tls_key = nil, @tls_generate = false)
       end
     end
 
@@ -203,8 +216,19 @@ module Halite
         ],
         listeners: [
           ListenerEntry.new(name: "http-main", host: "0.0.0.0", port: 4444),
+          # An HTTPS listener without touching openssl: the server mints a
+          # self-signed pair at seed time (docs/protocol.md "HTTPS
+          # listeners"). Operator-supplied tls_cert/tls_key paths work on
+          # http listeners too.
+          ListenerEntry.new(name: "https-example", host: "0.0.0.0", port: 8444,
+            tls_generate: true),
           ListenerEntry.new(name: "dns-example", host: "0.0.0.0", port: 5353,
             kind: "dns", domain: "example.com", sleep: 45, jitter: 15),
+          ListenerEntry.new(name: "doh-example", host: "0.0.0.0", port: 8443,
+            kind: "doh", domain: "doh.example", sleep: 60, jitter: 25,
+            doh_url: "https://doh.example:8443/dns-query",
+            tls_cert: "/etc/halite/doh.example.crt",
+            tls_key: "/etc/halite/doh.example.key"),
         ],
         webhooks: [
           WebhookEntry.new(
@@ -238,8 +262,8 @@ module Halite
         unless seen_listeners.add?(listener.name)
           raise ArgumentError.new("#{label}: duplicate listener name")
         end
-        unless {"http", "tcp", "dns", "smb"}.includes?(listener.kind)
-          raise ArgumentError.new("#{label}: kind must be http, tcp, dns or smb")
+        unless {"http", "tcp", "dns", "doh", "smb"}.includes?(listener.kind)
+          raise ArgumentError.new("#{label}: kind must be http, tcp, dns, doh or smb")
         end
         if listener.kind == "smb"
           pipe = listener.pipe_path
@@ -274,6 +298,67 @@ module Halite
         end
         if listener.kind == "dns" && domain.nil?
           raise ArgumentError.new("#{label}: dns listeners require a domain")
+        end
+        if listener.kind == "doh" && domain.nil?
+          raise ArgumentError.new("#{label}: doh listeners require a domain")
+        end
+        # The same doh_url/tls rules the listener API enforces (the
+        # resolution to the stored form happens in seed_config_file).
+        if listener.kind == "doh"
+          if (raw = listener.doh_url) && !raw.strip.empty? &&
+             (err = Halite::DoH.validate_url(raw))
+            raise ArgumentError.new("#{label}: #{err}")
+          end
+          tls_cert = listener.tls_cert.try &.strip
+          tls_key = listener.tls_key.try &.strip
+          tls_cert = nil if tls_cert.try &.empty?
+          tls_key = nil if tls_key.try &.empty?
+          if (tls_cert || tls_key) && !(tls_cert && tls_key)
+            raise ArgumentError.new("#{label}: tls_cert and tls_key must be given together")
+          end
+          if (raw = listener.doh_url) && !raw.strip.empty? &&
+             Halite::DoH.https?(raw) && !(tls_cert && tls_key)
+            raise ArgumentError.new("#{label}: https doh_url requires tls_cert and tls_key")
+          end
+          if (tls_cert || tls_key) && (tls_cert.not_nil!.size > 4096 || tls_key.not_nil!.size > 4096)
+            raise ArgumentError.new("#{label}: tls_cert/tls_key too long (max 4096 characters)")
+          end
+          if listener.tls_generate
+            raise ArgumentError.new("#{label}: tls_generate is only valid for http listeners")
+          end
+        elsif listener.kind == "http"
+          if (value = listener.doh_url) && !value.strip.empty?
+            raise ArgumentError.new("#{label}: doh_url is only valid for doh listeners")
+          end
+          tls_cert = listener.tls_cert.try &.strip
+          tls_key = listener.tls_key.try &.strip
+          tls_cert = nil if tls_cert.try &.empty?
+          tls_key = nil if tls_key.try &.empty?
+          if (tls_cert || tls_key) && !(tls_cert && tls_key)
+            raise ArgumentError.new("#{label}: tls_cert and tls_key must be given together")
+          end
+          if (tls_cert || tls_key) && (tls_cert.not_nil!.size > 4096 || tls_key.not_nil!.size > 4096)
+            raise ArgumentError.new("#{label}: tls_cert/tls_key too long (max 4096 characters)")
+          end
+          if listener.tls_generate && (tls_cert || tls_key)
+            raise ArgumentError.new("#{label}: tls_generate and tls_cert/tls_key are mutually exclusive")
+          end
+          # NB: the pair itself is not loaded here — the config file seeds
+          # at startup and a bad path surfaces as a bind error then (the
+          # doh precedent); the REST route validates at creation.
+        else
+          if (value = listener.doh_url) && !value.strip.empty?
+            raise ArgumentError.new("#{label}: doh_url is only valid for doh listeners")
+          end
+          [{name: "tls_cert", value: listener.tls_cert},
+           {name: "tls_key", value: listener.tls_key}].each do |field|
+            value = field[:value]
+            next if value.nil? || value.strip.empty?
+            raise ArgumentError.new("#{label}: #{field[:name]} is only valid for http or doh listeners")
+          end
+          if listener.tls_generate
+            raise ArgumentError.new("#{label}: tls_generate is only valid for http listeners")
+          end
         end
         if (profile_text = listener.profile)
           # The same Profile.parse the listener API runs (charsets,

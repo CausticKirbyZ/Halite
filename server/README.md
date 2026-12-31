@@ -61,8 +61,14 @@ listeners:            # created when the name is new, re-applied otherwise
     sleep: 30         # seconds (default 30)
     jitter: 20        # percent (default 20)
     enabled: true
-    kind: http        # http (default), tcp, dns or smb
-    domain: null      # dns listeners require a domain
+    kind: http        # http (default), tcp, dns, doh or smb
+    domain: null      # dns/doh listeners require a domain
+    doh_url: null     # doh: advertised HTTP(S) callback URL; omitted =
+                      #   defaulted to http://<host>:<port>/dns-query
+    tls_cert: null    # server certificate path: http listeners serving
+    tls_key: null     #   TLS (see tls_generate below), https:// doh URLs
+    tls_generate: false # http listeners: mint a self-signed pair instead
+                      #   of supplying tls_cert/tls_key (mutually exclusive)
     pipe_path: null   # smb listeners require a local/remote pipe path
 webhooks:             # event POST endpoints (Discord-style), upserted by
   - name: discord     # name; url/events/template/enabled re-applied exactly
@@ -76,8 +82,13 @@ webhooks:             # event POST endpoints (Discord-style), upserted by
 
 Alongside the main port (which always serves the API and check-ins as a
 bypass), socket-backed listeners bind their own raw socket for implant
-check-ins. SMB listeners are pivot-only endpoint carriers and bind no socket;
-their `pipe_path` configures the parent/child named-pipe leg. Listener-first
+check-ins. An `http` listener may carry a certificate — a generated
+self-signed pair (`tls_generate: true`) or operator-supplied paths
+(`tls_cert`/`tls_key`) — and then binds direct TLS; payload builds snapshot
+the boolean so their implants check in over TLS. DoH listeners run the DNS
+tunnel behind an HTTP(S) server and use a separate advertised `doh_url`;
+SMB listeners are pivot-only endpoint carriers and bind no socket, with
+`pipe_path` configuring the parent/child named-pipe leg. Listener-first
 payload generation: `POST /api/v1/listeners/:id/payloads`
 creates the attributed agent and queues its build in one call. Disabled
 listeners reject new payloads (409) and check-ins (403); bind failures are
@@ -145,6 +156,7 @@ src/settings.cr     settings store: users section (username/bcrypt hash/API key)
 src/routes.cr       REST + implant endpoints (check-in path: binary Halite frames)
 src/wire.cr         Halite binary codec + TLV↔JSON mappers (implant ↔ server only)
 src/dns.cr          DNS transport: chunked TXT-query check-in/response exchange
+src/doh.cr          DoH transport: the DNS exchange over RFC 8484 HTTP(S)
 src/models.cr       JSON (de)serialization for Agent/Task/Result/Event/Payload/Listener/Webhook
 src/listener_manager.cr  per-listener raw sockets (bind errors, enable/disable, stop)
 src/builder.cr      async implant compilation for payload builds

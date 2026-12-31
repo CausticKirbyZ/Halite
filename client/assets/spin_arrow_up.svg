@@ -1,0 +1,8 @@
+<!-- Spin-box increment arrow: a line/chevron arrow in the theme's light
+     cyan. A solid filled triangle read as a background shape, so the
+     glyph is stroked instead. -->
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" width="16" height="16">
+  <path fill="none" stroke="#7df9ff" stroke-width="2.5"
+        stroke-linecap="round" stroke-linejoin="round"
+        d="M8 13V3 M3 8 L8 3 L13 8"/>
+</svg>

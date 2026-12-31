@@ -52,6 +52,13 @@
 #ifndef HALITE_DNS_DOMAIN
 #define HALITE_DNS_DOMAIN ""
 #endif
+/* DoH transport (HALITE_TRANSPORT="doh"): the full http(s) URL of the
+ * RFC 8484 resolver endpoint check-in POSTs ride (host/port are still
+ * emitted but unused by this transport; dns_domain names the zone the
+ * tunnel queries are encoded under, same as the DNS transport). */
+#ifndef HALITE_DOH_URL
+#define HALITE_DOH_URL ""
+#endif
 /* SMB payloads carry a pipe path rather than a TCP host/port. Accept the
  * server's explicit pipe define while retaining HALITE_HOST as a fallback
  * for hand-built payloads and older builders. */
@@ -1191,6 +1198,7 @@ static void config_apply_defaults(void)
     strncpy(g_cfg.agent_id, HALITE_AGENT_ID, sizeof(g_cfg.agent_id) - 1);
     strncpy(g_cfg.agent_key, HALITE_AGENT_KEY, sizeof(g_cfg.agent_key) - 1);
     strncpy(g_cfg.dns_domain, HALITE_DNS_DOMAIN, sizeof(g_cfg.dns_domain) - 1);
+    strncpy(g_cfg.doh_url, HALITE_DOH_URL, sizeof(g_cfg.doh_url) - 1);
     g_cfg.kill_epoch = HALITE_KILL_EPOCH;
 }
 

@@ -246,8 +246,16 @@ module Halite
         end
         unless payload.transport == "http"
           # Non-default transports (tcp: raw Halite frames on a bare socket,
-          # dns: TXT queries to a nameserver) are baked in explicitly.
+          # dns: TXT queries to a nameserver, doh: the same exchange over
+          # RFC 8484 HTTP) are baked in explicitly.
           io << " -DHALITE_TRANSPORT='\"" << payload.transport << "\"'"
+        end
+        if payload.transport == "http" && payload.tls
+          # HTTPS listener snapshot (docs/protocol.md "HTTPS listeners"):
+          # the listener carried a certificate at build time, so the
+          # implant's http transport upgrades to TLS (WinHTTP). The
+          # cert/key paths stay server-side; only the flag is baked in.
+          io << " -DHALITE_HTTPS"
         end
         unless payload.sleep_tech == "win32"
           # Sleep obfuscation (implant/src/sleep.h): non-default wait
@@ -259,10 +267,18 @@ module Halite
           # techniques carry their own in-chain RC4 when this is non-none.
           io << " -DHALITE_SLEEP_MASK='\"" << payload.sleep_mask << "\"'"
         end
-        if payload.transport == "dns"
-          # DNS payloads talk TXT queries to the nameserver: the zone
-          # domain rides along as a define.
+        if payload.transport == "dns" || payload.transport == "doh"
+          # DNS-family payloads encode their queries under the zone domain:
+          # it rides along as a define (doh additionally gets the
+          # advertised callback URL below; the TLS cert/key paths stay
+          # server-side and are never baked in).
           io << " -DHALITE_DNS_DOMAIN='\"" << payload.dns_domain.not_nil! << "\"'"
+        end
+        if payload.transport == "doh"
+          # DoH payloads POST each chunked query to the listener's
+          # advertised URL (resolved at listener creation, so the snapshot
+          # is always the complete URL).
+          io << " -DHALITE_DOH_URL='\"" << payload.doh_url.not_nil! << "\"'"
         end
         if payload.transport == "smb"
           pipe = payload.pipe_path ||

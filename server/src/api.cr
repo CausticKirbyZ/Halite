@@ -439,8 +439,8 @@ module Halite
     name = name.strip
 
     kind = body["kind"]?.try &.as_s? || "http"
-    unless {"http", "tcp", "dns", "smb"}.includes?(kind)
-      return api_error(400, "kind must be http, tcp, dns or smb")
+    unless {"http", "tcp", "dns", "doh", "smb"}.includes?(kind)
+      return api_error(400, "kind must be http, tcp, dns, doh or smb")
     end
 
     # Socket transports retain the legacy host/port contract. SMB is a
@@ -527,6 +527,107 @@ module Halite
     if kind == "dns" && domain.nil?
       return api_error(400, "dns listeners require a domain")
     end
+    if kind == "doh" && domain.nil?
+      return api_error(400, "doh listeners require a domain")
+    end
+
+    # TLS certificate attachment (docs/protocol.md "HTTPS listeners").
+    # kind "doh" carries cert/key PATHS for an https:// doh_url (both
+    # required). kind "http" serves HTTPS on its listener socket the same
+    # way — or generates a self-signed pair on the spot (tls_generate),
+    # whose PEMs land under Config#tls_dir and are stored on the row like
+    # any operator-supplied pair. Every other kind rejects all three
+    # fields (the smb branch above rejects pipe_path the same way).
+    doh_url : String? = nil
+    tls_cert : String? = nil
+    tls_key : String? = nil
+    tls_generate = false
+    if (v = body["tls_generate"]?) && !v.raw.nil?
+      unless v.raw.is_a?(Bool)
+        return api_error(400, "tls_generate must be a boolean")
+      end
+      tls_generate = v.as_bool
+    end
+    if kind == "doh"
+      raw_url = body["doh_url"]?.try &.as_s?
+      raw_url = nil if raw_url.try &.strip.empty?
+      if raw_url && (err = Halite::DoH.validate_url(raw_url))
+        return api_error(400, err)
+      end
+
+      tls_cert = body["tls_cert"]?.try &.as_s?
+      tls_cert = tls_cert.try &.strip
+      tls_cert = nil if tls_cert.try &.empty?
+      tls_key = body["tls_key"]?.try &.as_s?
+      tls_key = tls_key.try &.strip
+      tls_key = nil if tls_key.try &.empty?
+      if (tls_cert || tls_key) && !(tls_cert && tls_key)
+        return api_error(400, "tls_cert and tls_key must be given together")
+      end
+      if raw_url && Halite::DoH.https?(raw_url) && !(tls_cert && tls_key)
+        return api_error(400, "https doh_url requires tls_cert and tls_key")
+      end
+      if (tls_cert || tls_key) && (tls_cert.not_nil!.size > 4096 || tls_key.not_nil!.size > 4096)
+        return api_error(400, "tls_cert/tls_key too long (max 4096 characters)")
+      end
+      if tls_generate
+        return api_error(400, "tls_generate is only valid for http listeners")
+      end
+      # Fail at creation, not at bind time: the paths must exist and the
+      # key must match the certificate (a mismatch would otherwise only
+      # surface as a per-connection handshake failure).
+      if tls_cert && tls_key && (err = Halite::Tls.validate_pair(tls_cert.not_nil!, tls_key.not_nil!))
+        return api_error(400, err)
+      end
+
+      doh_url = Halite::DoH.resolve_url(raw_url, host, port)
+    elsif kind == "http"
+      if (value = body["doh_url"]?) && !value.raw.nil?
+        return api_error(400, "doh_url is only valid for doh listeners")
+      end
+      tls_cert = body["tls_cert"]?.try &.as_s?
+      tls_cert = tls_cert.try &.strip
+      tls_cert = nil if tls_cert.try &.empty?
+      tls_key = body["tls_key"]?.try &.as_s?
+      tls_key = tls_key.try &.strip
+      tls_key = nil if tls_key.try &.empty?
+      if (tls_cert || tls_key) && !(tls_cert && tls_key)
+        return api_error(400, "tls_cert and tls_key must be given together")
+      end
+      if (tls_cert || tls_key) && (tls_cert.not_nil!.size > 4096 || tls_key.not_nil!.size > 4096)
+        return api_error(400, "tls_cert/tls_key too long (max 4096 characters)")
+      end
+      if tls_generate && (tls_cert || tls_key)
+        return api_error(400, "tls_generate and tls_cert/tls_key are mutually exclusive")
+      end
+      if tls_generate
+        # Mint the self-signed pair now; the paths land on the row like an
+        # operator-supplied pair (the bind path only ever sees paths).
+        begin
+          pair = Halite::Tls.generate(host, config.tls_dir)
+        rescue ex
+          return api_error(500, "certificate generation failed: #{ex.message}")
+        end
+        tls_cert = pair.cert
+        tls_key = pair.key
+      elsif tls_cert && tls_key
+        if (err = Halite::Tls.validate_pair(tls_cert.not_nil!, tls_key.not_nil!))
+          return api_error(400, err)
+        end
+      end
+    else
+      if (value = body["doh_url"]?) && !value.raw.nil?
+        return api_error(400, "doh_url is only valid for doh listeners")
+      end
+      ["tls_cert", "tls_key"].each do |field|
+        if (value = body[field]?) && !value.raw.nil?
+          return api_error(400, "#{field} is only valid for http or doh listeners")
+        end
+      end
+      if (value = body["tls_generate"]?) && !value.raw.nil?
+        return api_error(400, "tls_generate is only valid for http listeners")
+      end
+    end
 
     # Malleable profile (object, a JSON string, or null/absent). NULL == the
     # default wire. Profile.parse normalizes (mapping shorthand + tag keys),
@@ -546,7 +647,8 @@ module Halite
       begin
         store.create_listener(name, host, port, sleep_sec, jitter_pct, notes,
           enabled: enabled, kind: kind, domain: domain, profile: profile_json,
-          pipe_path: pipe_path)
+          pipe_path: pipe_path, doh_url: doh_url, tls_cert: tls_cert,
+          tls_key: tls_key)
       rescue ex : SQLite3::Exception
         # A constraint violation is the duplicate-name guard; anything
         # else (disk full, busy, corruption) is a real error and
@@ -613,7 +715,13 @@ module Halite
     # Close the socket first; agent/payload attribution is nulled by the
     # rows' ON DELETE SET NULL foreign keys.
     listener_manager.stop(id)
+    removed = store.listener(id)
     return api_error(404, "listener not found") unless store.delete_listener(id)
+    # A generated certificate pair dies with its listener — but only the
+    # files under the tls dir (an operator-supplied path stays put).
+    if removed
+      Halite::Tls.remove_generated(removed.tls_cert, removed.tls_key, config.tls_dir)
+    end
 
     hub.broadcast do |b|
       b.object do
@@ -746,15 +854,20 @@ module Halite
       profile_json = listener.kind == "smb" ? nil : listener.profile.try &.to_json
     end
 
-    # The payload snapshots its listener's transport (and DNS zone), so
-    # later listener changes do not rewrite build history (the profile is
-    # immutable anyway, but the snapshot keeps the build reproducible even
-    # if the row is deleted later).
+    # The payload snapshots its listener's transport (and DNS zone, and
+    # the doh listener's advertised URL, and whether an http listener
+    # served HTTPS), so later listener changes do not rewrite build
+    # history (the profile is immutable anyway, but the snapshot keeps the
+    # build reproducible even if the row is deleted later). The TLS
+    # cert/key paths themselves stay server-side: only the boolean flag
+    # is baked in (as -DHALITE_HTTPS).
     payload = store.create_payload(artifact, arch, listener.host, listener.port,
       sleep_sec, jitter_pct, payload_name, listener.id,
-      transport: listener.kind, dns_domain: listener.domain, debug: debug,
+      transport: listener.kind, dns_domain: listener.domain,
+      doh_url: listener.doh_url, debug: debug,
       kill_date: kill_date, sleep_tech: sleep_tech, sleep_mask: sleep_mask,
-      profile: profile_json, pipe_path: listener.pipe_path)
+      profile: profile_json, pipe_path: listener.pipe_path,
+      tls: listener.https?)
 
     hub.broadcast do |b|
       b.object do

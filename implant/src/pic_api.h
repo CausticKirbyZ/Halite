@@ -322,6 +322,30 @@ typedef struct {
     int    (*bind)(UINT_PTR, const void *, int); /* sockaddr* */
     int    (*listen)(UINT_PTR, int);
     UINT_PTR (*accept)(UINT_PTR, void *, void *); /* SOCKET, sockaddr*, int* */
+
+    /* ---- winhttp.dll (DoH transport; http transport's HTTPS variant;
+     * HINTERNET is void* here, call sites pass real WinHTTP handles — see
+     * doh.c / http.c. The exports are the unsuffixed wide variants:
+     * winhttp.dll carries no A/W counterparts, so strings cross over via
+     * MultiByteToWideChar at the call sites) ---- */
+    void * (*WinHttpOpen)(const wchar_t *, DWORD, const wchar_t *,
+                          const wchar_t *, DWORD); /* HINTERNET* */
+    void * (*WinHttpConnect)(void *, const wchar_t *, unsigned short,
+                             DWORD);               /* HINTERNET*, INTERNET_PORT */
+    void * (*WinHttpOpenRequest)(void *, const wchar_t *, const wchar_t *,
+                                 const wchar_t *, const wchar_t *,
+                                 const wchar_t **, DWORD); /* HINTERNET* */
+    int    (*WinHttpSendRequest)(void *, const wchar_t *, DWORD, void *,
+                                 DWORD, DWORD, DWORD_PTR);
+    int    (*WinHttpWriteData)(void *, const void *, DWORD, DWORD *);
+    int    (*WinHttpReceiveResponse)(void *, void *);
+    int    (*WinHttpQueryDataAvailable)(void *, DWORD *);
+    int    (*WinHttpReadData)(void *, void *, DWORD, DWORD *);
+    int    (*WinHttpQueryHeaders)(void *, DWORD, const wchar_t *, void *,
+                                  DWORD *, DWORD *);
+    int    (*WinHttpSetTimeouts)(void *, int, int, int, int);
+    int    (*WinHttpSetOption)(void *, DWORD, void *, DWORD);
+    int    (*WinHttpCloseHandle)(void *);
 } implant_api;
 
 extern implant_api api;

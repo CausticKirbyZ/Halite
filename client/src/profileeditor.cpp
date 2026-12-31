@@ -945,7 +945,8 @@ void ProfileEditor::updateMappingRowState()
 {
     const bool live = !m_readOnly;
     const bool mapped = m_mappingCheck->isChecked() && live;
-    const bool dns = m_transport == QLatin1String("dns");
+    const bool dns = m_transport == QLatin1String("dns") ||
+                         m_transport == QLatin1String("doh");
     for (const MappingRow &row : m_mappingRows) {
         row.slot->setEnabled(mapped);
         // DNS mapping has only the one stream slot: the dns envelope
@@ -1044,10 +1045,11 @@ void ProfileEditor::setReadOnly(bool readOnly)
 
 void ProfileEditor::setTransport(const QString &transport)
 {
-    const QString kind = transport == QLatin1String("tcp") ||
-                             transport == QLatin1String("dns")
-                             ? transport
-                             : QStringLiteral("http");
+    const QString kind =
+        transport == QLatin1String("tcp") || transport == QLatin1String("dns") ||
+                transport == QLatin1String("doh")
+            ? transport
+            : QStringLiteral("http");
     const QString previous = m_transport;
 
     // Mapping rows are shared controls, so save the state of the
@@ -1086,7 +1088,8 @@ void ProfileEditor::setTransport(const QString &transport)
 void ProfileEditor::updateTransportSections()
 {
     const bool http = m_transport == QLatin1String("http");
-    const bool dns = m_transport == QLatin1String("dns");
+    const bool dns = m_transport == QLatin1String("dns") ||
+                         m_transport == QLatin1String("doh");
     m_tabs->setTabVisible(m_httpTabIndex, http);
     m_tabs->setTabVisible(m_dnsTabIndex, dns);
     // Crypto applies to every transport; JSON stays available as the
@@ -1108,7 +1111,8 @@ void ProfileEditor::updateTransportSections()
 
 void ProfileEditor::updateMappingOptions()
 {
-    const bool dns = m_transport == QLatin1String("dns");
+    const bool dns = m_transport == QLatin1String("dns") ||
+                         m_transport == QLatin1String("doh");
     for (MappingRow &row : m_mappingRows) {
         const QString kind = row.slot->currentData().toString();
         row.slot->clear();
@@ -1137,7 +1141,8 @@ void ProfileEditor::updateMappingOptions()
 
 void ProfileEditor::loadMappingState(const QJsonObject &state)
 {
-    const bool dns = m_transport == QLatin1String("dns");
+    const bool dns = m_transport == QLatin1String("dns") ||
+                         m_transport == QLatin1String("doh");
     const QJsonObject checkin = state.value(QStringLiteral("checkin")).toObject();
     const bool outerApplying = m_applying;
     m_applying = true;
@@ -1221,7 +1226,8 @@ QJsonObject ProfileEditor::profileObject() const
 QJsonObject ProfileEditor::transportFilteredProfile(QJsonObject profile) const
 {
     const bool http = m_transport == QLatin1String("http");
-    const bool dns = m_transport == QLatin1String("dns");
+    const bool dns = m_transport == QLatin1String("dns") ||
+                         m_transport == QLatin1String("doh");
     if (!http) {
         profile.remove(QStringLiteral("http"));
     }

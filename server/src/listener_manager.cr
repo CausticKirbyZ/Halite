@@ -1,7 +1,9 @@
 require "http/server"
 require "log"
+require "openssl"
 require "socket"
 require "./models"
+require "./doh"
 
 module Halite
   # Answers the implant check-in on a single HTTP listener's socket. The
@@ -227,11 +229,12 @@ module Halite
     end
   end
 
-  # One bound listener endpoint: an HTTP server (kind "http"), a raw TCP
-  # accept loop (kind "tcp") or a UDP socket answering DNS check-in queries
-  # (kind "dns"). The manager stores one per enabled listener and closes it
-  # on disable/rebind/delete; closing wakes the accept/receive loops (their
-  # blocked calls raise IO::Error).
+  # One bound listener endpoint: an HTTP server (kind "http" or "doh" —
+  # the DoH mapping rides the same HTTP::Server shape), a raw TCP accept
+  # loop (kind "tcp") or a UDP socket answering DNS check-in queries
+  # (kind "dns"). The manager stores one per enabled listener and closes
+  # it on disable/rebind/delete; closing wakes the accept/receive loops
+  # (their blocked calls raise IO::Error).
   private class BoundListener
     def initialize(@server : HTTP::Server? = nil, @udp : UDPSocket? = nil,
                    @tcp : TCPServer? = nil)
@@ -261,7 +264,8 @@ module Halite
   end
 
   # Owns one socket per enabled listener, alongside the main Kemal port:
-  # an HTTP::Server for "http" listeners, a raw TCPServer accept loop for
+  # an HTTP::Server for "http" listeners (and for "doh" ones, which run
+  # the RFC 8484 mapping — see doh.cr), a raw TCPServer accept loop for
   # "tcp" ones, a UDPSocket read loop for "dns" ones (see dns.cr). CRUD
   # operations reconcile the sockets: create/enable binds, an
   # endpoint/kind change rebinds, disable/delete closes. Bind
@@ -327,6 +331,7 @@ module Halite
     private def bind(listener : Listener) : Nil
       case listener.kind
       when "dns" then bind_dns(listener)
+      when "doh" then bind_doh(listener)
       when "tcp" then bind_tcp(listener)
       when "smb" then bind_smb(listener)
       else            bind_http(listener)
@@ -344,9 +349,74 @@ module Halite
     private def bind_http(listener : Listener) : Nil
       server = HTTP::Server.new(ListenerHandler.new(listener.id))
       begin
-        # TCPServer binding happens here, so a port conflict raises
-        # synchronously and can be recorded against the listener.
-        server.bind_tcp(listener.host, listener.port)
+        # An HTTPS listener (cert/key pair attached — generated or
+        # operator-supplied, docs/protocol.md "HTTPS listeners") binds
+        # direct TLS; the API validated the pair at creation, but the
+        # files can move afterwards, so a load failure is recorded here
+        # like a port conflict (the row stays; the operator can fix it
+        # and toggle).
+        if (context = tls_context(listener))
+          # TCPServer binding happens here, so a port conflict raises
+          # synchronously and can be recorded against the listener.
+          server.bind_tls(listener.host, listener.port, context)
+        else
+          server.bind_tcp(listener.host, listener.port)
+        end
+      rescue ex
+        record_bind_error(listener, ex)
+        return
+      end
+      register(listener.id, BoundListener.new(server: server))
+      spawn do
+        begin
+          server.listen
+        rescue RuntimeError | IO::Error
+          # Closed (disabled/deleted/rebound) while the accept loop started.
+        end
+      end
+    end
+
+    # The server TLS context for a listener's attached cert/key pair, or
+    # nil when the listener carries none (plain HTTP). Shared by the http
+    # and doh binds; raises OpenSSL::Error on a missing/unreadable file or
+    # a key that does not match the certificate (the bind records it).
+    private def tls_context(listener : Listener) : OpenSSL::SSL::Context::Server?
+      cert = listener.tls_cert
+      key = listener.tls_key
+      return nil unless cert && key
+      context = OpenSSL::SSL::Context::Server.new
+      context.certificate_chain = cert
+      context.private_key = key
+      context
+    end
+
+    # DoH (kind "doh"): an HTTP::Server answering RFC 8484 exchanges at
+    # the listener's advertised doh_url path (DohHandler). Plain http://
+    # binds TCP like an http listener; an https:// doh_url binds direct
+    # TLS with the listener's configured certificate/key (the same
+    # tls_context the http HTTPS bind uses — Crystal's built-in bind_tls,
+    # no extra shard). A missing/unreadable cert or key raises here and
+    # is recorded as a bind error like a port conflict (the row stays so
+    # the operator can fix it and toggle).
+    private def bind_doh(listener : Listener) : Nil
+      server = HTTP::Server.new(DohHandler.new(listener.id))
+      # A maximum-size GET ?dns= parameter outgrows the framework's 8 KiB
+      # request-line default (DohHandler::MAX_REQUEST_LINE).
+      server.max_request_line_size = DohHandler::MAX_REQUEST_LINE
+      begin
+        if listener.doh_url && Halite::DoH.https?(listener.doh_url.not_nil!)
+          context = tls_context(listener)
+          unless context
+            record_bind_error(listener,
+              IO::Error.new("https doh_url requires tls_cert and tls_key"))
+            return
+          end
+          # TCPServer binding happens here, so a port conflict (or a bad
+          # cert/key path) raises synchronously and can be recorded.
+          server.bind_tls(listener.host, listener.port, context)
+        else
+          server.bind_tcp(listener.host, listener.port)
+        end
       rescue ex
         record_bind_error(listener, ex)
         return

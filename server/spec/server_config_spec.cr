@@ -56,10 +56,13 @@ SAMPLE_YAML = <<-YAML
 # config-file schema).
 def entry(name : String, port : Int32, host : String = "0.0.0.0",
           sleep : Int32 = 30, jitter : Int32 = 20, enabled : Bool = true,
-          notes : String = "", kind : String = "http", domain : String? = nil)
+          notes : String = "", kind : String = "http", domain : String? = nil,
+          doh_url : String? = nil, tls_cert : String? = nil,
+          tls_key : String? = nil)
   Halite::ServerConfigFile::ListenerEntry.new(
     name, port, host: host, sleep: sleep, jitter: jitter,
-    enabled: enabled, notes: notes, kind: kind, domain: domain
+    enabled: enabled, notes: notes, kind: kind, domain: domain,
+    doh_url: doh_url, tls_cert: tls_cert, tls_key: tls_key
   )
 end
 
@@ -323,7 +326,7 @@ describe Halite::ServerConfigFile do
 
     it "rejects bad hosts and kinds" do
       expect_raises(ArgumentError, /host may only contain/) { Halite::ServerConfigFile.new(listeners: [entry(name: "n", port: 1, host: "bad host")]).validate! }
-      expect_raises(ArgumentError, /kind must be http, tcp, dns or smb/) { Halite::ServerConfigFile.new(listeners: [entry(name: "n", port: 1, kind: "quic")]).validate! }
+      expect_raises(ArgumentError, /kind must be http, tcp, dns, doh or smb/) { Halite::ServerConfigFile.new(listeners: [entry(name: "n", port: 1, kind: "quic")]).validate! }
     end
 
     it "requires a valid domain for dns listeners" do
@@ -336,6 +339,36 @@ describe Halite::ServerConfigFile do
       expect_raises(ArgumentError, /domain too long/) do
         Halite::ServerConfigFile.new(listeners: [entry(name: "n", port: 1, kind: "dns", domain: "x" * 128)]).validate!
       end
+    end
+
+    it "requires a valid domain and doh fields for doh listeners" do
+      expect_raises(ArgumentError, /doh listeners require a domain/) do
+        Halite::ServerConfigFile.new(listeners: [entry(name: "n", port: 1, kind: "doh")]).validate!
+      end
+      # doh_url: http(s) with a host, no query/fragment.
+      expect_raises(ArgumentError, /doh_url must be an http or https URL/) do
+        Halite::ServerConfigFile.new(listeners: [entry(name: "n", port: 1, kind: "doh", domain: "d.example", doh_url: "ftp://d.example")]).validate!
+      end
+      expect_raises(ArgumentError, /doh_url must not carry a query/) do
+        Halite::ServerConfigFile.new(listeners: [entry(name: "n", port: 1, kind: "doh", domain: "d.example", doh_url: "http://d.example/dns-query?x=1")]).validate!
+      end
+      # The cert/key pair is all-or-nothing; https requires both.
+      expect_raises(ArgumentError, /tls_cert and tls_key must be given together/) do
+        Halite::ServerConfigFile.new(listeners: [entry(name: "n", port: 1, kind: "doh", domain: "d.example", tls_cert: "/etc/cert.pem")]).validate!
+      end
+      expect_raises(ArgumentError, /https doh_url requires tls_cert and tls_key/) do
+        Halite::ServerConfigFile.new(listeners: [entry(name: "n", port: 1, kind: "doh", domain: "d.example", doh_url: "https://d.example/dns-query")]).validate!
+      end
+      # The doh fields belong to doh listeners only.
+      expect_raises(ArgumentError, /doh_url is only valid for doh listeners/) do
+        Halite::ServerConfigFile.new(listeners: [entry(name: "n", port: 1, kind: "http", doh_url: "http://d.example/dns-query")]).validate!
+      end
+      # A fully-formed https entry validates.
+      Halite::ServerConfigFile.new(listeners: [
+        Halite::ServerConfigFile::ListenerEntry.new(name: "n", port: 8443, kind: "doh",
+          domain: "d.example", doh_url: "https://d.example:8443/dns-query",
+          tls_cert: "/etc/cert.pem", tls_key: "/etc/key.pem"),
+      ]).validate!
     end
   end
 
@@ -355,7 +388,8 @@ describe Halite::ServerConfigFile do
       json = example.render("json")
       json.should contain %("users")
       json.should contain %("mcp")
-      Halite::ServerConfigFile.from_json(json).listeners.size.should eq 2
+      # http + https + dns + doh example listeners, webhook included.
+      Halite::ServerConfigFile.from_json(json).listeners.size.should eq 4
       Halite::ServerConfigFile.from_json(json).webhooks.size.should eq 1
 
       expect_raises(ArgumentError, /unknown config format/) { example.render("toml") }
@@ -424,6 +458,63 @@ describe "Halite.seed_config_file" do
       added = store.listener_by_name("cfg-dns").not_nil!
       added.kind.should eq "dns"
       added.domain.should eq "seed.example"
+    ensure
+      store.close
+    end
+  end
+
+  it "resolves a doh listener's advertised URL at seed time" do
+    store = Halite::Store.new(File.tempname("halite_seed"))
+    begin
+      settings = Halite::Settings.new(store.db)
+
+      # No doh_url: the seed resolves the default off the bind endpoint
+      # (the stored row always carries the complete URL the implant bakes).
+      file = Halite::ServerConfigFile.new(
+        listeners: [
+          Halite::ServerConfigFile::ListenerEntry.new(name: "cfg-doh", port: 39630,
+            host: "127.0.0.1", kind: "doh", domain: "seed.example"),
+        ],
+      )
+      file.validate!
+      Halite.seed_config_file(store, settings, file)
+      listener = store.listener_by_name("cfg-doh").not_nil!
+      listener.kind.should eq "doh"
+      listener.doh_url.should eq "http://127.0.0.1:39630/dns-query"
+      listener.tls_cert.should be_nil
+      listener.tls_key.should be_nil
+
+      # Re-run with an explicit https URL + cert pair: re-applied exactly
+      # (the file is authoritative, like every other listener field).
+      file2 = Halite::ServerConfigFile.new(
+        listeners: [
+          Halite::ServerConfigFile::ListenerEntry.new(name: "cfg-doh", port: 39631,
+            host: "0.0.0.0", kind: "doh", domain: "seed.example",
+            doh_url: "https://seed.example:8443/dns-query",
+            tls_cert: "/etc/halite/seed.crt", tls_key: "/etc/halite/seed.key"),
+        ],
+      )
+      Halite.seed_config_file(store, settings, file2)
+      updated = store.listener_by_name("cfg-doh").not_nil!
+      updated.id.should eq listener.id # same row, re-applied
+      updated.port.should eq 39631
+      updated.doh_url.should eq "https://seed.example:8443/dns-query"
+      updated.tls_cert.should eq "/etc/halite/seed.crt"
+      updated.tls_key.should eq "/etc/halite/seed.key"
+
+      # A re-run WITHOUT the doh fields falls back to the resolved
+      # default (a doh row never stores a NULL doh_url).
+      file3 = Halite::ServerConfigFile.new(
+        listeners: [
+          Halite::ServerConfigFile::ListenerEntry.new(name: "cfg-doh", port: 39631,
+            host: "0.0.0.0", kind: "doh", domain: "seed.example"),
+        ],
+      )
+      Halite.seed_config_file(store, settings, file3)
+      cleared = store.listener_by_name("cfg-doh").not_nil!
+      cleared.doh_url.should eq "http://0.0.0.0:39631/dns-query"
+      cleared.tls_cert.should be_nil
+      cleared.tls_key.should be_nil
     ensure
       store.close
     end

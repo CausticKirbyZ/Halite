@@ -10,6 +10,8 @@ require "./loop_scheduler"
 require "./wire"
 require "./profile"
 require "./dns"
+require "./doh"
+require "./tls"
 require "./listener_manager"
 require "./payload_hosting"
 require "./loaders" # loader templates: seeds, Crinja rendering, variables doc
@@ -217,20 +219,41 @@ module Halite
         rescue ex : ArgumentError | JSON::ParseException
           raise ArgumentError.new("config listener #{entry.name}: profile: #{ex.message}")
         end
-      if (existing = store.listener_by_name(entry.name))
+      # The doh fields resolve exactly like the REST path: a doh row
+      # always carries the complete advertised URL (defaulted off the
+      # bind endpoint). The cert/key paths are http/doh fields.
+      doh_url = entry.kind == "doh" ? DoH.resolve_url(entry.doh_url, entry.host, entry.port) : nil
+      tls_cert = {"http", "doh"}.includes?(entry.kind) ? entry.tls_cert : nil
+      tls_key = {"http", "doh"}.includes?(entry.kind) ? entry.tls_key : nil
+      existing = store.listener_by_name(entry.name)
+      # An http listener may ask for a generated self-signed pair instead
+      # of paths (docs/protocol.md "HTTPS listeners"): mint it now and
+      # carry the generated paths like any operator-supplied pair. The
+      # previous row's generated pair (re-apply) is removed first —
+      # only files under the tls dir, an operator-supplied path stays.
+      if entry.kind == "http" && entry.tls_generate
+        Tls.remove_generated(existing.try(&.tls_cert), existing.try(&.tls_key),
+          config.tls_dir)
+        pair = Tls.generate(entry.host, config.tls_dir)
+        tls_cert = pair.cert
+        tls_key = pair.key
+      end
+      if existing
         # The file is authoritative: every field is re-applied EXACTLY
         # (an omitted domain/profile clears them back to NULL — the
         # webhook upsert precedent), so a stored row cannot keep a stale
         # shape the file no longer declares.
         store.reapply_listener(existing.id, entry.host, entry.port, entry.sleep,
           entry.jitter, entry.enabled, entry.notes, entry.kind, entry.domain,
-          profile_json, entry.pipe_path)
+          profile_json, entry.pipe_path, doh_url: doh_url, tls_cert: tls_cert,
+          tls_key: tls_key)
         Log.info { "config file listener re-applied: #{entry.name}" }
       else
         store.create_listener(entry.name, entry.host, entry.port,
           entry.sleep, entry.jitter, entry.notes,
           enabled: entry.enabled, kind: entry.kind, domain: entry.domain,
-          profile: profile_json, pipe_path: entry.pipe_path)
+          profile: profile_json, pipe_path: entry.pipe_path,
+          doh_url: doh_url, tls_cert: tls_cert, tls_key: tls_key)
         Log.info { "config file listener created: #{entry.name}" }
       end
     end

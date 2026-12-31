@@ -72,6 +72,10 @@ qt_add_resources(halite_client icons
     FILES assets/halite_client.svg
           assets/beacon_computer.svg
           assets/beacon_computer_privileged.svg
+          assets/spin_arrow_up.svg
+          assets/spin_arrow_down.svg
+          assets/spin_arrow_up_disabled.svg
+          assets/spin_arrow_down_disabled.svg
 )
 
 # Optional env-driven demo/headless verification driver (plan §4.2): the
@@ -104,6 +108,10 @@ if(HALITE_CLIENT_HEADLESS)
         FILES assets/halite_client.svg
               assets/beacon_computer.svg
               assets/beacon_computer_privileged.svg
+              assets/spin_arrow_up.svg
+              assets/spin_arrow_down.svg
+              assets/spin_arrow_up_disabled.svg
+              assets/spin_arrow_down_disabled.svg
     )
 
     target_link_libraries(halite_client_headless PRIVATE

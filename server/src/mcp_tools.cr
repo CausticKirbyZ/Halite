@@ -384,7 +384,7 @@ module Halite
       end
 
       tool "create_listener" do
-        description "Create a callback listener (http, tcp, dns or smb); socket transports bind, SMB is a no-bind carrier"
+        description "Create a callback listener (http, tcp, dns, doh or smb); socket transports bind, SMB is a no-bind carrier"
         input do
           string :name, required: true, description: "unique listener name"
           string :host, description: "bind address (required except for smb)"
@@ -392,9 +392,17 @@ module Halite
           integer :sleep, minimum: 1, description: "beacon sleep seconds (default 30)"
           integer :jitter, minimum: 0, maximum: 100, description: "beacon jitter percent (default 20)"
           string :notes, description: "operator notes"
-          string :kind, enum: ["http", "tcp", "dns", "smb"], description: "transport (default http)"
-          string :domain, description: "DNS zone (required for kind dns)"
+          string :kind, enum: ["http", "tcp", "dns", "doh", "smb"], description: "transport (default http)"
+          string :domain, description: "DNS zone (required for kind dns/doh)"
           string :pipe_path, description: "SMB named-pipe path (required for kind smb)"
+          string :doh_url, description: "advertised DoH callback URL, http/https " \
+            "(kind doh; default path /dns-query, defaulted off the bind endpoint when absent)"
+          string :tls_cert, description: "HTTPS server certificate path " \
+            "(kind http to serve HTTPS on the listener socket; kind doh with an https doh_url)"
+          string :tls_key, description: "HTTPS server key path (paired with tls_cert; " \
+            "kind http, or kind doh with an https doh_url)"
+          boolean :tls_generate, description: "generate a self-signed certificate for an " \
+            "http listener instead of supplying paths (mutually exclusive with tls_cert/tls_key)"
           string :profile, description: "malleable traffic-shaping profile, a JSON " \
             "object string (docs/protocol.md \"Malleable profiles\"); empty/absent = " \
             "the default wire. Immutable once created."
@@ -411,6 +419,10 @@ module Halite
               args.string?("kind").try { |v| b.field "kind", v }
               args.string?("domain").try { |v| b.field "domain", v }
               args.string?("pipe_path").try { |v| b.field "pipe_path", v }
+              args.string?("doh_url").try { |v| b.field "doh_url", v }
+              args.string?("tls_cert").try { |v| b.field "tls_cert", v }
+              args.string?("tls_key").try { |v| b.field "tls_key", v }
+              args.bool?("tls_generate").try { |v| b.field "tls_generate", v }
               # Blank rides as ABSENT (the description promises empty =
               # the default wire; Profile.parse rejects "").
               if (profile = args.string?("profile")) && !profile.strip.empty?

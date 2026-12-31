@@ -51,21 +51,26 @@ cmake --build build -j
     example `[agentid]-console` or `[agentid]-files`. The **View** menu can
     hide/re-show any pane. The bar also has **File** (Connect, Exit), **Edit**
     (Clear log) and **Docs** (the built-in documentation — see below).
-4. **Event log** tab (right beside Agents) — the server's own log, kept
-   apart from the per-implant console: beacon check-ins and first
-   connections ("beacon connected"), the task lifecycle, listener and
-   payload changes, operator logins (and failed attempts, in red), and
-   the client's connection state. The **Show** dropdown filters by
+4. **Event log** tab (right beside Agents) — the server's own log plus
+   the base/general client messages that used to have their own console
+   buffer: beacon check-ins and first connections ("beacon connected"),
+   the task lifecycle, listener and payload changes, operator logins
+   (and failed attempts, in red), the client's connection state, and
+   connection/hosting/upload notices. Rows carry Time / Event / Agent /
+   User / Details; User is the operator username when the event carries
+   one (`-` otherwise). The **Show** dropdown filters by
    category (Beacons / Tasks / Listeners / Payloads / Auth / System);
    **Clear** drops the buffer. On Connect the tab is seeded with the
    server's persisted audit history (logins, task completions); from
    there everything streams live over the WebSocket.
 5. The bottom dock area is — **Console**, **Files**, **Processes**,
    **Screenshots**, **Downloads**.
-   The Console tab has a log-level dropdown beside it: **Info** (default)
-   shows what you do and what came back — typed commands with timestamps,
-   task results, server confirmations, errors; **Debug** additionally
-   shows implant telemetry (check-ins, task lifecycle pings).
+   The Console tab is per-agent: with no implant selected it is empty;
+   selecting an implant shows that implant's own log. It has a log-level
+   dropdown beside it: **Info** (default) shows what you do and what came
+   back — typed commands with timestamps and task results; **Debug**
+   additionally shows implant telemetry (check-ins, task lifecycle pings).
+   Base/general logs belong in the Event log above, not here.
    The Screenshots tab is a gallery of every capture the selected implant
    has taken: one thumbnail per completed `screenshot` task, newest
    first, captioned with the task id and completion time. It refreshes

@@ -115,15 +115,29 @@ tab manages them, and socket status shows in the Socket column.
 
 | transport | how it rides the wire |
 |---|---|
-| `http` | the frame rides an HTTP POST to the listener (the default). A malleable profile can reshape the request — verb, URI rotation, callback hosts, static headers, body wrappers, encodings, optional encryption. |
+| `http` | the frame rides an HTTP POST to the listener (the default); TLS when the listener carries a certificate. A malleable profile can reshape the request — verb, URI rotation, callback hosts, static headers, body wrappers, encodings, optional encryption. |
 | `tcp` | one raw TCP connection per check-in: the whole Halite frame verbatim, no HTTP. This is what pivot children use. |
 | `dns` | chunked DNS queries under the listener's zone domain. |
+| `doh` | the same chunked DNS messages carried by RFC 8484 HTTP POST/GET exchanges; HTTP or HTTPS, with a separate advertised callback URL. |
 | `smb` | pivot-only Windows named-pipe connection to a parent implant; local or remote UNC path, no HTTP fallback. |
 
-All four carry the same binary frames; only the framing differs. SMB listeners
+All five carry the same binary frames; only the framing differs. SMB listeners
 do not support profiles or bind a server socket. The
 profile shapes how the bytes ride the wire — it never changes the
 frame format itself.
+
+DoH listeners use their `domain` field exactly like DNS listeners, but the
+payload dials the separate `doh_url` rather than the bind host:port. An
+`https://` URL also requires server-side certificate/key paths; the Windows
+implant uses normal WinHTTP certificate validation, so the issuing CA must be
+trusted on the target.
+
+An `http` listener may carry a certificate too: generate a self-signed pair
+(`tls_generate`) or supply paths (`tls_cert`/`tls_key`), and the socket
+binds TLS. Payloads built against it check in over TLS with chain
+validation off (generated certs are self-signed per listener — the TLS
+layer provides encryption, not authentication); the certificate paths
+themselves stay server-side, only a boolean is snapshotted onto the build.
 
 ## Gating
 

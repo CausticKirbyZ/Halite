@@ -205,7 +205,10 @@ private slots:
     void onGraphAgentSelected(const QString &agentId);
     void onGraphAgentOpen(const QString &agentId);
     void onGraphAgentMenu(const QString &agentId, const QPoint &globalPos);
-    // level: kLogInfo (default) or kLogDebug — see the console buffer notes.
+    // Base/general message: lands in the Event log (System category).
+    // Agent-owned lines use appendAgentLog() and stay in that implant's
+    // console buffer. *level* is retained for shared call-site signatures;
+    // the Event log keeps every base line.
     void appendConsole(const QString &line, int level = kLogInfo);
     void appendAgentLog(const QString &agentId, const QString &line,
                         int level = kLogInfo);
@@ -230,6 +233,7 @@ private:
         QString category; // beacons/tasks/listeners/payloads/auth/system
         QString label;    // human-readable event name
         QString agentId;  // owning implant, empty when none
+        QString user;     // operator username when the event carries one
         QString details;  // the specifics
         bool bad = false; // failure-ish: rendered in the theme's red
         // Server/event identity for reconnect dedup (audit §1.4): the
@@ -291,7 +295,8 @@ private:
     void recordServerEvent(const QJsonObject &event);
     void appendEventLog(const QString &time, const QString &category,
                         const QString &label, const QString &agentId,
-                        const QString &details, bool bad = false,
+                        const QString &user, const QString &details,
+                        bool bad = false,
                         const QString &dedupKey = QString());
     void setEventRow(int row, const EventEntry &entry);
     void renderEventLog();
@@ -506,11 +511,12 @@ private:
     QPushButton *m_refreshButton = nullptr;
     QPushButton *m_deleteButton = nullptr;
 
-    // Event log tab (second tab): server-side events only — beacon
-    // check-ins/connections, task lifecycle, listener/payload changes,
-    // operator logins, connection state. The per-implant logs stay in the
-    // bottom console; this is the server's own log. (EventEntry is
-    // declared at the top of the private section.)
+    // Event log tab (second tab): server-side events — beacon check-ins/
+    // connections, task lifecycle, listener/payload changes, operator
+    // logins, connection state — plus base/general client messages that
+    // used to live in a separate console buffer. Per-implant logs stay in
+    // the bottom console. (EventEntry is declared at the top of the
+    // private section.)
     QWidget *m_eventLogPane = nullptr;
     QTableWidget *m_eventLogTable = nullptr;
     QComboBox *m_eventFilterBox = nullptr;
@@ -684,10 +690,10 @@ private:
     QJsonArray m_bofs;     // cached rows: `bof <name>` command resolution
     QJsonArray m_dotnets;  // cached rows: `dotnet <mode> <name>` resolution
 
-    // Console buffers: the widget shows the selected implant's log, or the
-    // general log (connection/listener/payload events) when no implant is
-    // selected. Each buffer is capped so a chatty implant can't grow it
-    // without bound.
+    // Per-agent console buffers: the widget shows only the selected
+    // implant's log. Base/general messages live in the Event log above.
+    // Each buffer is capped so a chatty implant can't grow it without
+    // bound.
     //
     // Verbosity: the dropdown beside the log switches levels. Info (the
     // default) shows what the operator does — typed commands, their
@@ -703,6 +709,5 @@ private:
     static constexpr int kConsoleBufferLines = 2000;
     int m_logLevel = kLogInfo;
     QComboBox *m_logLevelBox = nullptr;
-    QList<LogEntry> m_generalLog;
     QHash<QString, QList<LogEntry>> m_agentLogs;
 };

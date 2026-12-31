@@ -29,6 +29,11 @@ typedef struct {
      * encoded under. host/port then name the nameserver to query directly
      * (typically port 53). */
     char dns_domain[128];
+    /* DoH transport only (HALITE_DOH_URL): the full http(s) URL of the
+     * RFC 8484 resolver endpoint check-ins POST to. host/port are still
+     * emitted by the builder but unused here; dns_domain names the zone
+     * the tunnel queries are encoded under (same as the DNS transport). */
+    char doh_url[2048]; /* matches the server's doh_url cap */
     /* Kill date (HALITE_KILL_EPOCH): UTC epoch seconds the implant exits at
      * (wall-clock check at startup and every beacon cycle; no farewell
      * check-in). 0 disables the check. */

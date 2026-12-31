@@ -31,8 +31,9 @@ module Halite
   # query's reply carries response chunk 0 (fast path), later chunks are
   # fetched with "f<seq>" until a short/empty chunk ends the response.
   #
-  # The UDP socket lives in ListenerManager; .handle_datagram is pure
-  # datagram logic so specs can drive it without a socket.
+  # The UDP socket lives in ListenerManager; .handle_datagram (UDP) and
+  # .handle_doh (RFC 8484, see doh.cr) are pure exchange logic over the
+  # same session table, so specs can drive them without a socket.
 
   # Wire limits — must match implant/src/dns.c. These are the LEGACY
   # defaults; a profiled listener derives its own from the dns section
@@ -147,13 +148,14 @@ module Halite
     end
   end
 
-  # {client ip, source port, sid} -> session. Guarded by @@dns_mutex;
-  # pruned on every datagram (TTL + cap eviction). The source port joins
-  # the key so sid_chars:0 profiles (no sid label on the wire) do not
-  # collapse concurrent — or consecutive, the implant opens one UDP
-  # socket per exchange — exchanges from one client into a single
-  # session; the port is unknown (0) for callers that only have an ip.
-  @@dns_sessions = {} of {String, Int32, String} => DnsSession
+  # {client ip, source, sid} -> session. Guarded by @@dns_mutex; pruned on
+  # every exchange (TTL + cap eviction). The *source* component joins the
+  # key so sid_chars:0 profiles (no sid label on the wire) do not collapse
+  # concurrent exchanges from one client into a single session: the UDP
+  # source port for datagram traffic (0 when the caller only has an ip),
+  # the X-Halite-Exchange id for DoH (docs/protocol.md "DoH transport wire
+  # contract" — HTTP supplies no port to key on).
+  @@dns_sessions = {} of {String, String, String} => DnsSession
   @@dns_mutex = Mutex.new
 
   # A parsed check-in query: the question-section tid, the exchange sid,
@@ -499,6 +501,38 @@ module Halite
   # query for the listener's zone.
   def self.handle_datagram(data : Bytes, remote : String, listener_id : String?,
                            remote_port : Int32? = nil) : Bytes?
+    # The UDP source port is the session's source component (the implant
+    # opens one UDP socket per exchange, so concurrent exchanges from one
+    # client stay separate even without an sid label).
+    handle_exchange(data, remote, listener_id, (remote_port || 0).to_s)
+  end
+
+  # Public entry point (DohHandler): handles one DNS message carried by a
+  # single RFC 8484 HTTP exchange on the DoH listener *listener_id*.
+  # *exchange* is the X-Halite-Exchange header value — random per exchange,
+  # sent by the Halite implant on every request of one exchange. HTTP has
+  # no source port to key on, so the header IS the correlation id; a
+  # standards client that omits it falls back to the query's DNS ID (the
+  # header is correlation metadata only — the agent key still rides the
+  # check-in frame as it does for DNS). Returns the DNS response message,
+  # or nil when the message is not a well-formed query for the listener's
+  # zone.
+  def self.handle_doh(data : Bytes, remote : String?, listener_id : String?,
+                      exchange : String?) : Bytes?
+    handle_exchange(data, remote, listener_id, exchange)
+  end
+
+  # The exchange core shared by both DNS-family transports: parse, key the
+  # reassembly session on (client ip, *source*, sid), run the check-in at
+  # the end marker and build the chunked reply. *source* is the session
+  # key's second component — the UDP source port (string form) for
+  # datagram traffic, the X-Halite-Exchange id for DoH; nil means "derive
+  # it from the query" (the DoH no-header fallback, below).
+  private def self.handle_exchange(data : Bytes, remote : String?,
+                                   listener_id : String?, source : String?) : Bytes?
+    # The session key needs a concrete ip component; a caller without a
+    # visible address shares the empty bucket (keyed on by sid/source).
+    remote = remote || ""
     listener = listener_id ? store.listener(listener_id) : nil
     if listener_id
       # Deleted/disabled listeners must not keep serving their agents.
@@ -523,10 +557,12 @@ module Halite
     request_cap = shaping ? shaping.request_cap : DNS_REQUEST_CAP
     rtype = dns_response_rtype(query, shaping)
 
-    # Session key: (client ip, source port, sid) — the port keeps
+    # Session key: (client ip, source, sid) — the source keeps
     # sid_chars:0 exchanges from one client from collapsing into one
-    # session (see the session-table comment).
-    key = {remote, remote_port || 0, query.sid}
+    # session (see the session-table comment). A DoH exchange without the
+    # Halite header (source nil) falls back to the query's DNS ID.
+    source = "tid:#{query.tid}" if source.nil?
+    key = {remote, source, query.sid}
 
     # ---- phase 1: session state under the global mutex ----------------
     # ONLY classification and session mutation happen under the lock; the

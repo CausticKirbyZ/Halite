@@ -24,7 +24,7 @@ class QGraphicsScene;
  *     and the connection IP underneath; a gold shield badge marks agents
  *     running at High/System token integrity ("privileged");
  *   - one hexagonal node per C2 listener (the egress point), labelled
- *     with its name and kind (http/tcp/dns);
+ *     with its name and kind (http/tcp/dns/doh/smb);
  *   - two edge kinds: agent -> listener (C2 egress, grey) and
  *     parent -> child (beacon->beacon pivot chain, pink — built from
  *     AgentSummary.parent_agent_id). Agents whose listener is unknown or

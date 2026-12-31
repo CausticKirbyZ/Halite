@@ -32,7 +32,7 @@ SRC = src/main.c src/util.c src/wire.c src/pic_api.c src/pic_alloc.c src/pic_fmt
       src/pic_mem.c src/sleep.c src/sleep_mask.c src/sleep_cipher.c src/sleep_rop.c \
       src/transport.c \
       src/profile.c src/wirecrypt.c \
-      src/http.c src/tcp.c src/dns.c src/smb.c src/transport_smb.c \
+      src/http.c src/tcp.c src/dns.c src/doh.c src/smb.c src/transport_smb.c \
       src/tasks.c src/keylog.c src/pivot.c src/bof.c src/dotnet.c src/token.c
 OBJ = $(SRC:src/%.c=$(BUILD)/%.o)
 

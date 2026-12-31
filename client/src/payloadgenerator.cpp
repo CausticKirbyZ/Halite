@@ -35,6 +35,16 @@ PayloadGeneratorDialog::PayloadGeneratorDialog(const QJsonArray &listeners,
             }
             label = QStringLiteral("%1 — %2")
                         .arg(listener.value(QStringLiteral("name")).toString(), pipe);
+        } else if (listener.value(QStringLiteral("kind")).toString() ==
+                   QLatin1String("doh")) {
+            QString url = listener.value(QStringLiteral("doh_url")).toString();
+            if (url.isEmpty()) {
+                url = QStringLiteral("%1:%2")
+                          .arg(listener.value(QStringLiteral("host")).toString())
+                          .arg(listener.value(QStringLiteral("port")).toInt());
+            }
+            label = QStringLiteral("%1 — %2")
+                        .arg(listener.value(QStringLiteral("name")).toString(), url);
         } else {
             label = QStringLiteral("%1 — %2:%3")
                         .arg(listener.value(QStringLiteral("name")).toString())
@@ -218,6 +228,21 @@ void PayloadGeneratorDialog::onListenerChanged(int index)
             QStringLiteral("pipe: %1%2")
                 .arg(pipe)
                 .arg(status.isEmpty() ? QString() : QStringLiteral(" (%1)").arg(status)));
+    } else if (listener.value(QStringLiteral("kind")).toString() ==
+               QLatin1String("doh")) {
+        // DoH carries its own advertised callback URL; the bind host may
+        // legitimately be a wildcard, so the generic warning below does
+        // not apply.
+        QString url = listener.value(QStringLiteral("doh_url")).toString();
+        if (url.isEmpty()) {
+            url = QStringLiteral("%1:%2")
+                      .arg(listener.value(QStringLiteral("host")).toString())
+                      .arg(listener.value(QStringLiteral("port")).toInt());
+        }
+        m_endpointLabel->setText(
+            QStringLiteral("callback: %1%2")
+                .arg(url)
+                .arg(status.isEmpty() ? QString() : QStringLiteral(" (%1)").arg(status)));
     } else {
         // A wildcard listener host is baked into the payload as the callback
         // address (audit §6.2): warn right where the operator picks the
@@ -231,6 +256,14 @@ void PayloadGeneratorDialog::onListenerChanged(int index)
             status += QStringLiteral("WARNING: callback host is the bind wildcard "
                                      "%1 — payloads will dial %1, which is not "
                                      "reachable on a target").arg(callbackHost);
+        }
+        // An https listener's payloads check in over TLS (docs/protocol.md
+        // "HTTPS listeners") — say so right where the build is queued.
+        if (listener.value(QStringLiteral("kind")).toString() ==
+                QLatin1String("http") &&
+            !listener.value(QStringLiteral("tls_cert")).toString().isEmpty()) {
+            status = status.isEmpty() ? QStringLiteral("TLS (https)")
+                                      : QStringLiteral("TLS (https); ") + status;
         }
         m_endpointLabel->setText(
             QStringLiteral("callback: %1:%2%3")

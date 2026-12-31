@@ -7,8 +7,8 @@
  * Transport vtable: the beacon loop (main.c) is transport-agnostic — it
  * builds the wire-encoded check-in (see wire.h), hands it to the selected
  * transport, and parses the server's wire-encoded response. HTTP (the
- * default), raw TCP and DNS implement this interface; transport_current()
- * picks one
+ * default), raw TCP, DNS and DNS-over-HTTPS implement this interface;
+ * transport_current() picks one
  * via the HALITE_TRANSPORT define baked in at build time (the server-side
  * payload builder sets it).
  */
@@ -42,8 +42,8 @@ typedef struct implant_transport {
     size_t (*request_limit)(void);
 } implant_transport;
 
-/* The transport selected by HALITE_TRANSPORT ("http" default, "tcp", "dns").
- * Never NULL. */
+/* The transport selected by HALITE_TRANSPORT ("http" default, "tcp",
+ * "dns", "doh"). Never NULL. */
 const implant_transport *transport_current(void);
 
 /* One-time Winsock initialization shared by every transport (WSAStartup

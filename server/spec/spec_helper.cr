@@ -11,6 +11,14 @@ module Halite
   # Dedicated ports for DNS-listener specs (UDP bind + rebind checks).
   TEST_DNS_PORT  = 39_324
   TEST_DNS_PORT2 = 39_325
+  # Dedicated ports for the DoH listener specs (HTTP bind; the TLS variant
+  # rebinds the second one with a generated self-signed cert).
+  TEST_DOH_PORT  = 39_357
+  TEST_DOH_PORT2 = 39_358
+  # Dedicated ports for the HTTPS-listener specs (http listeners bound
+  # with TLS: the generated-cert and the operator-supplied variants).
+  TEST_HTTPS_PORT  = 39_366
+  TEST_HTTPS_PORT2 = 39_367
   # Dedicated port for the raw-tcp listener spec (bare-frame socket).
   TEST_TCP_PORT = 39_326
   # Dedicated port for the pivot relay spec (same raw-tcp socket shape).

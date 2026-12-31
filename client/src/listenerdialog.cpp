@@ -12,6 +12,7 @@
 #include <QPlainTextEdit>
 #include <QRegularExpression>
 #include <QSpinBox>
+#include <QUrl>
 #include <QVBoxLayout>
 #include <QWidget>
 
@@ -32,13 +33,18 @@ ListenerDialog::ListenerDialog(QWidget *parent, const QStringList &bindAddresses
     m_kindCombo->addItem(QStringLiteral("http"), QStringLiteral("http"));
     m_kindCombo->addItem(QStringLiteral("tcp — raw socket, no HTTP"), QStringLiteral("tcp"));
     m_kindCombo->addItem(QStringLiteral("dns — TXT-query beacon"), QStringLiteral("dns"));
+    m_kindCombo->addItem(QStringLiteral("doh — DNS-over-HTTP(S) beacon"), QStringLiteral("doh"));
     m_kindCombo->addItem(QStringLiteral("smb — named-pipe pivot child"), QStringLiteral("smb"));
     m_kindCombo->setToolTip(QStringLiteral(
-        "http: implants check in over HTTP(S) on the port below.\n"
+        "http: implants check in over HTTP(S) on the port below — an\n"
+        "optional server certificate turns the socket into HTTPS.\n"
         "tcp:  implants check in over a raw TCP socket — bare Halite frames,\n"
         "no HTTP parsing (lower overhead, same binary wire).\n"
         "dns:  implants beacon with chunked DNS TXT queries (UDP); a\n"
         "zone domain is required and baked into the payload.\n"
+        "doh:  implants beacon with chunked RFC 8484 DNS messages over HTTP\n"
+        "or HTTPS; a callback URL, zone domain, and (for HTTPS) a trusted\n"
+        "server certificate are required.\n"
         "smb:  pivot-only child using a local or remote named pipe; there is\n"
         "no HTTP fallback and host/port/profile are not applicable."));
     form->addRow(QStringLiteral("Transport"), m_kindCombo);
@@ -75,6 +81,54 @@ ListenerDialog::ListenerDialog(QWidget *parent, const QStringList &bindAddresses
         "only). Letters, digits, dot and dash, up to 127 characters."));
     m_domainEdit->setEnabled(false);
     form->addRow(QStringLiteral("Domain"), m_domainEdit);
+
+    m_dohUrlEdit = new QLineEdit;
+    m_dohUrlEdit->setPlaceholderText(QStringLiteral("https://callback.example:8443/dns-query"));
+    m_dohUrlEdit->setToolTip(QStringLiteral(
+        "Advertised DoH callback URL baked into the payload. It is separate\n"
+        "from the bind host/port below. Use http:// for lab HTTP or https://\n"
+        "for TLS; the path defaults to /dns-query on the server."));
+    m_dohUrlEdit->setEnabled(false);
+    form->addRow(QStringLiteral("DoH URL"), m_dohUrlEdit);
+
+    m_tlsGenerateCheck = new QCheckBox(QStringLiteral("generate self-signed certificate"));
+    m_tlsGenerateCheck->setToolTip(QStringLiteral(
+        "http listeners: the server mints a self-signed certificate for\n"
+        "this listener (stored under its data directory) and serves HTTPS\n"
+        "on the port above. Mutually exclusive with the certificate/key\n"
+        "paths below. The implant skips chain validation on this path —\n"
+        "TLS provides encryption, not authentication."));
+    m_tlsGenerateCheck->setEnabled(false);
+    form->addRow(QString(), m_tlsGenerateCheck);
+
+    m_certEdit = new QLineEdit;
+    m_certEdit->setPlaceholderText(QStringLiteral("/path/to/certificate.pem"));
+    m_certEdit->setToolTip(QStringLiteral(
+        "Server certificate for HTTPS: an http listener serving TLS on its\n"
+        "port, or an https:// DoH URL (the target must then trust the\n"
+        "issuing CA). Paths are server-side only."));
+    m_certEdit->setEnabled(false);
+    form->addRow(QStringLiteral("TLS certificate"), m_certEdit);
+
+    m_keyEdit = new QLineEdit;
+    m_keyEdit->setPlaceholderText(QStringLiteral("/path/to/private.key"));
+    m_keyEdit->setToolTip(QStringLiteral(
+        "Server private key for the HTTPS certificate. Required together\n"
+        "with the certificate; the key is never baked into payloads."));
+    m_keyEdit->setEnabled(false);
+    form->addRow(QStringLiteral("TLS key"), m_keyEdit);
+    connect(m_dohUrlEdit, &QLineEdit::textChanged, this,
+            [this](const QString &) { updateTlsControls(); });
+    connect(m_tlsGenerateCheck, &QCheckBox::toggled, this, [this](bool checked) {
+        // Checking generation clears the (hidden) path fields: they are
+        // mutually exclusive, and stale text would otherwise trip the
+        // validation error on a form the user cannot see.
+        if (checked) {
+            m_certEdit->clear();
+            m_keyEdit->clear();
+        }
+        updateTlsControls();
+    });
 
     m_pipeEdit = new QLineEdit;
     m_pipeEdit->setPlaceholderText(QStringLiteral("name or \\\\.\\pipe\\name"));
@@ -146,7 +200,8 @@ void ListenerDialog::updateKindControls()
 {
     const QString kind = m_kindCombo->currentData().toString();
     const bool smb = kind == QLatin1String("smb");
-    m_domainEdit->setEnabled(!smb && kind == QLatin1String("dns"));
+    const bool doh = kind == QLatin1String("doh");
+    m_domainEdit->setEnabled(!smb && (kind == QLatin1String("dns") || doh));
     if (m_profileEditor) {
         m_profileEditor->setTransport(kind);
     }
@@ -175,6 +230,47 @@ void ListenerDialog::updateKindControls()
             }
         }
     }
+    updateTlsControls();
+}
+
+void ListenerDialog::updateTlsControls()
+{
+    const QString kind = m_kindCombo->currentData().toString();
+    const bool doh = kind == QLatin1String("doh");
+    const bool http = kind == QLatin1String("http");
+    const bool smb = kind == QLatin1String("smb");
+    // DoH carries TLS only for an https:// advertised URL; an http
+    // listener carries it always-or-never (the generate checkbox or the
+    // cert/key pair - mutually exclusive, docs/protocol.md "HTTPS
+    // listeners").
+    const bool dohTls =
+        doh && m_dohUrlEdit->text().trimmed().startsWith(
+                   QStringLiteral("https://"), Qt::CaseInsensitive);
+    const bool generating = http && m_tlsGenerateCheck->isChecked();
+    const bool pathsVisible = (doh && dohTls) || (http && !generating);
+
+    auto setFieldVisible = [this, smb](QWidget *field, bool visible) {
+        field->setVisible(visible && !smb);
+        if (m_form) {
+            QWidget *label = m_form->labelForField(field);
+            if (label) {
+                label->setVisible(visible && !smb);
+            }
+        }
+    };
+    setFieldVisible(m_dohUrlEdit, doh);
+    setFieldVisible(m_tlsGenerateCheck, http);
+    setFieldVisible(m_certEdit, pathsVisible);
+    setFieldVisible(m_keyEdit, pathsVisible);
+    m_dohUrlEdit->setEnabled(doh);
+    m_tlsGenerateCheck->setEnabled(http);
+    m_certEdit->setEnabled(pathsVisible);
+    m_keyEdit->setEnabled(pathsVisible);
+    if (!doh && !http) {
+        m_tlsGenerateCheck->setChecked(false);
+        m_certEdit->clear();
+        m_keyEdit->clear();
+    }
 }
 
 void ListenerDialog::setListener(const QJsonObject &listener)
@@ -189,6 +285,9 @@ void ListenerDialog::setListener(const QJsonObject &listener)
     // combo was already on that index (or an unknown kind fell back).
     m_profileEditor->setTransport(m_kindCombo->currentData().toString());
     m_domainEdit->setText(listener.value(QStringLiteral("domain")).toString());
+    m_dohUrlEdit->setText(listener.value(QStringLiteral("doh_url")).toString());
+    m_certEdit->setText(listener.value(QStringLiteral("tls_cert")).toString());
+    m_keyEdit->setText(listener.value(QStringLiteral("tls_key")).toString());
     m_pipeEdit->setText(listener.value(QStringLiteral("pipe_path")).toString());
     m_hostCombo->setCurrentText(listener.value(QStringLiteral("host")).toString());
     m_portSpin->setValue(listener.value(QStringLiteral("port")).toInt(4444));
@@ -209,7 +308,8 @@ void ListenerDialog::setListener(const QJsonObject &listener)
     m_profileEditor->setReadOnly(true);
     QWidget *const readonly[] = {
         m_nameEdit, m_kindCombo, m_hostCombo, m_portSpin, m_domainEdit,
-        m_pipeEdit, m_sleepSpin, m_jitterSpin, m_notesEdit,
+        m_dohUrlEdit, m_tlsGenerateCheck, m_certEdit, m_keyEdit, m_pipeEdit,
+        m_sleepSpin, m_jitterSpin, m_notesEdit,
     };
     for (QWidget *w : readonly) {
         w->setEnabled(false);
@@ -246,23 +346,72 @@ void ListenerDialog::onOkClicked()
                                  "colon, bracket, dash, or underscore."));
         return;
     }
-    if (m_kindCombo->currentData().toString() == QStringLiteral("dns")) {
+    if (kind == QLatin1String("dns") || kind == QLatin1String("doh")) {
         const QString domain = m_domainEdit->text().trimmed();
         if (domain.isEmpty() || domain.size() > 127 ||
             !QRegularExpression(QStringLiteral("^[A-Za-z0-9.-]+$"))
                  .match(domain)
                  .hasMatch()) {
-            showError(QStringLiteral("DNS listeners require a domain (letters, "
-                                     "digits, dot and dash, up to 127 "
-                                     "characters)."));
+            showError(QStringLiteral("DNS and DoH listeners require a domain "
+                                     "(letters, digits, dot and dash, up to "
+                                     "127 characters)."));
+            return;
+        }
+    }
+    if (kind == QLatin1String("doh")) {
+        const QString urlText = m_dohUrlEdit->text().trimmed();
+        const QUrl url(urlText);
+        if (urlText.isEmpty() || !url.isValid() || url.host().isEmpty() ||
+            url.hasQuery() || url.hasFragment() || !url.userInfo().isEmpty()) {
+            showError(QStringLiteral("DoH URL must be an absolute http:// or "
+                                     "https:// URL without userinfo, a query "
+                                     "or a fragment."));
+            return;
+        }
+        if (url.scheme() != QLatin1String("http") &&
+            url.scheme() != QLatin1String("https")) {
+            showError(QStringLiteral("DoH URL scheme must be http or https."));
+            return;
+        }
+        const QString cert = m_certEdit->text().trimmed();
+        const QString key = m_keyEdit->text().trimmed();
+        if (url.scheme() == QLatin1String("https")) {
+            if (cert.isEmpty() || key.isEmpty()) {
+                showError(QStringLiteral("https:// DoH URLs require both a "
+                                         "server certificate and private key."));
+                return;
+            }
+        } else if (!cert.isEmpty() || !key.isEmpty()) {
+            showError(QStringLiteral("http:// DoH URLs do not accept a TLS "
+                                     "certificate or key."));
+            return;
+        }
+    }
+    if (kind == QLatin1String("http")) {
+        // HTTPS is all-or-nothing per listener: generate a self-signed
+        // pair, supply a cert/key pair, or stay plain (docs/protocol.md
+        // "HTTPS listeners"). The server validates the pair itself.
+        const bool generating = m_tlsGenerateCheck->isChecked();
+        const QString cert = m_certEdit->text().trimmed();
+        const QString key = m_keyEdit->text().trimmed();
+        if (generating && (!cert.isEmpty() || !key.isEmpty())) {
+            showError(QStringLiteral("Certificate generation and explicit "
+                                     "certificate/key paths are mutually "
+                                     "exclusive."));
+            return;
+        }
+        if (!generating && cert.isEmpty() != key.isEmpty()) {
+            showError(QStringLiteral("HTTPS needs both a server certificate "
+                                     "and private key (or generation)."));
             return;
         }
     }
     // A wildcard host is a bind address, not a callback address: the
     // payload bakes it in and dials 0.0.0.0 / :: on the target (audit
-    // §6.2 — the server has no separate advertised-host field, so the
-    // warning is the client-side guard). Confirm explicitly.
-    if (kind != QLatin1String("smb") &&
+    // §6.2). DoH is the exception — its separate doh_url is the advertised
+    // callback endpoint. Confirm explicitly for the transports that do not
+    // have one.
+    if (kind != QLatin1String("smb") && kind != QLatin1String("doh") &&
         (host == QLatin1String("0.0.0.0") || host == QLatin1String("::"))) {
         if (!confirmDestructive(
                 this, QStringLiteral("Wildcard callback host"),
@@ -319,10 +468,27 @@ QJsonObject ListenerDialog::fields() const
         fields.insert(QStringLiteral("host"), m_hostCombo->currentText().trimmed());
         fields.insert(QStringLiteral("port"), m_portSpin->value());
     }
-    if (kind == QStringLiteral("dns")) {
-        // Only dns listeners carry a zone; http rows keep whatever is
+    if (kind == QStringLiteral("dns") || kind == QStringLiteral("doh")) {
+        // Only dns/doh listeners carry a zone; other rows keep whatever is
         // stored (PATCH ignores absent fields).
         fields.insert(QStringLiteral("domain"), m_domainEdit->text().trimmed());
+    }
+    if (kind == QLatin1String("doh")) {
+        fields.insert(QStringLiteral("doh_url"), m_dohUrlEdit->text().trimmed());
+        // Empty strings explicitly clear stale TLS fields when an existing
+        // row's kind was somehow changed through the config-file path.
+        fields.insert(QStringLiteral("tls_cert"), m_certEdit->text().trimmed());
+        fields.insert(QStringLiteral("tls_key"), m_keyEdit->text().trimmed());
+    }
+    if (kind == QLatin1String("http")) {
+        if (m_tlsGenerateCheck->isChecked()) {
+            fields.insert(QStringLiteral("tls_generate"), true);
+        } else {
+            // Empty strings ride as absent: the API treats them as "no
+            // TLS" (plain HTTP), so an untouched form stays minimal.
+            fields.insert(QStringLiteral("tls_cert"), m_certEdit->text().trimmed());
+            fields.insert(QStringLiteral("tls_key"), m_keyEdit->text().trimmed());
+        }
     }
     fields.insert(QStringLiteral("sleep"), m_sleepSpin->value());
     fields.insert(QStringLiteral("jitter"), m_jitterSpin->value());

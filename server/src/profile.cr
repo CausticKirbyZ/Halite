@@ -1045,8 +1045,8 @@ module Halite
     # Parse an operator-supplied profile value into a validated Profile.
     # *value* is the JSON object (or a string holding JSON — the raw-JSON
     # API path accepts text) or null. *kind* is the listener kind ("http",
-    # "tcp", "dns"): the check-in mapping covers http (slot placement) and
-    # dns (the one "data" stream). Raises
+    # "tcp", "dns", "doh"): the check-in mapping covers http (slot
+    # placement) and the dns family (the one "data" stream). Raises
     # ArgumentError with an operator-readable message (the API turns that into
     # a 400). The crypt key is minted here when the crypt block is enabled and
     # no key was supplied, so the returned Profile (and its to_json) carries it.
@@ -1365,9 +1365,16 @@ module Halite
       end
     end
 
+    # The DNS-family transports ("dns" UDP and "doh" RFC 8484) share the
+    # one label-stream mapping: their check-in mapping slots are all
+    # "data", ridden by the dns envelope codec.
+    def self.dns_family?(kind : String) : Bool
+      kind == "dns" || kind == "doh"
+    end
+
     private def self.validate_mapping(blob : JSON::Any?, kind : String, http : JSON::Any?, crypt_blob : JSON::Any?) : Nil
       return unless blob
-      raise ArgumentError.new("check-in mapping requires an http or dns listener") unless {"http", "dns"}.includes?(kind)
+      raise ArgumentError.new("check-in mapping requires an http, dns or doh listener") unless {"http", "dns", "doh"}.includes?(kind)
       map = blob.as_h? || raise ArgumentError.new("mapping must be an object")
       checkin = map["checkin"]?.try &.as_h? || raise ArgumentError.new("mapping.checkin is required")
       missing = CHECKIN_COMPONENTS.reject { |c| checkin.has_key?(c) }
@@ -1399,10 +1406,11 @@ module Halite
         crypt = entry["crypt"]? || JSON::Any.new(false)
         raise ArgumentError.new("mapping.#{component} encoding must be one of #{ProfileEncoding::ENCODINGS.join(", ")}") unless ProfileEncoding::ENCODINGS.includes?(encoding)
         phys = check_slot_grammar(loc, component, kind)
-        # DNS mapped mode: every component rides the ONE label stream, so
-        # the envelope codec (dns.encoding) and the profile-level crypt own
-        # the transform chain — per-slot encoding/crypt would be ambiguous.
-        if kind == "dns"
+        # DNS-family mapped mode: every component rides the ONE label
+        # stream, so the envelope codec (dns.encoding) and the
+        # profile-level crypt own the transform chain — per-slot
+        # encoding/crypt would be ambiguous.
+        if dns_family?(kind)
           raise ArgumentError.new("dns mapping slots must use the raw encoding (the dns envelope codec owns the stream)") unless encoding == "raw"
           raise ArgumentError.new("dns mapping slots ride the profile-level crypt, not per-slot crypt") if canonical_crypt(crypt) != "false"
         end
@@ -1442,9 +1450,9 @@ module Halite
     # Validate a slot location string and return its physical identity: a
     # case-normalized key ("body", "header:<name lowercased>",
     # "parameter:<name>", "data") used for collision + consistency checks.
-    # DNS listeners only have the one stream slot.
+    # DNS-family listeners only have the one stream slot.
     private def self.check_slot_grammar(loc : String, component : String, kind : String) : String
-      if kind == "dns"
+      if dns_family?(kind)
         raise ArgumentError.new("dns mapping.#{component} slot must be 'data' (the label stream)") unless loc == "data"
         "data"
       elsif loc == "body"

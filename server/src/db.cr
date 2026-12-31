@@ -17,8 +17,8 @@ module Halite
     AGENT_COLUMNS    = "a.id, a.name, a.key, a.status, a.tags, a.notes, a.hostname, a.username, a.ip, a.os_info, a.first_seen, a.last_seen, a.sleep, a.jitter, a.listener_id, a.parent_agent_id, a.pivot_only, (SELECT COUNT(*) FROM tasks t WHERE t.agent_id = a.id AND t.status = 'queued') AS pending_tasks"
     TASK_COLUMNS     = "id, agent_id, type, args, status, created_at, dispatched_at, completed_at"
     LOOP_COLUMNS     = "id, agent_id, type, args, count, interval_sec, iteration, status, created_at, next_run_at"
-    PAYLOAD_COLUMNS  = "id, agent_id, listener_id, artifact, arch, host, port, sleep, jitter, name, status, size, log, created_at, transport, dns_domain, debug, kill_date, sleep_tech, sleep_mask, profile, pipe_path"
-    LISTENER_COLUMNS = "l.id, l.name, l.host, l.port, l.sleep, l.jitter, l.enabled, l.notes, l.created_at, l.kind, l.domain, l.profile, l.pipe_path, (SELECT COUNT(*) FROM agents a WHERE a.listener_id = l.id) AS agent_count, (SELECT COUNT(*) FROM payloads p WHERE p.listener_id = l.id) AS payload_count"
+    PAYLOAD_COLUMNS  = "id, agent_id, listener_id, artifact, arch, host, port, sleep, jitter, name, status, size, log, created_at, transport, dns_domain, doh_url, debug, kill_date, sleep_tech, sleep_mask, profile, pipe_path, tls"
+    LISTENER_COLUMNS = "l.id, l.name, l.host, l.port, l.sleep, l.jitter, l.enabled, l.notes, l.created_at, l.kind, l.domain, l.profile, l.pipe_path, l.doh_url, l.tls_cert, l.tls_key, (SELECT COUNT(*) FROM agents a WHERE a.listener_id = l.id) AS agent_count, (SELECT COUNT(*) FROM payloads p WHERE p.listener_id = l.id) AS payload_count"
     WEBHOOK_COLUMNS  = "id, name, url, events, template, enabled, created_at"
     BOF_COLUMNS      = "id, name, sha256, size, created_at"
     DOTNET_COLUMNS   = "id, name, sha256, size, dotnet_version, created_at"
@@ -273,7 +273,10 @@ module Halite
         kind       TEXT NOT NULL DEFAULT 'http',
         domain     TEXT,
         profile    TEXT,
-        pipe_path  TEXT
+        pipe_path  TEXT,
+        doh_url    TEXT,
+        tls_cert   TEXT,
+        tls_key    TEXT
       );
 
       CREATE TABLE IF NOT EXISTS agents (
@@ -337,12 +340,17 @@ module Halite
         created_at TEXT NOT NULL,
         transport  TEXT NOT NULL DEFAULT 'http',
         dns_domain TEXT,
+        doh_url    TEXT,
         debug      INTEGER NOT NULL DEFAULT 0,
         kill_date  TEXT,
         sleep_tech TEXT NOT NULL DEFAULT 'win32',
         sleep_mask TEXT NOT NULL DEFAULT 'none',
         profile    TEXT,
-        pipe_path  TEXT
+        pipe_path  TEXT,
+        /* HTTPS listener snapshot (docs/protocol.md "HTTPS listeners"):
+           http builds whose listener carried a certificate at build time
+           (-DHALITE_HTTPS). The cert/key paths stay server-side. */
+        tls        INTEGER NOT NULL DEFAULT 0
       );
       CREATE INDEX IF NOT EXISTS idx_payloads_agent ON payloads(agent_id, id);
 
@@ -579,11 +587,13 @@ module Halite
                         sleep_sec : Int32 = 30, jitter_pct : Int32 = 20,
                         notes : String = "", enabled : Bool = true,
                         kind : String = "http", domain : String? = nil,
-                        profile : String? = nil, pipe_path : String? = nil) : Listener
+                        profile : String? = nil, pipe_path : String? = nil,
+                        doh_url : String? = nil, tls_cert : String? = nil,
+                        tls_key : String? = nil) : Listener
       id = Random::Secure.hex(8)
       db.exec(
-        "INSERT INTO listeners (id, name, host, port, sleep, jitter, enabled, notes, created_at, kind, domain, profile, pipe_path) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-        id, name, host, port, sleep_sec, jitter_pct, enabled ? 1 : 0, notes, now, kind, domain, profile, pipe_path,
+        "INSERT INTO listeners (id, name, host, port, sleep, jitter, enabled, notes, created_at, kind, domain, profile, pipe_path, doh_url, tls_cert, tls_key) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        id, name, host, port, sleep_sec, jitter_pct, enabled ? 1 : 0, notes, now, kind, domain, profile, pipe_path, doh_url, tls_cert, tls_key,
       )
       listener(id).not_nil!
     end
@@ -607,7 +617,9 @@ module Halite
                         jitter_pct : Int32? = nil, enabled : Bool? = nil,
                         notes : String? = nil, kind : String? = nil,
                         domain : String? = nil,
-                        profile : String? = nil, pipe_path : String? = nil) : Listener?
+                        profile : String? = nil, pipe_path : String? = nil,
+                        doh_url : String? = nil, tls_cert : String? = nil,
+                        tls_key : String? = nil) : Listener?
       sets = [] of String
       args = [] of DB::Any
       if name
@@ -654,6 +666,18 @@ module Halite
         sets << "pipe_path = ?"
         args << pipe_path
       end
+      if doh_url
+        sets << "doh_url = ?"
+        args << doh_url
+      end
+      if tls_cert
+        sets << "tls_cert = ?"
+        args << tls_cert
+      end
+      if tls_key
+        sets << "tls_key = ?"
+        args << tls_key
+      end
       return nil if sets.empty?
       args << id
       db.exec("UPDATE listeners SET #{sets.join(", ")} WHERE id = ?", args: args)
@@ -668,11 +692,13 @@ module Halite
     def reapply_listener(id : String, host : String, port : Int32,
                          sleep_sec : Int32, jitter_pct : Int32, enabled : Bool,
                          notes : String, kind : String,
-                         domain : String?, profile : String?, pipe_path : String? = nil) : Listener?
+                         domain : String?, profile : String?, pipe_path : String? = nil,
+                         doh_url : String? = nil, tls_cert : String? = nil,
+                         tls_key : String? = nil) : Listener?
       db.exec(
         "UPDATE listeners SET host = ?, port = ?, sleep = ?, jitter = ?, enabled = ?, " \
-        "notes = ?, kind = ?, domain = ?, profile = ?, pipe_path = ? WHERE id = ?",
-        host, port, sleep_sec, jitter_pct, enabled ? 1 : 0, notes, kind, domain, profile, pipe_path, id,
+        "notes = ?, kind = ?, domain = ?, profile = ?, pipe_path = ?, doh_url = ?, tls_cert = ?, tls_key = ? WHERE id = ?",
+        host, port, sleep_sec, jitter_pct, enabled ? 1 : 0, notes, kind, domain, profile, pipe_path, doh_url, tls_cert, tls_key, id,
       )
       listener(id)
     end
@@ -1082,15 +1108,17 @@ module Halite
                        name : String, listener_id : String? = nil,
                        transport : String = "http",
                        dns_domain : String? = nil,
+                       doh_url : String? = nil,
                        debug : Bool = false,
                        kill_date : String? = nil,
                        sleep_tech : String = "win32",
                        sleep_mask : String = "none",
-                       profile : String? = nil, pipe_path : String? = nil) : Payload
+                       profile : String? = nil, pipe_path : String? = nil,
+                       tls : Bool = false) : Payload
       result = db.exec(
-        "INSERT INTO payloads (listener_id, artifact, arch, host, port, sleep, jitter, name, created_at, transport, dns_domain, debug, kill_date, sleep_tech, sleep_mask, profile, pipe_path) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        "INSERT INTO payloads (listener_id, artifact, arch, host, port, sleep, jitter, name, created_at, transport, dns_domain, doh_url, debug, kill_date, sleep_tech, sleep_mask, profile, pipe_path, tls) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         listener_id, artifact, arch, host, port, sleep_sec, jitter_pct, name, now,
-        transport, dns_domain, debug ? 1 : 0, kill_date, sleep_tech, sleep_mask, profile, pipe_path,
+        transport, dns_domain, doh_url, debug ? 1 : 0, kill_date, sleep_tech, sleep_mask, profile, pipe_path, tls ? 1 : 0,
       )
       payload(result.last_insert_id.to_i64).not_nil!
     end

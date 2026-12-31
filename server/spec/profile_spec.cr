@@ -549,8 +549,8 @@ describe "malleable profile codec" do
         Halite::Profile.parse(JSON.parse(json), "dns")
       end
     end
-    # Mapping needs an http OR dns listener (tcp still rejects it).
-    expect_raises(ArgumentError, /http or dns/) do
+    # Mapping needs an http, dns OR doh listener (tcp still rejects it).
+    expect_raises(ArgumentError, /http, dns or doh/) do
       Halite::Profile.parse(JSON.parse(%q({"mapping": {"checkin": {"identity": "data", "os_info": "data", "results": "data", "uploads": "data", "relays": "data"}}})), "tcp")
     end
   end

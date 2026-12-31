@@ -12,6 +12,7 @@
 #include "http.h"
 #include "tcp.h"
 #include "dns.h"
+#include "doh.h"
 #include "transport_smb.h"
 
 #include <string.h>
@@ -23,6 +24,9 @@ const implant_transport *transport_current(void)
 #endif
     if (strcmp(HALITE_TRANSPORT, "dns") == 0) {
         return &transport_dns;
+    }
+    if (strcmp(HALITE_TRANSPORT, "doh") == 0) {
+        return &transport_doh;
     }
     if (strcmp(HALITE_TRANSPORT, "tcp") == 0) {
         return &transport_tcp;
